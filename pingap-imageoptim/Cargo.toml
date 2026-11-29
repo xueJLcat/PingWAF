@@ -38,6 +38,7 @@ image = { workspace = true }
 imagequant = { workspace = true }
 lodepng = { workspace = true }
 mozjpeg = { workspace = true }
+webp = { workspace = true }
 pingap-config = { workspace = true }
 pingap-core = { workspace = true }
 pingap-plugin = { workspace = true }

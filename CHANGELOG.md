@@ -29,6 +29,71 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+## [PingWAF 0.33.9] — 2026-11-29
+
+### Added
+
+- **Response-based rate limiting** (PR #116, contributed by @spradeep). A rate
+  limit rule can count matching *upstream responses* by HTTP status (single
+  codes, ranges, or classes such as `4xx`) instead of incoming requests — the
+  way a scanner hammering nonexistent paths is caught by its 404s. The
+  configured action (log / block / challenge) applies to subsequent requests
+  once the threshold is crossed within the counting window, and a security
+  event records the actual status that tripped it. Cache hits and locally
+  generated WAF responses are not counted. Request counting is unchanged, and
+  a response rule ships with `enabled = false` in the bundle so an agent
+  without support ignores it instead of enforcing it as a request rule.
+  Migration `000112` adds `counting_mode` and `response_status_codes` to
+  `rate_limit_rules` (existing rules stay request-based; the rollback
+  disables response rules rather than turning them into request rules).
+
+
+## [PingWAF 0.33.8] — 2026-11-29
+
+### Fixed
+
+- **WebP conversion used the lossless encoder and could inflate the response.**
+  Testing 0.33.7 on the test deployment showed a 1.2 MB PNG becoming a 1.37 MB
+  WebP: `image` can only encode WebP losslessly, and a lossless WebP of an
+  already-compressed source is bigger than the source. WebP now goes through
+  libwebp's lossy encoder with a per-site `webp_quality` (default 80; 100 keeps
+  the lossless path), exposed in the console next to the other qualities, so
+  enabling WebP shrinks images instead of growing them.
+
+
+## [PingWAF 0.33.7] — 2026-11-29
+
+### Fixed
+
+- **Image optimization announced WebP but sent PNG bytes.** The encoder
+  dispatch keyed on the output mime (`image/webp`) while the arms expect the
+  bare format (`webp`), so every conversion fell through to the PNG encoder:
+  the response carried `Content-Type: image/webp` with a re-encoded PNG body.
+  Found by testing the released 0.33.6 image on the test deployment — a WebP
+  request answered 346 KB of PNG instead of a WebP. The dispatch now uses the
+  bare format for the encoder and the mime for the header, and a test decodes
+  the body and asserts the `RIFF`/`WEBP` signature.
+
+
+## [PingWAF 0.33.6] — 2026-11-29
+
+### Added
+
+- **Per-site image optimization in the caching page.** A site can now re-encode
+  its JPEG/PNG responses into WebP or AVIF through the data plane's
+  `image_optim` plugin: the policy (switch, output formats, PNG/JPEG/AVIF
+  qualities, AVIF speed) is stored on the site row, rides the cache-settings
+  API and the rule bundle, and is edited under **Site → Cache → Image
+  optimization**. The plugin acts on a `200` JPEG/PNG with a declared
+  `Content-Length` of at most 16 MiB whose request `Accept` header explicitly
+  lists the chosen format; everything else (a chunked image, `HEAD`, a `206`
+  range, a `304`, an image over the cap, or `Accept: */*`) passes through with
+  the origin's bytes and type. The response gains `Vary: Accept`, the cache
+  keeps one variant per accepted format, and a corrupt image that fails to
+  decode is served as the origin sent it rather than as an empty body. Release
+  builds and the Docker image now compile the `imageoptim` feature, and a
+  binary without it logs a warning per site instead of pretending to optimize.
+
 ### Fixed
 
 - **Re-running the installer on an existing agent silently ignored
