@@ -42,6 +42,27 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+## [PingWAF 0.33.14] — 2026-12-02
+
+### Fixed
+
+- **A site can no longer be pushed to the edge with HTTPS on and no certificate
+  (issue #132).** A hostname that reaches the edge without an SNI entry fails
+  every TLS handshake (`ERR_SSL_VERSION_OR_CIPHER_MISMATCH` in the browser,
+  Cloudflare 525 "SSL handshake failed"), and the edge logged the miss at
+  `DEBUG` only, so nothing explained it. Two reachable states produced it:
+  selecting an ACME certificate released the site's generated self-signed leaf
+  before the order delivered anything, and `require_cert_source` accepted the
+  selection without checking that the certificate could serve. The generated
+  leaf is now kept until the replacement really carries a PEM pair (the ACME
+  order still runs alongside it), a site that has no material at all gets a leaf
+  issued at save time, and the boot/hourly reconcile repairs rows an earlier
+  version left empty. The edge also warns once per unmatched SNI name per ten
+  minutes and at data-plane build time when an HTTPS site yields no
+  certificate. When no agent that serves a site may run an ACME order, the
+  certificate API's `warnings` now says the order will never complete (the site
+  keeps serving the fallback leaf).
+
 ## [PingWAF 0.33.13] — 2026-12-01
 
 ### Fixed

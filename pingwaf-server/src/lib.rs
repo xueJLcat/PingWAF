@@ -491,10 +491,13 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
     // ── 9d. Start the certificate expiry scanner ────────────────────────────
     let _cert_expiry_handle = notify::cert_expiry::start(db.clone());
 
-    // ── 9e. Issue and renew self-signed site certificates ───────────────────
+    // ── 9e. Issue and renew the generated site certificates ─────────────────
     // A site that enables HTTPS with the self-signed mode used to push a TLS
-    // listener with no certificate, so every handshake failed. Issue the leaf
-    // now (before the first config push) and keep it renewed from here on.
+    // listener with no certificate, so every handshake failed. The same scan
+    // also repairs the rows a previous version left without material — a site
+    // whose selected certificate or ACME order never delivered (issue #132) —
+    // by issuing the generated fallback leaf. Run it before the first config
+    // push, and keep it renewed from here on.
     match site_cert_renewal::reconcile(&state).await {
         Ok(0) => {},
         Ok(count) => {

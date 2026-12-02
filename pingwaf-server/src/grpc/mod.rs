@@ -123,6 +123,10 @@ fn scope_ssl_for_agent(ssl: &mut pingwaf_proto::control_plane::SslConfig, agent_
     if allowed {
         return;
     }
+    if ssl.acme_enabled && ssl.cert_pem.trim().is_empty() {
+        tracing::warn!(%agent_id, certificate_id = %ssl.certificate_id,
+            "consumer has no TLS certificate to serve while issuance is pending");
+    }
     ssl.acme_enabled = false;
     ssl.acme_email.clear();
     ssl.acme_challenge_type = 0;
@@ -719,6 +723,44 @@ mod tests {
             ssl.acme_dns_config.get("token"),
             Some(&"secret".to_string())
         );
+    }
+
+    /// Issue #132: a consumer agent gets the ACME material stripped from its
+    /// bundle, so a site whose only source was a pending order carries nothing
+    /// the data plane can present — `site_certificate_conf` returns `None`,
+    /// the hostname never enters the SNI table, and every handshake for it
+    /// fails (Cloudflare 525 / `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`).
+    ///
+    /// This pins the contract that makes that unreachable: the generated leaf
+    /// stays in `cert_pem` as the fallback (see `site_cert::Replacement`), so
+    /// stripping ACME never leaves the bundle empty.
+    #[test]
+    fn a_consumer_bundle_still_carries_the_fallback_pem() {
+        let mut config = bundle(false);
+        if let Some(ssl) = config.sites[0]
+            .rules
+            .as_mut()
+            .and_then(|rules| rules.ssl.as_mut())
+        {
+            // The shape a pending ACME order has after the posture fix: the
+            // generated leaf is what serves until issuance completes.
+            ssl.cert_pem = "LEAF".to_string();
+            ssl.key_pem = "LEAFKEY".to_string();
+            ssl.acme_enabled = true;
+            ssl.acme_email = "ops@example.com".to_string();
+        }
+        scope_acme_for_agent(&mut config, Uuid::new_v4(), false);
+        let ssl = config.sites[0]
+            .rules
+            .as_ref()
+            .and_then(|rules| rules.ssl.as_ref())
+            .expect("the test bundle carries TLS material");
+        assert!(!ssl.acme_enabled, "the order must not run on a consumer");
+        assert_eq!(
+            ssl.cert_pem, "LEAF",
+            "the fallback leaf has to survive the ACME strip"
+        );
+        assert_eq!(ssl.key_pem, "LEAFKEY");
     }
 
     #[test]

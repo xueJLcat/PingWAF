@@ -623,6 +623,76 @@ fn certificate_warnings_for(
 /// The sites each certificate is bound to, keyed by certificate id.
 type BoundSites = HashMap<Uuid, Vec<BoundSiteRef>>;
 
+/// The advisory shown when an ACME order can never run on this deployment.
+///
+/// The edge strips the ACME material from every bundle sent to an agent that is
+/// not an issuer (`scope_acme_for_agent`), so a pending order on such a
+/// deployment stays pending forever. The site keeps serving the generated
+/// fallback leaf (issue #132) — it does not lose TLS — but the operator has to
+/// know the order will never complete.
+const ACME_UNISSUABLE_WARNING: &str =
+    "no ACME issuer agent serves this site; the order will never run — mark an agent as an issuer or upload the certificate";
+
+/// Whether no agent that serves `site_id` may run an ACME order.
+///
+/// The embedded all-in-one data plane registers over loopback and is marked as
+/// an issuer automatically, so this is normally `false` there. A remote agent
+/// starts as a consumer and has to be marked explicitly.
+async fn acme_issuance_unavailable(state: &AppState, site_id: Uuid) -> bool {
+    let Ok(agents) = agent::Entity::find().all(&state.db).await else {
+        // A failed read must not invent a warning; the site still serves.
+        return false;
+    };
+    for row in agents {
+        if !row.acme_issuer {
+            continue;
+        }
+        match crate::grpc::agent_visible_site_ids(&state.db, &row).await {
+            Ok(visible) if visible.contains(&site_id) => return false,
+            Ok(_) => {},
+            Err(err) => tracing::warn!(
+                agent_id = %row.id,
+                error = %err,
+                "could not resolve an agent's sites for the ACME warning"
+            ),
+        }
+    }
+    true
+}
+
+/// Whether a certificate row is an ACME order still waiting for its material.
+///
+/// Only that state depends on an agent running the order: an uploaded or
+/// already-delivered certificate serves regardless of who may issue.
+fn awaits_acme_issuance(row: &site_certificates::Model) -> bool {
+    row.acme_email
+        .as_deref()
+        .is_some_and(|email| !email.trim().is_empty())
+        && row
+            .cert_pem
+            .as_deref()
+            .is_none_or(|pem| pem.trim().is_empty())
+}
+
+/// Appends [`ACME_UNISSUABLE_WARNING`] when this row is an order that cannot
+/// run. A no-op for uploaded, delivered or unbound certificates.
+async fn push_acme_issuance_warning(
+    state: &AppState,
+    site_id: Option<Uuid>,
+    row: &site_certificates::Model,
+    warnings: &mut Vec<String>,
+) {
+    let Some(site_id) = site_id else {
+        return;
+    };
+    if !awaits_acme_issuance(row) {
+        return;
+    }
+    if acme_issuance_unavailable(state, site_id).await {
+        warnings.push(ACME_UNISSUABLE_WARNING.to_string());
+    }
+}
+
 /// True when a `site_certificate_links` row merely restates ownership: a site
 /// that selects its own certificate got such a row from migration 85. Such a
 /// row is not a share, so it must not inflate `bound_count` nor block a delete.
@@ -1032,6 +1102,11 @@ async fn list_certificates(
     // warnings" rather than failing the read: the list is a listing, and
     // holding it hostage to an advisory field would be the wrong trade.
     let served = site_hostname_index(&state, std::iter::once(id)).await;
+    // Computed once per page, and only when a row actually awaits issuance:
+    // the check lists agents, so it must not run per certificate.
+    let acme_unavailable =
+        rows.iter().any(|row| row.status == cert_status::PENDING)
+            && acme_issuance_unavailable(&state, id).await;
     // One map for the whole page: `bound_count` counts the *other* sites, so
     // the owner of each row has to come along with the ids.
     let owners: HashMap<Uuid, Option<Uuid>> =
@@ -1042,6 +1117,7 @@ async fn list_certificates(
         .into_iter()
         .map(|row| {
             let owner = row.site_id;
+            let pending = row.status == cert_status::PENDING;
             let mut response = CertificateResponse::from(row);
             // Owner first: the owner also has a `site_certificate_links` row
             // (backfilled for the selected certificate), but it is still the
@@ -1051,11 +1127,18 @@ async fn list_certificates(
             } else {
                 response.set_relation("linked");
             }
-            response.warnings = Some(certificate_warnings_for(
+            let mut warnings = certificate_warnings_for(
                 &served,
                 response.site_id.unwrap_or_default(),
                 &response.domain,
-            ));
+            );
+            if pending && acme_unavailable && owner == Some(id) {
+                // Only the owning site runs the order; a certificate shared
+                // with this site is issued for its owner, so the verdict here
+                // would describe the wrong site.
+                warnings.push(ACME_UNISSUABLE_WARNING.to_string());
+            }
+            response.warnings = Some(warnings);
             attach_bindings(&mut response, &bound, &owners);
             response
         })
@@ -1336,7 +1419,9 @@ async fn create_certificate(
     announce_certificate_created(&state, &model, Some(&current.email)).await;
     // Advisory only: a certificate naming hosts this site does not serve is
     // saved anyway, with the mismatch reported back to the operator.
-    let warnings = certificate_warnings(site.id, &site, &model.domain);
+    let mut warnings = certificate_warnings(site.id, &site, &model.domain);
+    push_acme_issuance_warning(&state, Some(site.id), &model, &mut warnings)
+        .await;
     let mut response = CertificateResponse::from(model);
     response.warnings = Some(warnings);
     Ok((StatusCode::CREATED, Json(response)).into_response())
@@ -1617,7 +1702,9 @@ async fn update_certificate(
     // The warning is evaluated against the certificate as it is stored now,
     // not against the payload alone: an update that only replaces the PEM
     // still has to surface a hostname mismatch introduced earlier.
-    let warnings = certificate_warnings(site.id, &site, &updated.domain);
+    let mut warnings = certificate_warnings(site.id, &site, &updated.domain);
+    push_acme_issuance_warning(&state, Some(site.id), &updated, &mut warnings)
+        .await;
     let owner = updated.site_id;
     let mut response = CertificateResponse::from(updated);
     response.warnings = Some(warnings);
@@ -2305,7 +2392,9 @@ async fn create_global_certificate(
         tracing::info!(site_id = %site_id, cert_id = %model.id, "certificate activated");
     }
 
-    let warnings = certificate_warnings(site_id, &site, &model.domain);
+    let mut warnings = certificate_warnings(site_id, &site, &model.domain);
+    push_acme_issuance_warning(&state, Some(site_id), &model, &mut warnings)
+        .await;
     let mut response = CertificateResponse::from(model);
     response.warnings = Some(warnings);
     Ok((StatusCode::CREATED, Json(response)).into_response())
@@ -3487,6 +3576,29 @@ mod tests {
     }
 
     /* ── Certificate / site hostname mismatch warnings ─────────────── */
+
+    /// Issue #132: the "no issuer agent" advisory is only about an order that
+    /// is still waiting for material. Uploaded or already-delivered
+    /// certificates serve no matter who may issue, so warning on them would be
+    /// noise.
+    #[test]
+    fn only_a_pending_order_awaits_issuance() {
+        let mut row = cert_model(Uuid::new_v4(), None);
+        assert!(
+            !awaits_acme_issuance(&row),
+            "a row without an ACME address is not an order"
+        );
+        row.acme_email = Some("ops@example.com".to_string());
+        assert!(
+            awaits_acme_issuance(&row),
+            "an order with no PEM is waiting"
+        );
+        row.cert_pem = Some("-----BEGIN CERTIFICATE-----".to_string());
+        assert!(
+            !awaits_acme_issuance(&row),
+            "delivered material no longer depends on an issuer"
+        );
+    }
 
     fn warnings_for(cert: &str, site: &str, alternate: &[&str]) -> Vec<String> {
         let alternate: Vec<String> =

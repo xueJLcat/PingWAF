@@ -1367,6 +1367,19 @@ uploading a certificate before adding its hostname, or for a site that serves
 it through another edge, are legitimate workflows, and refusing the save would
 take HTTPS down over a warning. An empty array means "checked, nothing wrong".
 
+A second, independent warning covers issuance rather than hostnames:
+
+```json
+"warnings": ["no ACME issuer agent serves this site; the order will never run — mark an agent as an issuer or upload the certificate"]
+```
+
+It is present only on an ACME-managed row that has no stored PEM (`status:
+pending`) while no agent that serves the site may run an order — a remote agent
+is a consumer unless it is marked `acme_issuer`, and the edge strips the ACME
+material from every bundle it sends to a consumer. The site is **not** without
+TLS in that state: it keeps serving the generated self-signed leaf until an
+issuer is designated or the PEM is uploaded.
+
 ### POST /sites/{site_id}/certificates
 
 Add a certificate (manual upload or ACME request).

@@ -654,6 +654,21 @@ rejected with a warning instead of being pushed to agents.
 
 Certificates auto-renew 30 days before expiry.
 
+**A pending order never takes HTTPS down.** Selecting an ACME certificate keeps
+the site's generated self-signed leaf in place until the issued PEM actually
+reaches the control plane: the leaf is what the edge presents meanwhile, and the
+order runs alongside it. Without that fallback the site would have no
+certificate at all, and every handshake for it would fail with
+`ERR_SSL_VERSION_OR_CIPHER_MISMATCH` (Cloudflare reports "SSL handshake
+failed").
+
+Issuance runs on an agent marked as an **ACME issuer**. The embedded all-in-one
+data plane is marked automatically; a remote agent is a consumer until an
+operator marks it (see [ACME issuer scope](#acme-issuer-scope)). When no issuer
+agent serves the site, the certificate read APIs return a warning that the order
+will never run — the site keeps serving the fallback leaf, and the certificate
+stays `pending` until an issuer is designated or the PEM is uploaded.
+
 ### Manual Upload
 
 ```
@@ -1203,7 +1218,11 @@ credentials come from the issuer's own runtime.
   agent detail panel.
 
 A control-plane-only deployment with no embedded issuer has no issuer until one
-is marked. A remote issuer that is marked (and assigned to the site) can return
+is marked. A certificate whose site no issuer serves cannot complete its order:
+the console shows the certificate as `pending` and its `warnings` say the order
+will never run, while the site keeps serving the generated fallback leaf (see
+[Automatic (ACME / Let's Encrypt)](#automatic-acme--lets-encrypt)). A remote
+issuer that is marked (and assigned to the site) can return
 its issued PEM over the authenticated `PublishCertificate` gRPC call: the
 control plane validates the caller, the site assignment, the certificate's
 hostname set, the key/leaf pair and the certificate's validity before promoting

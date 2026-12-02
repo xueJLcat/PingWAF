@@ -162,32 +162,101 @@ pub(crate) fn covers(cert_pem: &str, names: &[String]) -> bool {
         .all(|name| stored.iter().any(|held| held == name))
 }
 
+/// Whether the certificate source a site is switching to can already serve.
+///
+/// A site leaves self-signed mode as soon as the operator selects a certificate
+/// row or starts an ACME order, but "selected" is not the same as "servable": a
+/// freshly created ACME row carries no PEM until the order completes, and an
+/// uploaded row can be selected before its material arrives. Releasing the
+/// generated leaf at that point leaves the site with no certificate anywhere,
+/// so the edge pushes an HTTPS listener with nothing to present and every
+/// handshake for that host fails (issue #132) — Cloudflare reports 525,
+/// browsers `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`.
+///
+/// The material is therefore only released once the replacement really carries
+/// a key pair; until then the generated leaf keeps the site reachable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replacement {
+    /// The selected row (or an upload in the same request) carries a complete
+    /// PEM pair, so the generated leaf is no longer needed.
+    Ready,
+    /// Nothing servable yet (a pending ACME order, or a selected row without
+    /// material): keep the generated leaf as the fallback.
+    Pending,
+}
+
+/// Whether the generated leaf stored on a row still serves the site as-is.
+///
+/// Deliberately independent of self-signed *mode*: a site whose selected
+/// certificate or ACME order is still pending is served by this leaf as its
+/// fallback, and the same "covers the hostnames and is not close to expiry"
+/// rule decides whether it has to be (re)issued.
+fn generated_is_usable(
+    domain: &str,
+    alternates: &[String],
+    stored: StoredCert<'_>,
+    now: DateTime<Utc>,
+) -> bool {
+    if !is_generated(stored.issuer) {
+        return false;
+    }
+    let names = hostnames(domain, alternates);
+    stored.cert_pem.is_some_and(|pem| covers(pem, &names))
+        && !needs_renewal(stored.expires_at, now, RENEW_BEFORE_DAYS)
+}
+
 /// Decides what a posture write does with the certificate columns.
 ///
 /// Precedence is the caller's job for anything beyond the generated material
 /// (an upload, a selected certificate row or an ACME order all arrive as
 /// `self_signed == false`), so this only has to answer "issue, keep or clear".
+///
+/// The invariant the non-self-signed branch enforces is the fix for issue
+/// #132: an HTTPS site must never be left without material the edge can serve.
+/// A replacement that cannot serve yet keeps (or gets) a generated leaf as the
+/// fallback; the leaf is released only once the replacement really carries a
+/// key pair.
 pub fn resolve(
     self_signed: bool,
     domain: &str,
     alternates: &[String],
     stored: StoredCert<'_>,
+    replacement: Replacement,
     now: DateTime<Utc>,
 ) -> Result<CertAction, MtlsError> {
     if !self_signed {
-        // The site moved to another source; drop material we generated, but
-        // leave an uploaded PEM where the operator put it.
-        return Ok(if is_generated(stored.issuer) {
-            CertAction::Clear
-        } else {
+        if is_generated(stored.issuer) {
+            // The operator's switch takes effect only when the replacement can
+            // actually present a certificate; until then the leaf is what
+            // keeps the site reachable.
+            if replacement == Replacement::Ready {
+                return Ok(CertAction::Clear);
+            }
+            return Ok(
+                if generated_is_usable(domain, alternates, stored, now) {
+                    CertAction::Keep
+                } else {
+                    CertAction::Set(issue(domain, alternates, SITE_CERT_DAYS)?)
+                },
+            );
+        }
+        // Material the operator owns (an uploaded PEM on the posture row) is
+        // never replaced by a generated leaf.
+        if stored.cert_pem.is_some_and(|pem| !pem.trim().is_empty()) {
+            return Ok(CertAction::Keep);
+        }
+        // Nothing servable anywhere: a row that predates this rule, or a
+        // selection that arrived without material. Issue a leaf now instead of
+        // waiting for the repair pass — an HTTPS site without a certificate
+        // fails every handshake in the meantime.
+        return Ok(if replacement == Replacement::Ready {
             CertAction::Keep
+        } else {
+            CertAction::Set(issue(domain, alternates, SITE_CERT_DAYS)?)
         });
     }
 
-    let names = hostnames(domain, alternates);
-    let usable = is_generated(stored.issuer)
-        && stored.cert_pem.is_some_and(|pem| covers(pem, &names));
-    if usable && !needs_renewal(stored.expires_at, now, RENEW_BEFORE_DAYS) {
+    if generated_is_usable(domain, alternates, stored, now) {
         return Ok(CertAction::Keep);
     }
     Ok(CertAction::Set(issue(domain, alternates, SITE_CERT_DAYS)?))
@@ -255,9 +324,15 @@ mod tests {
 
     #[test]
     fn switching_to_self_signed_issues_a_certificate() {
-        let action =
-            resolve(true, "example.com", &[], StoredCert::default(), now())
-                .unwrap();
+        let action = resolve(
+            true,
+            "example.com",
+            &[],
+            StoredCert::default(),
+            Replacement::Pending,
+            now(),
+        )
+        .unwrap();
         assert!(matches!(action, CertAction::Set(_)));
     }
 
@@ -273,6 +348,7 @@ mod tests {
                 cert_pem: Some(&issued.cert_pem),
                 expires_at: Some(issued.expires_at),
             },
+            Replacement::Pending,
             now(),
         )
         .unwrap();
@@ -291,6 +367,7 @@ mod tests {
                 cert_pem: Some(&issued.cert_pem),
                 expires_at: Some(issued.expires_at),
             },
+            Replacement::Pending,
             now(),
         )
         .unwrap();
@@ -309,6 +386,7 @@ mod tests {
                 cert_pem: Some(&issued.cert_pem),
                 expires_at: Some(now() + Duration::days(1)),
             },
+            Replacement::Pending,
             now(),
         )
         .unwrap();
@@ -326,6 +404,7 @@ mod tests {
                 cert_pem: Some("pem"),
                 expires_at: None,
             },
+            Replacement::Ready,
             now(),
         )
         .unwrap();
@@ -340,10 +419,122 @@ mod tests {
                 cert_pem: Some("pem"),
                 expires_at: None,
             },
+            Replacement::Ready,
             now(),
         )
         .unwrap();
         assert_eq!(uploaded, CertAction::Keep);
+    }
+
+    /// Issue #132: selecting an ACME certificate (or a row whose PEM has not
+    /// arrived) used to release the generated leaf immediately. The site then
+    /// had no certificate anywhere — the pending order was the only source and
+    /// it had nothing yet — so the edge pushed a TLS listener with no material
+    /// and every handshake for that host failed with Cloudflare 525 /
+    /// `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`.
+    ///
+    /// The generated leaf has to keep serving until the replacement can.
+    #[test]
+    fn a_pending_replacement_keeps_the_generated_leaf_serving() {
+        let issued = issue("sub.example.com", &[], SITE_CERT_DAYS).unwrap();
+        let pending = resolve(
+            false,
+            "sub.example.com",
+            &[],
+            StoredCert {
+                issuer: Some(SELF_SIGNED_ISSUER),
+                cert_pem: Some(&issued.cert_pem),
+                expires_at: Some(issued.expires_at),
+            },
+            Replacement::Pending,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(
+            pending,
+            CertAction::Keep,
+            "a selected-but-unservable certificate must not take TLS down"
+        );
+    }
+
+    /// A site that enables HTTPS while its replacement cannot serve and has no
+    /// leaf of its own (a row that predates this rule, or a selection that arrived
+    /// without material) gets one issued immediately rather than waiting for the
+    /// repair pass — an HTTPS site without a certificate fails every handshake.
+    #[test]
+    fn a_pending_replacement_without_material_gets_a_fallback_leaf() {
+        let action = resolve(
+            false,
+            "sub.example.com",
+            &[],
+            StoredCert::default(),
+            Replacement::Pending,
+            now(),
+        )
+        .unwrap();
+        assert!(matches!(action, CertAction::Set(_)));
+    }
+
+    /// Material the operator uploaded onto the posture row itself is never replaced
+    /// by a generated leaf, even while a selection is still pending.
+    #[test]
+    fn an_uploaded_inline_certificate_survives_a_pending_selection() {
+        let action = resolve(
+            false,
+            "sub.example.com",
+            &[],
+            StoredCert {
+                issuer: Some("Let's Encrypt"),
+                cert_pem: Some("-----BEGIN CERTIFICATE-----"),
+                expires_at: None,
+            },
+            Replacement::Pending,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(action, CertAction::Keep);
+    }
+
+    /// A fallback leaf that no longer covers the site's hostnames (the domain was
+    /// edited) is reissued, so the fallback keeps matching the site it serves.
+    #[test]
+    fn a_fallback_leaf_for_the_old_hostnames_is_reissued() {
+        let issued = issue("old.example.com", &[], SITE_CERT_DAYS).unwrap();
+        let action = resolve(
+            false,
+            "sub.example.com",
+            &[],
+            StoredCert {
+                issuer: Some(SELF_SIGNED_ISSUER),
+                cert_pem: Some(&issued.cert_pem),
+                expires_at: Some(issued.expires_at),
+            },
+            Replacement::Pending,
+            now(),
+        )
+        .unwrap();
+        assert!(matches!(action, CertAction::Set(_)));
+    }
+
+    /// Once the replacement really carries a key pair, the fallback leaf is
+    /// released exactly as before — otherwise the operator's switch would look
+    /// ignored (the data plane prefers the inline PEM over a selected row).
+    #[test]
+    fn a_ready_replacement_releases_the_generated_leaf() {
+        let ready = resolve(
+            false,
+            "sub.example.com",
+            &[],
+            StoredCert {
+                issuer: Some(SELF_SIGNED_ISSUER),
+                cert_pem: Some("pem"),
+                expires_at: None,
+            },
+            Replacement::Ready,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(ready, CertAction::Clear);
     }
 
     #[test]
@@ -357,6 +548,7 @@ mod tests {
                 cert_pem: Some("pem"),
                 expires_at: Some(now() + Duration::days(90)),
             },
+            Replacement::Pending,
             now(),
         )
         .unwrap();

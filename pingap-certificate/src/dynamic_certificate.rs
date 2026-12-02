@@ -28,11 +28,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Instant;
 #[cfg(feature = "openssl")]
 use tracing::info;
-#[cfg(feature = "tls-rustls")]
-use tracing::warn;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -40,6 +40,67 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 // - No SNI (Server Name Indication) is provided in TLS handshake
 // - No matching certificate is found for the requested domain
 pub static DEFAULT_SERVER_NAME: &str = "*";
+
+/// How long one unmatched SNI name stays quiet after being reported.
+///
+/// A missing name is not Internet background noise when an operator just
+/// pointed a hostname at this edge: the handshake fails and, at `DEBUG`, there
+/// is nothing to find (issue #132). Reporting each name once per window keeps
+/// the signal while preserving the flood protection the 2026-10-18 audit asked
+/// for.
+const UNMATCHED_SNI_REPORT_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(600);
+
+/// Hard ceiling on `WARN` lines per window across every name.
+///
+/// The per-name suppression alone does not bound a scanner cycling through
+/// random names: every new name would be "new" and reported. A global budget
+/// keeps the log at a handful of lines per window — enough to show the
+/// operator's own hostname — and drops the rest back to `DEBUG`.
+const UNMATCHED_SNI_MAX_REPORTS: u32 = 64;
+
+/// Per-window report state: the names already reported and how much of the
+/// global budget is spent.
+#[derive(Debug, Default)]
+struct UnmatchedSniReports {
+    /// Names reported in the current window; at most
+    /// [`UNMATCHED_SNI_MAX_REPORTS`] entries.
+    names: AHashMap<String, ()>,
+    window_start: Option<Instant>,
+    reported: u32,
+}
+
+/// Reports an unmatched SNI at `WARN` at most once per name per window, and at
+/// most [`UNMATCHED_SNI_MAX_REPORTS`] lines per window overall.
+static UNMATCHED_SNI_REPORTS: Mutex<Option<UnmatchedSniReports>> =
+    Mutex::new(None);
+
+/// Whether this handshake should report its unmatched SNI.
+fn should_report_unmatched_sni(sni: &str, now: Instant) -> bool {
+    let mut guard = match UNMATCHED_SNI_REPORTS.lock() {
+        Ok(guard) => guard,
+        // A poisoned lock only costs the suppression, never the handshake.
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let reports = guard.get_or_insert_with(UnmatchedSniReports::default);
+    let window_expired = reports.window_start.is_none_or(|start| {
+        now.duration_since(start) >= UNMATCHED_SNI_REPORT_INTERVAL
+    });
+    if window_expired {
+        reports.names.clear();
+        reports.window_start = Some(now);
+        reports.reported = 0;
+    }
+    if reports.reported >= UNMATCHED_SNI_MAX_REPORTS {
+        return false;
+    }
+    if reports.names.contains_key(sni) {
+        return false;
+    }
+    reports.names.insert(sni.to_string(), ());
+    reports.reported = reports.reported.saturating_add(1);
+    true
+}
 
 /// Builds the certificate store (domain -> certificate) from the
 /// configurations, keeping every entry of `previous` whose configuration
@@ -208,9 +269,19 @@ impl GlobalCertificate {
         // 3. Fall back to default certificate (DEFAULT_SERVER_NAME)
         // 4. Handle special case for CA certificates (self-signed)
         let Some(d) = self.provider.get(sni) else {
-            // debug, not error: scanners probe random SNI names, and an error
-            // per handshake is a log-flood lever (2026-10-18 audit).
-            debug!(target: LOG_TARGET, sni, "no match certificate");
+            // Reported once per name per window, not once per handshake: the
+            // 2026-10-18 audit demoted this to `DEBUG` because a scanner can
+            // drive unbounded volume, but a hostname the operator just pointed
+            // here then fails silently (issue #132). Suppression keeps both.
+            if should_report_unmatched_sni(sni, Instant::now()) {
+                warn!(
+                    target: LOG_TARGET,
+                    sni,
+                    "no match certificate; TLS handshakes for this server name will fail"
+                );
+            } else {
+                debug!(target: LOG_TARGET, sni, "no match certificate");
+            }
             return None;
         };
         if d.is_ca {
@@ -473,6 +544,62 @@ mod tests {
     use super::*;
     use pingap_config::CertificateConf;
     use pretty_assertions::assert_eq;
+
+    /// Issue #132: a hostname that reaches the edge without a certificate used
+    /// to log at `DEBUG` only, so the operator saw a failing handshake and
+    /// nothing in the log. It is now reported at `WARN`, but still bounded: at
+    /// most once per name per window and at most
+    /// [`UNMATCHED_SNI_MAX_REPORTS`] lines per window overall, so a scanner
+    /// cycling through random names cannot flood the log.
+    ///
+    /// One test covers the whole static (test threads run in parallel, and the
+    /// suppression state is global), with a timeline that only moves forward.
+    #[test]
+    fn unmatched_sni_reports_are_deduplicated_and_capped() {
+        let t0 = Instant::now();
+        assert!(should_report_unmatched_sni("issue-132-a.example.com", t0));
+        assert!(
+            !should_report_unmatched_sni(
+                "issue-132-a.example.com",
+                t0 + std::time::Duration::from_secs(1)
+            ),
+            "the second handshake inside the window stays quiet"
+        );
+
+        // A full window later the budget and the seen names reset.
+        let window = t0 + UNMATCHED_SNI_REPORT_INTERVAL;
+        assert!(
+            should_report_unmatched_sni("issue-132-a.example.com", window),
+            "the name is reported again once the window passes"
+        );
+        assert!(
+            should_report_unmatched_sni("issue-132-b.example.com", window),
+            "a different name has its own budget"
+        );
+
+        // Every further name is reported until the global cap is reached.
+        let mut reported = 2;
+        while reported < UNMATCHED_SNI_MAX_REPORTS {
+            assert!(should_report_unmatched_sni(
+                &format!("issue-132-flood-{reported}.example.com"),
+                window
+            ));
+            reported += 1;
+        }
+        assert!(
+            !should_report_unmatched_sni(
+                "issue-132-over-budget.example.com",
+                window
+            ),
+            "the global cap stops a scanner from flooding the log"
+        );
+
+        // The next window has a fresh budget.
+        assert!(should_report_unmatched_sni(
+            "issue-132-next-window.example.com",
+            window + UNMATCHED_SNI_REPORT_INTERVAL
+        ));
+    }
 
     fn get_tls_pem() -> (String, String) {
         // spellchecker:off

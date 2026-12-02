@@ -1629,9 +1629,22 @@ fn convert_proxy_config_with_handler(
                 );
                 d.join(",")
             };
-            let cert = site_certificate_conf(ssl, domains);
+            let cert = site_certificate_conf(ssl, domains.clone());
             if let Some(cert) = cert {
                 certificates.insert(format!("{site_id}_cert"), cert);
+            } else {
+                // The listener is up for this site but nothing can be
+                // presented for its SNI, so every handshake for these names
+                // fails (Cloudflare 525 / ERR_SSL_VERSION_OR_CIPHER_MISMATCH).
+                // The control plane is supposed to keep a generated leaf as
+                // the fallback (issue #132), so reaching this point means the
+                // bundle arrived without material: say so instead of letting
+                // the operator discover it from the CDN.
+                warn!(target: LOG_TARGET,
+                    site = %site.domain,
+                    domains = %domains,
+                    "site has HTTPS enabled but no certificate material; handshakes for it will fail"
+                );
             }
         }
 
@@ -5531,6 +5544,43 @@ mod tests {
         assert_eq!(cert.domains.as_deref(), Some("a.example.com"));
         assert_eq!(cert.dns_challenge, None);
         assert_eq!(cert.dns_provider, None);
+    }
+
+    /// Issue #132: while an ACME order is pending the site is served by the
+    /// generated leaf (the control plane keeps it as the fallback). The same
+    /// entry has to keep the ACME marker, or keeping the site reachable would
+    /// silently stop the order from ever completing.
+    #[test]
+    fn a_fallback_leaf_does_not_disable_the_acme_order() {
+        let mut site = site_rules("site1", "sub.example.com");
+        site.upstreams = vec![pool("", vec![peer("10.0.0.1:8080")])];
+        let mut ssl = acme_ssl();
+        ssl.cert_pem = "LEAF".to_string();
+        ssl.key_pem = "LEAFKEY".to_string();
+        ssl.acme_enabled = true;
+        site.ssl_config = Some(ssl);
+
+        let config = cached_rules_to_pingap_config(
+            &one_site_cache(site),
+            Path::new("/tmp/pingwaf-test-cache"),
+        )
+        .expect("config should build");
+
+        let cert = config
+            .certificates
+            .get("site1_cert")
+            .expect("the fallback leaf is served while the order runs");
+        assert_eq!(cert.domains.as_deref(), Some("sub.example.com"));
+        assert_eq!(
+            cert.tls_cert.as_deref(),
+            Some("LEAF"),
+            "the leaf must be present, or the handshake has nothing to present"
+        );
+        assert_eq!(
+            cert.acme.as_deref(),
+            Some("http://admin@example.com"),
+            "keeping the leaf must not drop the pending order"
+        );
     }
 
     #[test]

@@ -44,7 +44,7 @@ use crate::models::{
     trusted_header, visitor_site_grant, waf_settings, ResponseReplaceConfig,
     ResponseReplaceRule,
 };
-use crate::site_cert::{self, CertAction, StoredCert};
+use crate::site_cert::{self, CertAction, Replacement, StoredCert};
 
 pub(crate) const INGRESS_PROTOCOL_CONFLICT: &str = "site.ingress_protocol_conflict";
 
@@ -1160,17 +1160,26 @@ impl TlsPosture {
         Ok(next)
     }
 
-    pub(crate) fn apply_to(&self, active: &mut site_ssl::ActiveModel) {
+    pub(crate) fn apply_to(
+        &self,
+        active: &mut site_ssl::ActiveModel,
+        replacement: Replacement,
+    ) {
         active.https_enabled = Set(self.https_enabled);
         active.min_tls_version = Set(self.min_tls_version.clone());
         active.max_tls_version = Set(self.max_tls_version.clone());
         active.self_signed = Set(self.self_signed);
         active.certificate_id = Set(self.certificate_id);
-        if self.certificate_id.is_some() {
+        if self.certificate_id.is_some() && replacement == Replacement::Ready {
             // Legacy certificates live in `site_ssl.cert_pem/key_pem`; the
             // data plane used to prefer that copy over the selected row, which
             // made "switch certificate" look like it did nothing. Clear the
-            // shadow copy when a managed certificate is selected.
+            // shadow copy once the selected row can actually serve.
+            //
+            // Not while it is still pending (issue #132): the inline copy is
+            // then the site's only certificate, and dropping it makes every
+            // handshake for the site fail until the order completes — or
+            // forever, when no agent is allowed to run the order.
             active.cert_pem = Set(None);
             active.key_pem = Set(None);
         }
@@ -1196,6 +1205,36 @@ pub(crate) struct CertSource<'a> {
     pub uploaded: bool,
     /// The ACME address the request sets. `Some("")` clears it.
     pub acme_email: Option<&'a str>,
+}
+
+/// Whether a certificate row carries a complete PEM pair.
+fn has_pem_pair(cert: &site_certificates::Model) -> bool {
+    cert.cert_pem
+        .as_deref()
+        .is_some_and(|pem| !pem.trim().is_empty())
+        && cert
+            .key_pem
+            .as_deref()
+            .is_some_and(|pem| !pem.trim().is_empty())
+}
+
+/// Whether the certificate source this write points at can already serve.
+///
+/// The distinction decides whether the generated leaf may be released (see
+/// [`Replacement`]): a pending ACME order or a selected row whose PEM has not
+/// arrived yet must keep the leaf, or the site is left with no certificate at
+/// all and every handshake for it fails (issue #132).
+fn replacement_material(
+    uploaded: bool,
+    selected: Option<&site_certificates::Model>,
+) -> Replacement {
+    if uploaded {
+        return Replacement::Ready;
+    }
+    match selected {
+        Some(cert) if has_pem_pair(cert) => Replacement::Ready,
+        _ => Replacement::Pending,
+    }
 }
 
 /// Writes the certificate columns a posture write resolved to.
@@ -1297,11 +1336,28 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
     };
     let mut next = current.merged(req)?;
 
-    // A concrete certificate source outranks the generated leaf: an upload, a
-    // selected row (`merged` already cleared the switch for one) or an ACME
-    // order all mean "stop serving the self-signed certificate". The data
-    // plane prefers an inline PEM over an ACME order, so leaving the generated
-    // material in place would silently disable issuance.
+    // Whether the certificate the posture will point at after this write can
+    // already serve a handshake. `next.certificate_id` (not the request's) is
+    // what matters: a partial update that does not touch the selection still
+    // has to be judged against the row it keeps.
+    let selected = match next.certificate_id {
+        Some(cert_id) => {
+            site_certificates::Entity::find_by_id(cert_id)
+                .one(db)
+                .await?
+        },
+        None => None,
+    };
+    let replacement = replacement_material(source.uploaded, selected.as_ref());
+
+    // A concrete certificate source outranks the generated leaf once it can
+    // serve: an upload, a selected row (`merged` already cleared the switch for
+    // one) or an ACME order all mean "leave self-signed mode". The data plane
+    // prefers an inline PEM over an ACME order, so leaving the generated
+    // material in place after the replacement arrives would silently disable
+    // issuance — `resolve` releases it on `Replacement::Ready` for that reason.
+    // While the replacement is still pending the leaf is kept as the fallback
+    // (issue #132).
     let acme_email = match source.acme_email {
         // An explicit value wins, including `""` (clearing the address).
         Some(raw) => {
@@ -1336,6 +1392,7 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
         &site.domain,
         &site.alternate_domains,
         stored,
+        replacement,
         Utc::now(),
     )
     .map_err(|err| {
@@ -1365,7 +1422,7 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
     match existing {
         Some(row) => {
             let mut active: site_ssl::ActiveModel = row.into();
-            next.apply_to(&mut active);
+            next.apply_to(&mut active, replacement);
             apply_cert_action(&mut active, &action);
             active.update(db).await?;
         },
@@ -1399,7 +1456,7 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
                 http2_enabled: Set(true),
                 created_at: Set(Utc::now()),
             };
-            next.apply_to(&mut active);
+            next.apply_to(&mut active, replacement);
             apply_cert_action(&mut active, &action);
             active.insert(db).await?;
         },
@@ -3686,6 +3743,23 @@ async fn upsert_ssl(
         .one(&txn)
         .await?;
 
+    // This endpoint writes inline material directly, so a pair it just stored
+    // must survive `apply_to`; only a selected certificate that can already
+    // serve may release it.
+    let replacement = if uploaded_pair {
+        Replacement::Pending
+    } else {
+        match posture.certificate_id {
+            Some(cert_id) => {
+                let selected = site_certificates::Entity::find_by_id(cert_id)
+                    .one(&txn)
+                    .await?;
+                replacement_material(false, selected.as_ref())
+            },
+            None => Replacement::Pending,
+        }
+    };
+
     super::common::validate_acme_dns_provider(
         payload.acme_dns_provider.as_deref(),
         payload.acme_challenge_type.as_deref(),
@@ -3723,7 +3797,7 @@ async fn upsert_ssl(
             if let Some(config) = payload.acme_dns_config {
                 active.acme_dns_config = Set(Some(config));
             }
-            posture.apply_to(&mut active);
+            posture.apply_to(&mut active, replacement);
             let updated = active.update(&txn).await?;
             tracing::info!(site_id = %id, ssl = %row_id, "SSL configuration updated");
             updated
@@ -3761,7 +3835,7 @@ async fn upsert_ssl(
                 http2_enabled: Set(true),
                 created_at: Set(Utc::now()),
             };
-            posture.apply_to(&mut active);
+            posture.apply_to(&mut active, replacement);
             let inserted = active.insert(&txn).await?;
             tracing::info!(site_id = %id, ssl = %row_id, "SSL configuration created");
             inserted

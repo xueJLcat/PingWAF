@@ -14,13 +14,13 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-    QueryFilter, QuerySelect, TransactionTrait, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr,
+    EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
 };
 use tokio::task::JoinHandle;
 
 use crate::api::state::AppState;
-use crate::models::{site, site_ssl};
+use crate::models::{site, site_certificates, site_ssl};
 use crate::site_cert::{self, CertAction, StoredCert};
 
 /// One scan per hour. A generated leaf lives a year and renews with a month to
@@ -49,13 +49,28 @@ pub fn spawn(state: AppState) -> JoinHandle<()> {
     })
 }
 
-/// Issues or renews every self-signed site certificate that needs it.
+/// Issues or renews every generated site certificate that needs it.
 ///
-/// Returns how many rows were written. A single unreadable row is logged and
-/// skipped: one bad site must not stop the rest of the fleet from renewing.
+/// Two shapes are ours to maintain:
+///
+/// * a site in self-signed mode, and
+/// * a site whose selected certificate or ACME order cannot serve yet — the
+///   generated leaf is its fallback (issue #132), and it has to keep covering
+///   the site's hostnames and stay inside its renewal window.
+///
+/// A site whose own material is servable (an upload, a delivered ACME PEM, a
+/// selected row with a key pair) is left untouched. Returns how many rows were
+/// written. A single unreadable row is logged and skipped: one bad site must
+/// not stop the rest of the fleet from renewing.
 pub async fn reconcile(state: &AppState) -> Result<usize, DbErr> {
+    // `self_signed` implies `https_enabled` through the API, but a row written
+    // by an older version may disagree; both shapes are scanned.
     let rows = site_ssl::Entity::find()
-        .filter(site_ssl::Column::SelfSigned.eq(true))
+        .filter(
+            Condition::any()
+                .add(site_ssl::Column::SelfSigned.eq(true))
+                .add(site_ssl::Column::HttpsEnabled.eq(true)),
+        )
         .all(&state.db)
         .await?;
     let mut written = 0;
@@ -97,10 +112,17 @@ pub async fn reconcile(state: &AppState) -> Result<usize, DbErr> {
     Ok(written)
 }
 
-/// Issues or renews one site's self-signed certificate when it needs it.
+/// Issues or renews the generated leaf one site is served with, when needed.
 ///
-/// Returns whether a row was written. Does nothing for a site that is not in
-/// self-signed mode, so callers may pass any site (the clone path does).
+/// Returns whether a row was written. A site that has servable material of its
+/// own — an uploaded pair, a selected certificate that carries one — is left
+/// alone, so callers may pass any site (the clone path does).
+///
+/// The repair case matters as much as the renewal one: a site that enabled
+/// HTTPS while its replacement could not serve (or whose leaf a previous
+/// version released too early) has no material at all, and the edge then fails
+/// every handshake for it. A leaf is issued here so an upgraded deployment
+/// recovers without an operator clicking anything.
 pub(crate) async fn issue_if_needed<C: ConnectionTrait>(
     db: &C,
     site: &site::Model,
@@ -114,7 +136,27 @@ pub(crate) async fn issue_if_needed<C: ConnectionTrait>(
     else {
         return Ok(false);
     };
-    if !row.self_signed {
+
+    // A selected certificate that can already serve owns the handshake; the
+    // generated leaf would never be presented.
+    if !row.self_signed && !row.https_enabled {
+        return Ok(false);
+    }
+    if let Some(cert_id) = row.certificate_id {
+        let selected = site_certificates::Entity::find_by_id(cert_id)
+            .one(db)
+            .await?;
+        if selected.as_ref().is_some_and(has_pem_pair) {
+            return Ok(false);
+        }
+    }
+
+    // Material the operator uploaded onto the posture row itself is theirs.
+    let has_inline = row
+        .cert_pem
+        .as_deref()
+        .is_some_and(|pem| !pem.trim().is_empty());
+    if has_inline && !site_cert::is_generated(row.issuer.as_deref()) {
         return Ok(false);
     }
 
@@ -123,11 +165,16 @@ pub(crate) async fn issue_if_needed<C: ConnectionTrait>(
         cert_pem: row.cert_pem.as_deref(),
         expires_at: row.expires_at,
     };
+    // Self-signed mode and fallback mode share the same material rule: keep a
+    // leaf that covers the hostnames and is not close to expiry, issue
+    // otherwise. `Replacement::Pending` says "the replacement is not serving
+    // yet", which is exactly why the leaf is (or is about to become) needed.
     let action = site_cert::resolve(
         true,
         &site.domain,
         &site.alternate_domains,
         stored,
+        site_cert::Replacement::Pending,
         Utc::now(),
     )
     .map_err(|err| DbErr::Custom(err.to_string()))?;
@@ -149,4 +196,15 @@ pub(crate) async fn issue_if_needed<C: ConnectionTrait>(
         "issued a self-signed site certificate"
     );
     Ok(true)
+}
+
+/// Whether a certificate row carries a complete PEM pair.
+fn has_pem_pair(cert: &site_certificates::Model) -> bool {
+    cert.cert_pem
+        .as_deref()
+        .is_some_and(|pem| !pem.trim().is_empty())
+        && cert
+            .key_pem
+            .as_deref()
+            .is_some_and(|pem| !pem.trim().is_empty())
 }

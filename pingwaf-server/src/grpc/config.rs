@@ -828,7 +828,17 @@ fn ssl_to_proto(
     // installations that predate the certificate table (their `site_ssl` row
     // still carries the old material).
     let material = match row.certificate_id {
-        Some(_) => selected.and_then(|cert| cert.cert_pem.as_ref().zip(cert.key_pem.as_ref())),
+        Some(_) => selected.and_then(|cert| {
+            cert.cert_pem.as_ref().zip(cert.key_pem.as_ref())
+                .filter(|(leaf, key)| !leaf.trim().is_empty() && !key.trim().is_empty())
+                .or_else(|| {
+                    if crate::site_cert::is_generated(row.issuer.as_deref()) {
+                        row.cert_pem.as_ref().zip(row.key_pem.as_ref())
+                    } else {
+                        None
+                    }
+                })
+        }),
         None => row.cert_pem.as_ref().zip(row.key_pem.as_ref()),
     };
     let (mut cert_pem, mut key_pem) = material
