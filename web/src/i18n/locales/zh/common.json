@@ -1709,7 +1709,7 @@
       "editRule": "编辑规则",
       "dialogDescription": "重写匹配条件的流量。",
       "rulesTitle": "规则",
-      "reorderHint": "优先级数值越小越先执行，使用箭头调整顺序。",
+      "reorderHint": "优先级数值越小越先执行。箭头可按执行顺序跨页移动规则；恢复默认排序即可使用。",
       "emptyDescription": "创建规则以重写请求或响应。",
       "direction": "方向",
       "dir": {

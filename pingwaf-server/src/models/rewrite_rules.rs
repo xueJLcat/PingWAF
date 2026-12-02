@@ -1,7 +1,16 @@
 //! `rewrite_rules` — per-site request/response rewrite rules.
 
 use sea_orm::entity::prelude::*;
+use sea_orm::{QueryOrder, Select};
 use serde::{Deserialize, Serialize};
+
+pub(crate) fn ordered(site_id: Uuid) -> Select<Entity> {
+    Entity::find()
+        .filter(Column::SiteId.eq(site_id))
+        .order_by_asc(Column::Priority)
+        .order_by_asc(Column::Name)
+        .order_by_asc(Column::Id)
+}
 
 #[derive(
     Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize,

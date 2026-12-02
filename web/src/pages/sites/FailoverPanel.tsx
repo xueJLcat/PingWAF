@@ -1,10 +1,10 @@
-import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Card, CardBody, CardHeader } from '@/components/ui/Card'
 import { Select } from '@/components/ui/Select'
 import { SkeletonCard } from '@/components/ui/Skeleton'
+import { ErrorState } from '@/components/ErrorState'
 import { useToast } from '@/components/ui/Toast'
 import { errorMessage } from '@/api/errors'
 import { useCanWrite } from '@/hooks'
@@ -39,26 +39,25 @@ export function FailoverPanel() {
     queryFn: () => failoverApi.get(siteId),
     enabled: Boolean(siteId),
   })
-  // Local override for optimistic UI; falls back to the server value so the
-  // form stays editable without mirroring query state into an effect.
-  const [override, setOverride] = useState<FailoverPolicy | null>(null)
-  const policy = override ?? query.data?.failover_policy ?? null
-
   const save = useMutation({
     mutationFn: (next: FailoverPolicy) => failoverApi.update(siteId, next),
     onSuccess: (updated) => {
       toast.success(t('pages.sites.failover.saved'))
-      setOverride(updated.failover_policy)
+      queryClient.setQueryData(failoverKeys.all(siteId), updated)
       void queryClient.invalidateQueries({
         queryKey: failoverKeys.all(siteId),
       })
     },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => {
+      toast.error(errorMessage(e))
+      void query.refetch()
+    },
   })
 
   if (query.isPending) return <SkeletonCard />
-  if (query.isError || !query.data || policy === null) return null
+  if (!query.data) return <ErrorState error={query.error} onRetry={() => query.refetch()} retrying={query.isFetching} />
 
+  const policy = query.data.failover_policy
   const defaultHint = query.data.default_fail_open
     ? t('pages.sites.failover.defaultOpen')
     : t('pages.sites.failover.defaultClosed')
@@ -85,7 +84,6 @@ export function FailoverPanel() {
           disabled={!canWrite || save.isPending}
           onChange={(e) => {
             const next = e.target.value as FailoverPolicy
-            setOverride(next)
             if (next !== query.data.failover_policy) save.mutate(next)
           }}
         />

@@ -24,12 +24,13 @@ use crate::api::common::{
 };
 use crate::api::error::ApiError;
 use crate::api::sites::{
-    load_tls_posture, save_tls_posture, touch_site, CertSource, TlsPosture,
+    finish_site_change, load_tls_posture, save_tls_posture, touch_site, touch_site_in, CertSource, TlsPosture,
     TlsPostureRequest,
 };
 use crate::api::state::AppState;
 use crate::api::validation::{validate_certificate_and_key, validate_pem_pair};
 use crate::auth::{AdminUser, AuthUser};
+use crate::config_history::{begin_site_change, commit_site_change, lock_site_change};
 use crate::grpc::notify_config_changed;
 use crate::models::{
     acme_challenge, agent, certificate_events, certificate_links, site,
@@ -1098,11 +1099,12 @@ async fn link_certificate(
     Json(payload): Json<LinkCertificateRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    let site = load_site_write(&state.db, id, &current).await?;
+    let tx = begin_site_change(&state.db, id).await?;
+    let site = load_site_write(&tx, id, &current).await?;
 
     let certificate =
         site_certificates::Entity::find_by_id(payload.certificate_id)
-            .one(&state.db)
+            .lock_exclusive().one(&tx)
             .await?
             .ok_or_else(|| {
                 ApiError::NotFound(format!(
@@ -1120,12 +1122,12 @@ async fn link_certificate(
     let owner = certificate.site_id.ok_or_else(|| {
         ApiError::BadRequest("certificate is not bound to any site".to_string())
     })?;
-    load_site_read(&state.db, owner, &current).await?;
+    load_site_read(&tx, owner, &current).await?;
 
     let exists = certificate_links::Entity::find()
         .filter(certificate_links::Column::SiteId.eq(site.id))
         .filter(certificate_links::Column::CertificateId.eq(certificate.id))
-        .one(&state.db)
+        .one(&tx)
         .await?
         .is_some();
     if exists {
@@ -1134,6 +1136,7 @@ async fn link_certificate(
         // `409`. The certificate row loaded above is reused — the idempotent
         // path costs the three decoration reads below and never a second
         // `find_by_id`.
+        tx.commit().await?;
         let owned_here = certificate.site_id == Some(site.id);
         let mut response = decorate_certificate(&state, certificate).await;
         // Owner first, then the share — the same precedence the certificate
@@ -1149,15 +1152,14 @@ async fn link_certificate(
         certificate_id: Set(certificate.id),
         linked_at: Set(Utc::now()),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
     // The site's bundle now carries the PEM, so its agents have to re-pull -
     // the same side effect the certificate-side bindings endpoint performs.
     // Without it a share created here would reach the edge only on the next
     // unrelated configuration change.
-    touch_site(&state, site.id).await?;
-    notify_config_changed(&state, site.id, Some(&current.email)).await;
+    finish_site_change(&state, tx, site.id, &current.email).await?;
 
     // Same decorated shape as the idempotent branch and as every other
     // certificate response, so a caller cannot tell the two paths apart.
@@ -1174,13 +1176,14 @@ async fn unlink_certificate(
 ) -> Result<StatusCode, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let cert_id = parse_uuid(&cert_id, "certificate id")?;
-    let site = load_site_write(&state.db, id, &current).await?;
+    let tx = begin_site_change(&state.db, id).await?;
+    let site = load_site_write(&tx, id, &current).await?;
 
     // Unlinking the selected certificate would silently drop TLS; require the
     // operator to clear or replace it first.
     let posture = site_ssl::Entity::find()
         .filter(site_ssl::Column::SiteId.eq(site.id))
-        .one(&state.db)
+        .one(&tx)
         .await?;
     if posture.and_then(|row| row.certificate_id) == Some(cert_id) {
         return Err(ApiError::Conflict(
@@ -1192,13 +1195,14 @@ async fn unlink_certificate(
     let result = certificate_links::Entity::delete_many()
         .filter(certificate_links::Column::SiteId.eq(site.id))
         .filter(certificate_links::Column::CertificateId.eq(cert_id))
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
     if result.rows_affected == 0 {
         return Err(ApiError::NotFound(format!(
             "certificate link {cert_id} not found"
         )));
     }
+    finish_site_change(&state, tx, id, &current.email).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1320,12 +1324,15 @@ async fn create_certificate(
     Json(payload): Json<CreateCertificateRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    let site = load_site_write(&state.db, id, &current).await?;
+    let tx = begin_site_change(&state.db, id).await?;
+    let site = load_site_write(&tx, id, &current).await?;
     if let Some(agent_id) = payload.acme_issuer_agent_id {
-        validate_acme_issuer_agent(&state.db, Some(&site), agent_id).await?;
+        validate_acme_issuer_agent(&tx, Some(&site), agent_id).await?;
     }
 
-    let model = insert_certificate(&state.db, Some(&site), payload).await?;
+    let model = insert_certificate(&tx, Some(&site), payload).await?;
+    touch_site_in(&tx, id).await?;
+    commit_site_change(tx, id, &current.email).await?;
     announce_certificate_created(&state, &model, Some(&current.email)).await;
     // Advisory only: a certificate naming hosts this site does not serve is
     // saved anyway, with the mismatch reported back to the operator.
@@ -1341,7 +1348,7 @@ async fn create_certificate(
 /// certificate belongs to a site) actually serve that site; otherwise the
 /// designation would hand the credential to a node that can never publish.
 async fn validate_acme_issuer_agent(
-    db: &sea_orm::DatabaseConnection,
+    db: &impl ConnectionTrait,
     site: Option<&site::Model>,
     agent_id: Uuid,
 ) -> Result<(), ApiError> {
@@ -1373,7 +1380,7 @@ async fn validate_acme_issuer_agent(
 /// Takes the connection explicitly so callers can run it inside a transaction:
 /// `create_global_certificate` must not leave a certificate behind when the
 /// attached TLS posture fails to validate. Side effects that assume the row is
-/// committed — the audit event, the site touch and the agent push — belong to
+/// committed — the audit event and the agent push — belong to
 /// [`announce_certificate_created`], run after the surrounding transaction
 /// commits.
 async fn insert_certificate<C: ConnectionTrait>(
@@ -1553,13 +1560,6 @@ async fn announce_certificate_created(
     let Some(site_id) = model.site_id else {
         return;
     };
-    if let Err(err) = touch_site(state, site_id).await {
-        tracing::warn!(
-            cert_id = %model.id,
-            error = %err,
-            "could not touch the site after certificate creation"
-        );
-    }
     notify_config_changed(state, site_id, actor).await;
 }
 
@@ -1573,7 +1573,7 @@ async fn show_certificate(
     let target = parse_uuid(&cert_id, "certificate id")?;
     load_site_read(&state.db, id, &current).await?;
 
-    let row = find_certificate(&state, id, target).await?;
+    let row = find_certificate(&state.db, id, target).await?;
     let served = site_hostname_index(&state, std::iter::once(id)).await;
     let owners = HashMap::from([(target, row.site_id)]);
     let bound =
@@ -1597,14 +1597,16 @@ async fn update_certificate(
 ) -> Result<Json<CertificateResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&cert_id, "certificate id")?;
-    let site = load_site_write(&state.db, id, &current).await?;
+    let tx = begin_site_change(&state.db, id).await?;
+    let site = load_site_write(&tx, id, &current).await?;
 
-    let row = find_certificate(&state, id, target).await?;
+    let row = find_certificate(&tx, id, target).await?;
     let updated =
-        apply_certificate_update(&state, Some(&site), row, payload).await?;
+        apply_certificate_update(&tx, Some(&site), row, payload).await?;
 
     tracing::info!(site_id = %id, cert_id = %target, "certificate updated");
-    touch_site(&state, id).await?;
+    touch_site_in(&tx, id).await?;
+    commit_site_change(tx, id, &current.email).await?;
     // A shared certificate can be served by several sites, so every one of them
     // has to re-pull — not only the owner. Replacing the PEM of a certificate
     // another site links would otherwise reach the edge only on its next
@@ -1639,7 +1641,7 @@ async fn update_certificate(
 /// site-scoped step — the ACME wildcard guard, which needs the site's hostname
 /// set to compare against.
 async fn apply_certificate_update(
-    state: &AppState,
+    db: &impl ConnectionTrait,
     site: Option<&site::Model>,
     row: site_certificates::Model,
     payload: UpdateCertificateRequest,
@@ -1770,7 +1772,7 @@ async fn apply_certificate_update(
     }
     if let Some(issuer) = payload.acme_issuer_agent_id {
         if let Some(agent_id) = issuer {
-            validate_acme_issuer_agent(&state.db, site, agent_id).await?;
+            validate_acme_issuer_agent(db, site, agent_id).await?;
         }
         active.acme_issuer_agent_id = Set(issuer);
     }
@@ -1789,7 +1791,7 @@ async fn apply_certificate_update(
     }
     active.updated_at = Set(Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(db).await?;
     Ok(updated)
 }
 
@@ -1820,12 +1822,14 @@ async fn notify_certificate_users(
     sites.dedup();
 
     for site_id in sites {
-        if let Err(err) = touch_site(state, site_id).await {
-            tracing::warn!(
-                %site_id,
-                error = %err,
-                "could not touch a site that uses this certificate"
-            );
+        if Some(site_id) != owner {
+            if let Err(err) = touch_site(state, site_id).await {
+                tracing::warn!(
+                    %site_id,
+                    error = %err,
+                    "could not touch a site that uses this certificate"
+                );
+            }
         }
         notify_config_changed(state, site_id, actor).await;
     }
@@ -1840,7 +1844,7 @@ async fn delete_certificate(
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&cert_id, "certificate id")?;
     load_site_write(&state.db, id, &current).await?;
-    find_certificate(&state, id, target).await?;
+    find_certificate(&state.db, id, target).await?;
 
     delete_certificate_row(&state, &current, Some(id), target).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -1865,11 +1869,16 @@ async fn delete_certificate_row(
     owner: Option<Uuid>,
     target: Uuid,
 ) -> Result<(), ApiError> {
+    let tx = state.db.begin().await?;
+    if let Some(id) = owner { lock_site_change(&tx, id).await?; }
+    if lock_certificate(&tx, target).await?.site_id != owner {
+        return Err(ApiError::Conflict("certificate owner changed; reload and retry".into()));
+    }
     // Same predicate as the usage endpoint, same index:
     // `idx_site_ssl_certificate_id` (migration `m20240101_000091`).
     let in_use: Vec<Uuid> = site_ssl::Entity::find()
         .filter(site_ssl::Column::CertificateId.eq(target))
-        .all(&state.db)
+        .all(&tx)
         .await?
         .into_iter()
         .map(|row| row.site_id)
@@ -1892,7 +1901,7 @@ async fn delete_certificate_row(
     // site the console never offers an unbind button for.
     let mut bound: Vec<Uuid> = certificate_links::Entity::find()
         .filter(certificate_links::Column::CertificateId.eq(target))
-        .all(&state.db)
+        .all(&tx)
         .await?
         .into_iter()
         .filter(|link| !is_owner_self_link(link.site_id, owner))
@@ -1912,7 +1921,7 @@ async fn delete_certificate_row(
     }
 
     site_certificates::Entity::delete_by_id(target)
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
 
     // Shared uses must not outlive the certificate. `site_certificate_links`
@@ -1925,9 +1934,15 @@ async fn delete_certificate_row(
     // here.
     certificate_links::Entity::delete_many()
         .filter(certificate_links::Column::CertificateId.eq(target))
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
 
+    if let Some(id) = owner {
+        touch_site_in(&tx, id).await?;
+        commit_site_change(tx, id, &current.email).await?;
+    } else {
+        tx.commit().await?;
+    }
     tracing::info!(site_id = ?owner, cert_id = %target, "certificate deleted");
     // Deleting the certificate cascades to its events, so the deletion's own
     // audit trail must not point at the deleted row — referencing it violates
@@ -1945,7 +1960,6 @@ async fn delete_certificate_row(
         tracing::warn!(%err, "failed to write certificate event");
     }
     if let Some(owner) = owner {
-        touch_site(state, owner).await?;
         notify_config_changed(state, owner, Some(&current.email)).await;
     }
     Ok(())
@@ -1959,9 +1973,10 @@ async fn renew_certificate(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&cert_id, "certificate id")?;
-    let site = load_site_write(&state.db, id, &current).await?;
+    let tx = begin_site_change(&state.db, id).await?;
+    let site = load_site_write(&tx, id, &current).await?;
 
-    let row = find_certificate(&state, id, target).await?;
+    let row = find_certificate(&tx, id, target).await?;
     if row.acme_email.is_none() {
         return Err(ApiError::BadRequest(
             "certificate is not ACME-managed; cannot auto-renew".to_string(),
@@ -1980,9 +1995,13 @@ async fn renew_certificate(
     active.status = Set(cert_status::PENDING.to_string());
     active.failure_reason = Set(None);
     active.updated_at = Set(Utc::now());
-    active.update(&state.db).await?;
+    active.update(&tx).await?;
 
     tracing::info!(site_id = %id, cert_id = %target, "certificate renewal triggered");
+    // Renewal requests and their status are operational; history records the issued PEM.
+    touch_site_in(&tx, id).await?;
+    tx.commit().await?;
+    notify_config_changed(&state, id, Some(&current.email)).await;
     write_cert_event(
         &state.db,
         target,
@@ -1996,8 +2015,7 @@ async fn renew_certificate(
     // Without this the renewal used to be a dud: only the status column
     // changed, the agents were never told to re-pull the site config, and
     // the edge kept serving the old certificate until it lapsed.
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+
 
     Ok(Json(serde_json::json!({
         "message": "Renewal requested. The issuer checks certificate expiry and hostnames on its scheduled cycle.",
@@ -2031,27 +2049,33 @@ async fn update_ssl_settings(
     Json(payload): Json<TlsPostureRequest>,
 ) -> Result<Json<SslSettingsResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    let site = load_site_write(&state.db, id, &current).await?;
+    let tx = begin_site_change(&state.db, id).await?;
+    let site = load_site_write(&tx, id, &current).await?;
 
     let posture =
-        save_tls_posture(&state.db, &site, &payload, CertSource::default())
+        save_tls_posture(&tx, &site, &payload, CertSource::default())
             .await?;
     tracing::info!(site_id = %id, "SSL settings updated");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(posture.into()))
 }
 
+/// Serialize grant creation and deletion even for an unowned certificate.
+async fn lock_certificate(db: &sea_orm::DatabaseTransaction, id: Uuid) -> Result<site_certificates::Model, ApiError> {
+    site_certificates::Entity::find_by_id(id).lock_exclusive().one(db).await?
+        .ok_or_else(|| ApiError::NotFound(format!("certificate {id} not found")))
+}
+
 /// Loads a certificate scoped to a site.
 async fn find_certificate(
-    state: &AppState,
+    db: &impl ConnectionTrait,
     site_id: Uuid,
     cert_id: Uuid,
 ) -> Result<site_certificates::Model, ApiError> {
     site_certificates::Entity::find_by_id(cert_id)
         .filter(site_certificates::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("certificate {cert_id} not found"))
@@ -2253,17 +2277,17 @@ async fn create_global_certificate(
         return create_unbound_certificate(&state, &current, payload).await;
     };
     let site_id = parse_uuid(&raw_site.to_string(), "site id")?;
-    let site = load_site_write(&state.db, site_id, &current).await?;
+    let txn = begin_site_change(&state.db, site_id).await?;
+    let site = load_site_write(&txn, site_id, &current).await?;
     let activate = payload.activate;
     if let Some(agent_id) = payload.acme_issuer_agent_id {
-        validate_acme_issuer_agent(&state.db, Some(&site), agent_id).await?;
+        validate_acme_issuer_agent(&txn, Some(&site), agent_id).await?;
     }
 
     // The row and the activated posture commit together: a posture failure
     // (bad TLS bounds, a certificate id from another site) must not leave a
     // pending certificate behind, which is how the dashboard used to show an
     // errored request with the task already in the list.
-    let txn = state.db.begin().await?;
     let model = insert_certificate(&txn, Some(&site), payload).await?;
     if activate {
         let posture = TlsPostureRequest {
@@ -2273,7 +2297,8 @@ async fn create_global_certificate(
         };
         save_tls_posture(&txn, &site, &posture, CertSource::default()).await?;
     }
-    txn.commit().await?;
+    touch_site_in(&txn, site_id).await?;
+    commit_site_change(txn, site_id, &current.email).await?;
 
     announce_certificate_created(&state, &model, Some(&current.email)).await;
     if activate {
@@ -2521,10 +2546,16 @@ async fn update_global_certificate(
     payload: Json<UpdateCertificateRequest>,
 ) -> Result<Json<CertificateResponse>, ApiError> {
     let target = parse_uuid(&cert_id, "certificate id")?;
-    let row = find_certificate_by_id(&state, target).await?;
+    let owner = find_certificate_by_id(&state, target).await?.site_id;
+    let tx = state.db.begin().await?;
+    if let Some(id) = owner { lock_site_change(&tx, id).await?; }
+    let row = lock_certificate(&tx, target).await?;
+    if row.site_id != owner {
+        return Err(ApiError::Conflict("certificate owner changed; reload and retry".into()));
+    }
     let site = match row.site_id {
         Some(site_id) => {
-            Some(load_site_write(&state.db, site_id, &current).await?)
+            Some(load_site_write(&tx, site_id, &current).await?)
         },
         None => {
             current.require_admin().map_err(ApiError::from)?;
@@ -2533,7 +2564,13 @@ async fn update_global_certificate(
     };
 
     let updated =
-        apply_certificate_update(&state, site.as_ref(), row, payload.0).await?;
+        apply_certificate_update(&tx, site.as_ref(), row, payload.0).await?;
+    if let Some(id) = owner {
+        touch_site_in(&tx, id).await?;
+        commit_site_change(tx, id, &current.email).await?;
+    } else {
+        tx.commit().await?;
+    }
     tracing::info!(cert_id = %target, "certificate updated");
     // The new material has to reach every site that serves it, owner or not.
     notify_certificate_users(
@@ -2634,8 +2671,9 @@ async fn bind_certificate(
     Json(payload): Json<BindCertificateRequest>,
 ) -> Result<Json<CertificateResponse>, ApiError> {
     let target = parse_uuid(&cert_id, "certificate id")?;
-    let certificate = find_certificate_by_id(&state, target).await?;
-    let site = load_site_write(&state.db, payload.site_id, &current).await?;
+    let tx = begin_site_change(&state.db, payload.site_id).await?;
+    let certificate = lock_certificate(&tx, target).await?;
+    let site = load_site_write(&tx, payload.site_id, &current).await?;
 
     if let Some(owner) = certificate.site_id {
         if owner == site.id {
@@ -2643,7 +2681,7 @@ async fn bind_certificate(
                 "certificate already belongs to this site".to_string(),
             ));
         }
-        load_site_read(&state.db, owner, &current).await?;
+        load_site_read(&tx, owner, &current).await?;
     }
 
     let uncovered = uncovered_site_hostnames(
@@ -2663,7 +2701,7 @@ async fn bind_certificate(
     let exists = certificate_links::Entity::find()
         .filter(certificate_links::Column::SiteId.eq(site.id))
         .filter(certificate_links::Column::CertificateId.eq(certificate.id))
-        .one(&state.db)
+        .one(&tx)
         .await?
         .is_some();
     if !exists {
@@ -2672,7 +2710,7 @@ async fn bind_certificate(
             certificate_id: Set(certificate.id),
             linked_at: Set(Utc::now()),
         }
-        .insert(&state.db)
+        .insert(&tx)
         .await?;
         tracing::info!(
             site_id = %site.id,
@@ -2683,12 +2721,13 @@ async fn bind_certificate(
     }
 
     // The site's bundle now carries the PEM, so its agents have to re-pull.
-    // `notify_config_changed` records a new configuration version only when the
-    // fingerprint actually moved, which is why this also runs on the idempotent
-    // path: a link written before this endpoint existed still has to reach the
-    // edge on the first call.
-    touch_site(&state, site.id).await?;
-    notify_config_changed(&state, site.id, Some(&current.email)).await;
+    // Retrying an existing grant still pushes the committed configuration.
+    if exists {
+        tx.commit().await?;
+        notify_config_changed(&state, site.id, Some(&current.email)).await;
+    } else {
+        finish_site_change(&state, tx, site.id, &current.email).await?;
+    }
 
     Ok(Json(decorate_certificate(&state, certificate).await))
 }
@@ -2709,15 +2748,16 @@ async fn unbind_certificate(
 ) -> Result<StatusCode, ApiError> {
     let target = parse_uuid(&cert_id, "certificate id")?;
     let id = parse_uuid(&site_id, "site id")?;
-    let certificate = find_certificate_by_id(&state, target).await?;
-    let site = load_site_write(&state.db, id, &current).await?;
+    let tx = begin_site_change(&state.db, id).await?;
+    let certificate = lock_certificate(&tx, target).await?;
+    let site = load_site_write(&tx, id, &current).await?;
     if let Some(owner) = certificate.site_id {
-        load_site_read(&state.db, owner, &current).await?;
+        load_site_read(&tx, owner, &current).await?;
     }
 
     let posture = site_ssl::Entity::find()
         .filter(site_ssl::Column::SiteId.eq(site.id))
-        .one(&state.db)
+        .one(&tx)
         .await?;
     if posture.and_then(|row| row.certificate_id) == Some(target) {
         return Err(ApiError::Conflict(
@@ -2729,7 +2769,7 @@ async fn unbind_certificate(
     let result = certificate_links::Entity::delete_many()
         .filter(certificate_links::Column::SiteId.eq(site.id))
         .filter(certificate_links::Column::CertificateId.eq(target))
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
     if result.rows_affected == 0 {
         return Err(ApiError::NotFound(format!(
@@ -2739,8 +2779,7 @@ async fn unbind_certificate(
     }
 
     tracing::info!(site_id = %site.id, cert_id = %target, "certificate unbound from site");
-    touch_site(&state, site.id).await?;
-    notify_config_changed(&state, site.id, Some(&current.email)).await;
+    finish_site_change(&state, tx, site.id, &current.email).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

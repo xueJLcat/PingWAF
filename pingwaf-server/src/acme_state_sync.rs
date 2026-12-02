@@ -203,7 +203,7 @@ pub(crate) async fn import_certificate(
     expected_issuer: Option<Uuid>,
 ) -> anyhow::Result<ImportOutcome> {
     let tx = db.begin().await?;
-    if !site::Entity::find_by_id(site_id).lock_shared().one(&tx).await?
+    if !site::Entity::find_by_id(site_id).lock_exclusive().one(&tx).await?
         .is_some_and(|s| s.allows_certificate_issuance()) { return Ok(ImportOutcome::Skipped("no active matching order")); }
     let posture_row = site_ssl::Entity::find()
         .filter(site_ssl::Column::SiteId.eq(site_id)).lock_exclusive().one(&tx).await?;
@@ -342,7 +342,8 @@ pub(crate) async fn import_certificate(
         }
     }
 
-    tx.commit().await?;
+    let actor = expected_issuer.map_or_else(|| "acme-state-sync".into(), |id| format!("acme-issuer/{id}"));
+    crate::config_history::commit_site_change(tx, site_id, &actor).await?;
     info!(
         site_id = %site_id,
         domain = %row.domain,

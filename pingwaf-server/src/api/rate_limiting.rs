@@ -17,11 +17,10 @@ use crate::api::common::{
     load_site_read, load_site_write, non_empty, parse_uuid, Page, Pagination,
 };
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
+use crate::api::sites::finish_site_change;
 use crate::api::state::AppState;
 use crate::api::validation::validate_optional_expression;
 use crate::auth::AuthUser;
-use crate::grpc::notify_config_changed;
 use crate::models::{action, characteristic, rate_limit_rules};
 
 /// Sensible bounds so that a typo cannot turn into a denial of service against
@@ -291,7 +290,8 @@ async fn create(
     Json(payload): Json<CreateRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
     validate(
         &payload.name,
@@ -333,12 +333,11 @@ async fn create(
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
     tracing::info!(site_id = %id, rule_id = %model.id, "rate limit rule created");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok((StatusCode::CREATED, Json(model)).into_response())
 }
@@ -352,9 +351,10 @@ async fn update(
 ) -> Result<Json<rate_limit_rules::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "rate limit rule id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
-    let row = find(&state, id, target).await?;
+    let row = find(&tx, id, target).await?;
 
     let effective_mode = payload
         .counting_mode
@@ -451,10 +451,9 @@ async fn update(
     }
     active.updated_at = Set(chrono::Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
     tracing::info!(site_id = %id, rule_id = %target, "rate limit rule updated");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(updated))
 }
@@ -467,28 +466,28 @@ async fn remove(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "rate limit rule id")?;
-    load_site_write(&state.db, id, &current).await?;
-    find(&state, id, target).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
+    find(&tx, id, target).await?;
 
     rate_limit_rules::Entity::delete_by_id(target)
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
 
     tracing::info!(site_id = %id, rule_id = %target, "rate limit rule deleted");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn find(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
     rule_id: Uuid,
 ) -> Result<rate_limit_rules::Model, ApiError> {
     rate_limit_rules::Entity::find_by_id(rule_id)
         .filter(rate_limit_rules::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("rate limit rule {rule_id} not found"))

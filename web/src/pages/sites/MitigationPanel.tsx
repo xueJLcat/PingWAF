@@ -10,6 +10,7 @@ import {
   Warning,
 } from '@phosphor-icons/react'
 import { Card, CardBody, CardHeader } from '@/components/ui/Card'
+import { useConfigDraft } from '@/hooks/useConfigDraft'
 import { useRegisterUnsaved } from '@/hooks/useUnsavedGuard'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
@@ -20,7 +21,7 @@ import { TagInput } from '@/components/ui/MultiSelect'
 import { SkeletonCard } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
-import { challengeApi, challengeKeys, defaultChallengeConfig } from '@/api/challenge'
+import { challengeApi, challengeKeys } from '@/api/challenge'
 import {
   MAX_DIFFICULTY,
   MAX_LIMIT_PER_MIN,
@@ -31,7 +32,7 @@ import {
 import { rateLimitApi, rateLimitKeys } from '@/api/rateLimiting'
 import { useCanWrite } from '@/hooks'
 import { cn } from '@/lib/utils'
-import { CHALLENGE_LEVELS, type ChallengeConfig } from '@/api/types'
+import { CHALLENGE_LEVELS, type UpdateChallengeRequest } from '@/api/types'
 
 const MIN_CLEARANCE_SECS = 60
 const MAX_CLEARANCE_SECS = 86_400
@@ -77,8 +78,8 @@ export function MitigationPanel() {
   return (
     <div className="flex flex-col gap-4">
       <RateLimitingEntryCard siteId={siteId} />
-      <UnderAttackCard siteId={siteId} />
-      <ChallengeConfigCard siteId={siteId} />
+      <UnderAttackCard key={siteId} siteId={siteId} />
+      <ChallengeConfigCard key={`challenge-${siteId}`} siteId={siteId} />
     </div>
   )
 }
@@ -130,6 +131,7 @@ function UnderAttackCard({ siteId }: { siteId: string }) {
   })
 
   if (configQuery.isPending) return <SkeletonCard className="h-20" />
+  if (!configQuery.data) return null
 
   return (
     <Card>
@@ -254,8 +256,6 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
 
-  const [config, setConfig] = useState<ChallengeConfig | null>(null)
-  const [dirty, setDirty] = useState(false)
   // UX-04: the challenge gate is the site's CC protection; turning it off is a
   // protection downgrade, so it needs an explicit acknowledgement.
   const [confirmDisable, setConfirmDisable] = useState(false)
@@ -267,50 +267,17 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
     enabled: Boolean(siteId),
   })
 
-  // Seed the form from the query (render-phase reset on new data / first
-  // failure), so nothing flashes stale values on the first paint.
-  const serverConfig = configQuery.data
-  const loadFailed = configQuery.isError && Boolean(siteId)
-  // `null` until the first seed: cached query data present at mount must still
-  // reach the form.
-  const [sync, setSync] = useState<{ config: typeof serverConfig; failed: boolean } | null>(null)
-  if (!sync || sync.config !== serverConfig || sync.failed !== loadFailed) {
-    setSync({ config: serverConfig, failed: loadFailed })
-    if (serverConfig) {
-      setConfig(serverConfig)
-      setDirty(false)
-    } else if (loadFailed) {
-      setConfig(defaultChallengeConfig())
-    }
-  }
-
-  const patch = (part: Partial<ChallengeConfig>) => {
-    setConfig((c) => (c ? { ...c, ...part } : c))
-    setDirty(true)
-  }
+  const { config, changes, dirty, patch, reset } = useConfigDraft(configQuery.data)
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: challengeKeys.all(siteId) })
   }
 
   const save = useMutation({
-    mutationFn: (payload: ChallengeConfig) =>
-      challengeApi.update(siteId, {
-        enabled: payload.enabled,
-        default_level: payload.default_level,
-        clearance_duration_secs: payload.clearance_duration_secs,
-        rate_threshold: payload.rate_threshold,
-        exempt_paths: payload.exempt_paths,
-        browser_integrity_check: payload.browser_integrity_check,
-        tls_fingerprint_check: payload.tls_fingerprint_check,
-        base_difficulty: payload.base_difficulty,
-        max_difficulty: payload.max_difficulty,
-        issue_limit_per_min: payload.issue_limit_per_min,
-        verify_limit_per_min: payload.verify_limit_per_min,
-      }),
+    mutationFn: (payload: UpdateChallengeRequest) => challengeApi.update(siteId, payload),
     onSuccess: (saved) => {
-      setConfig(saved)
-      setDirty(false)
+      queryClient.setQueryData(challengeKeys.config(siteId), saved)
+      reset()
       toast.success(t('pages.cc.saved'))
       invalidate()
     },
@@ -335,7 +302,7 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
   const powIssue = config ? validatePow(config) : null
 
   return (
-    <div>
+    <fieldset className="min-w-0" disabled={save.isPending}>
       {config ? (
         <div className="flex flex-col gap-4">
           {/* Under-attack mode is a sibling card on this tab, not a field of
@@ -365,7 +332,7 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
                         powIssue !== null
                       }
                       loading={save.isPending}
-                      onClick={() => config && save.mutate(config)}
+                      onClick={() => config && save.mutate(changes)}
                     >
                       {t('common.save')}
                     </Button>
@@ -561,7 +528,7 @@ function ChallengeConfigCard({ siteId }: { siteId: string }) {
           <span>{t('pages.cc.disableAck')}</span>
         </label>
       </ConfirmDialog>
-    </div>
+    </fieldset>
   )
 }
 

@@ -444,6 +444,7 @@ async fn restore_backup(
     if preview_token(&plan, backup_id, current.id) != confirmation {
         return Err(ApiError::Conflict("Configuration changed since preview. Review the current changes and confirm again".into()));
     }
+    let restored_sites = config_history::lock_restore_sites(&txn, &plan).await?;
     let pre_restore = config_backup::create_pre_restore_record_in_transaction(
         &txn,
         scope,
@@ -453,11 +454,13 @@ async fn restore_backup(
     .await
     .map_err(backup_error)?;
     config_restore::apply_restore(&txn, plan).await?;
-    let global_version = if scope.column_value().is_none() {
-        config_history::record_global_change(&txn, "restore", Some(&current.email)).await?
-    } else {
-        None
-    };
+    if scope == VersionScope::Deployment {
+        config_history::record_global_change(&txn, "restore", Some(&current.email)).await?;
+        config_history::record_restored_sites(&txn, &restored_sites, "restore", Some(&current.email)).await?;
+    } else if let VersionScope::Site(id) = scope {
+        crate::api::sites::touch_site_in(&txn, id).await?;
+    }
+    let new_version = config_history::record_version_in(&txn, scope, "restore", Some(&current.email), "").await?;
     txn.commit()
         .await
         .map_err(crate::api::sites::map_site_domain_conflict)?;
@@ -465,12 +468,6 @@ async fn restore_backup(
     let mut post_warnings = Vec::new();
     match scope {
         VersionScope::Site(site_id) => {
-            if let Err(error) =
-                crate::api::sites::touch_site(&state, site_id).await
-            {
-                post_warnings
-                    .push(format!("agent push preparation failed: {error}"));
-            }
             notify_config_changed(&state, site_id, Some(&current.email)).await;
         },
         VersionScope::Global | VersionScope::Deployment => {
@@ -495,17 +492,6 @@ async fn restore_backup(
             post_warnings.push(format!("TLS reload failed: {error}"));
         }
     }
-    let new_version = if scope == VersionScope::Global {
-        global_version
-    } else {
-        config_history::record_version(&state.db, scope, "restore", Some(&current.email), "")
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(error = %error, "restore succeeded but its history row failed");
-                None
-            })
-    };
-
     Ok(Json(json!({
         "restored": true,
         "pre_restore_backup_id": pre_restore.id,
@@ -524,6 +510,77 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires an empty disposable PostgreSQL database"]
+    async fn approved_pages_round_trip_with_legacy_and_scoped_restore_postgres() {
+        let db = Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let owner = Uuid::new_v4();
+        let site = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let rule = Uuid::new_v4();
+        let neighbor = Uuid::new_v4();
+        let digest = pingwaf_content::protection::body_digest(b"ok");
+        db.execute_unprepared(&format!("
+            INSERT INTO users(id,email,password_hash,created_at,updated_at) VALUES ('{owner}','page@test.invalid','unused',now(),now());
+            INSERT INTO sites(id,user_id,name,domain,created_at,updated_at) VALUES
+                ('{site}','{owner}','A','a.example.test',now(),now()),('{other}','{owner}','B','b.example.test',now(),now());
+            INSERT INTO page_integrity_rules(id,site_id,path,candidate_body,candidate_digest,candidate_type)
+                VALUES ('{rule}','{site}','/a',decode('6f6b','hex'),'{digest}','text/plain'),('{neighbor}','{other}','/b',NULL,NULL,NULL);
+            INSERT INTO page_integrity_versions(rule_id,version,digest,body,content_type,approved_by)
+                VALUES ('{rule}',1,'{digest}',decode('6f6b','hex'),'text/plain','{owner}'),
+                       ('{neighbor}',1,'{digest}',decode('6f6b','hex'),'text/plain','{owner}');
+            UPDATE page_integrity_rules SET mode='trusted_copy',active_version=1;
+            INSERT INTO page_integrity_events(rule_id,category,detail) VALUES ('{rule}','changed','seen');"
+        )).await.unwrap();
+        let scope = VersionScope::Site(site);
+        let snap = config_catalog::capture(&db, scope, true).await.unwrap();
+        let rules = &snap["tables"]["page_integrity_rules"];
+        assert_eq!(rules.as_array().unwrap().len(), 1);
+        assert!(rules[0].get("candidate_body").is_none());
+        let versions = &snap["tables"]["page_integrity_versions"];
+        assert_eq!(versions.as_array().unwrap().len(), 1);
+        assert_eq!(versions[0]["body"], "\\x6f6b");
+
+        let mut bad = snap.clone();
+        bad["tables"]["page_integrity_versions"][0]["body"] = json!("\\x7878");
+        assert!(config_restore::prepare_restore(&db, scope, &bad, Default::default()).await.is_err());
+        bad["tables"]["page_integrity_versions"][0] = versions[0].clone();
+        bad["tables"]["page_integrity_versions"][0]["rule_id"] = json!(neighbor);
+        assert!(config_restore::prepare_restore(&db, scope, &bad, Default::default()).await.is_err());
+        let mut legacy = snap.clone();
+        legacy["schema"] = json!(5);
+        for name in ["page_integrity_rules", "page_integrity_versions"] {
+            legacy["tables"].as_object_mut().unwrap().remove(name);
+        }
+        db.execute_unprepared(&format!("UPDATE page_integrity_rules SET mode='alert' WHERE id='{rule}'")).await.unwrap();
+        for snapshot in [&legacy, &snap] {
+            let tx = db.begin().await.unwrap();
+            let plan = config_restore::prepare_restore(&tx, scope, snapshot, Default::default()).await.unwrap();
+            if snapshot == &legacy { assert!(plan.warnings.iter().any(|w| w.contains("predates page integrity"))); }
+            config_restore::apply_restore(&tx, plan).await.unwrap();
+            tx.commit().await.unwrap();
+            let mode = if snapshot == &legacy { "alert" } else { "trusted_copy" };
+            let row = db.query_one_raw(sea_orm::Statement::from_string(db.get_database_backend(), format!(
+                "SELECT mode, active_version, candidate_body, (SELECT count(*) FROM page_integrity_events WHERE rule_id='{rule}') AS events,
+                 (SELECT count(*) FROM page_integrity_versions WHERE rule_id='{neighbor}') AS other_versions
+                 FROM page_integrity_rules WHERE id='{rule}'"))).await.unwrap().unwrap();
+            assert_eq!(row.try_get::<String>("", "mode").unwrap(), mode);
+            assert_eq!(row.try_get::<i64>("", "active_version").unwrap(), 1);
+            assert_eq!(row.try_get::<Vec<u8>>("", "candidate_body").unwrap(), b"ok");
+            assert_eq!(row.try_get::<i64>("", "events").unwrap(), 1);
+            assert_eq!(row.try_get::<i64>("", "other_versions").unwrap(), 1);
+        }
+        db.execute_unprepared(&format!("DELETE FROM sites WHERE id='{site}'")).await.unwrap();
+        let tx = db.begin().await.unwrap();
+        let plan = config_restore::prepare_restore(&tx, scope, &snap, Default::default()).await.unwrap();
+        config_restore::apply_restore(&tx, plan).await.unwrap();
+        tx.commit().await.unwrap();
+        let restored = config_catalog::capture(&db, scope, true).await.unwrap();
+        assert_eq!(restored["tables"]["page_integrity_rules"], *rules);
+        assert_eq!(restored["tables"]["page_integrity_versions"], *versions);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PostgreSQL database"]
     async fn restore_confirmation_and_legacy_header_postgres() {
         let db = Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
         crate::migration::Migrator::up(&db, None).await.unwrap();
@@ -534,6 +591,9 @@ mod tests {
             VALUES ('response.server_header','{"mode":"custom","value":"Original"}',now())"#).await.unwrap();
         let mut legacy = config_catalog::capture(&db, VersionScope::Deployment, true).await.unwrap();
         legacy["schema"] = json!(4);
+        let legacy_tables = legacy["tables"].as_object_mut().unwrap();
+        legacy_tables.remove("page_integrity_rules");
+        legacy_tables.remove("page_integrity_versions");
         legacy["tables"]["instance_settings"].as_array_mut().unwrap()
             .retain(|row| row["key"] != server_header_settings::SETTINGS_KEY);
         let backup = config_backup::create_backup_record(&db, VersionScope::Deployment, &password, None, None)

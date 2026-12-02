@@ -12,6 +12,7 @@ import {
   Trash,
 } from '@phosphor-icons/react'
 import { Card, CardBody, CardHeader } from '@/components/ui/Card'
+import { useConfigDraft } from '@/hooks/useConfigDraft'
 import { useRegisterUnsaved } from '@/hooks/useUnsavedGuard'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
@@ -24,7 +25,7 @@ import { Select } from '@/components/ui/Select'
 import {
   siteOidcApi,
   siteOidcKeys,
-  defaultSiteOidc,
+  oidcFormUpdate,
   oidcProviderApi,
   oidcProviderKeys,
 } from '@/api/siteOidc'
@@ -43,44 +44,23 @@ import {
   type OidcAccessRule,
   type OidcAuthMode,
   type OidcHeaderClaim,
-  type SiteOidc,
+  type UpdateOidcRequest,
 } from '@/api/types'
-import { normalizePathScope, validatePathScope } from '@/lib/pathScope'
+import { validatePathScope } from '@/lib/pathScope'
 import { PathScopeFields } from '@/components/waf/PathScopeFields'
-
-/** A secret field being edited; `stored` marks a secret the API masked. */
-interface SecretState {
-  value: string
-  stored: boolean
-  /**
-   * The user emptied the field, which means "drop the stored secret" — a
-   * different thing from never having touched it, where what is stored stays.
-   * Without this a confidential client could never become a public one.
-   */
-  cleared: boolean
-}
-
-function secretFrom(masked: string): SecretState {
-  return { value: '', stored: masked === OIDC_SECRET_MASK, cleared: false }
-}
 
 /** The OIDC module of the site's access-control tab. */
 export function OidcPanel() {
+  const { siteId = '' } = useParams<{ siteId: string }>()
+  return <OidcForm key={siteId} siteId={siteId} />
+}
+
+function OidcForm({ siteId }: { siteId: string }) {
   const { t } = useTranslation()
   const toast = useToast()
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
-  const { siteId = '' } = useParams<{ siteId: string }>()
 
-  const [config, setConfig] = useState<SiteOidc | null>(null)
-  const [claims, setClaims] = useState<OidcHeaderClaim[]>([])
-  const [rules, setRules] = useState<OidcAccessRule[]>([])
-  const [cookieSecret, setCookieSecret] = useState<SecretState>({
-    value: '',
-    stored: false,
-    cleared: false,
-  })
-  const [dirty, setDirty] = useState(false)
   const [revealed, setRevealed] = useState<{ cookie: boolean }>({ cookie: false })
 
   const configQuery = useQuery({
@@ -97,80 +77,23 @@ export function OidcPanel() {
     retry: false,
   })
 
-  // Seed the form from the query (render-phase reset on new data / first
-  // failure), so nothing flashes stale values on the first paint.
-  const serverConfig = configQuery.data
-  const loadFailed = configQuery.isError && Boolean(siteId)
-  const [sync, setSync] = useState<{ config: typeof serverConfig; failed: boolean } | null>(null)
-  if (!sync || sync.config !== serverConfig || sync.failed !== loadFailed) {
-    setSync({ config: serverConfig, failed: loadFailed })
-    if (serverConfig) {
-      setConfig(serverConfig)
-      setClaims(serverConfig.claims_to_headers)
-      setRules(serverConfig.access_rules)
-      setCookieSecret(secretFrom(serverConfig.cookie_secret))
-      setDirty(false)
-      setRevealed({ cookie: false })
-    } else if (loadFailed) {
-      const fallback = defaultSiteOidc(siteId)
-      setConfig(fallback)
-      setClaims([])
-      setRules([])
-      setCookieSecret({ value: '', stored: false, cleared: false })
-      setDirty(false)
-    }
+  const { config, changes, dirty, patch, reset } = useConfigDraft(configQuery.data)
+  const claims = config?.claims_to_headers ?? []
+  const rules = config?.access_rules ?? []
+  const cookieSecret = {
+    value: changes.cookie_secret ?? '',
+    stored: config?.cookie_secret === OIDC_SECRET_MASK,
+    cleared: changes.cookie_secret === '',
   }
 
-  const patch = (part: Partial<SiteOidc>) => {
-    setConfig((c) => (c ? { ...c, ...part } : c))
-    setDirty(true)
-  }
-
-  const updateClaim = (index: number, part: Partial<OidcHeaderClaim>) => {
-    setClaims((current) =>
-      current.map((row, i) => (i === index ? { ...row, ...part } : row)),
-    )
-    setDirty(true)
-  }
-
-  const addClaim = () => {
-    setClaims((current) => [...current, { claim: '', header: '' }])
-    setDirty(true)
-  }
-
-  const removeClaim = (index: number) => {
-    setClaims((current) => current.filter((_, i) => i !== index))
-    setDirty(true)
-  }
-
-  const updateRule = (index: number, part: Partial<OidcAccessRule>) => {
-    setRules((current) =>
-      current.map((row, i) => (i === index ? { ...row, ...part } : row)),
-    )
-    setDirty(true)
-  }
-
-  const addRule = () => {
-    setRules((current) => [
-      ...current,
-      { claim: '', operator: 'eq' as OidcAccessOperator, value: '' },
-    ])
-    setDirty(true)
-  }
-
-  const removeRule = (index: number) => {
-    setRules((current) => current.filter((_, i) => i !== index))
-    setDirty(true)
-  }
-
-  const patchSecret = (part: Partial<SecretState>) => {
-    // Typing tracks `cleared` alongside the text: emptying the box drops the
-    // stored secret, typing into it (or leaving it alone) keeps or replaces it.
-    const next =
-      part.value === undefined ? part : { ...part, cleared: part.value === '' }
-    setCookieSecret((current) => ({ ...current, ...next }))
-    setDirty(true)
-  }
+  const updateClaim = (index: number, part: Partial<OidcHeaderClaim>) =>
+    patch({ claims_to_headers: claims.map((row, i) => i === index ? { ...row, ...part } : row) })
+  const addClaim = () => patch({ claims_to_headers: [...claims, { claim: '', header: '' }] })
+  const removeClaim = (index: number) => patch({ claims_to_headers: claims.filter((_, i) => i !== index) })
+  const updateRule = (index: number, part: Partial<OidcAccessRule>) =>
+    patch({ access_rules: rules.map((row, i) => i === index ? { ...row, ...part } : row) })
+  const addRule = () => patch({ access_rules: [...rules, { claim: '', operator: 'eq', value: '' }] })
+  const removeRule = (index: number) => patch({ access_rules: rules.filter((_, i) => i !== index) })
 
   const toggleReveal = () => {
     setRevealed((current) => ({ cookie: !current.cookie }))
@@ -181,57 +104,10 @@ export function OidcPanel() {
   }
 
   const save = useMutation({
-    mutationFn: (payload: SiteOidc) => {
-      // Secrets: a typed value updates, an untouched stored field sends the
-      // mask to keep the old value, and clearing an unset field is a no-op.
-      // Cleared sends "" (the API drops the stored secret); untouched keeps
-      // the stored one by echoing the mask; anything typed replaces it.
-      const toSecret = (state: SecretState) =>
-        state.cleared
-          ? ''
-          : state.value !== ''
-            ? state.value
-            : state.stored
-              ? OIDC_SECRET_MASK
-              : ''
-      // Rules the user left half-filled are dropped rather than sent: the API
-      // would reject them, and an empty row is a row they started and moved
-      // away from. A rule with an operator that reads no value keeps its
-      // blank value on purpose.
-      const cleanedRules = rules
-        .map((rule) => ({
-          claim: rule.claim.trim(),
-          operator: rule.operator,
-          value: rule.operator === 'exists' ? '' : rule.value.trim(),
-        }))
-        .filter(
-          (rule) =>
-            rule.claim !== '' &&
-            (rule.operator === 'exists' || rule.value !== ''),
-        )
-      return siteOidcApi.update(siteId, {
-        enabled: payload.enabled,
-        provider_id: payload.provider_id,
-        cookie_secret: toSecret(cookieSecret),
-        redirect_path: payload.redirect_path,
-        logout_path: payload.logout_path,
-        redirect_url: payload.redirect_url,
-        cookie_name: payload.cookie_name.trim(),
-        session_ttl_seconds: payload.session_ttl_seconds,
-        claims_to_headers: claims.filter(
-          (row) => row.claim.trim() !== '' && row.header.trim() !== '',
-        ),
-        access_mode: payload.access_mode,
-        access_rules: cleanedRules,
-        ...normalizePathScope(payload.path ?? '', payload.match_type ?? 'prefix'),
-      })
-    },
+    mutationFn: (changes: UpdateOidcRequest) => siteOidcApi.update(siteId, oidcFormUpdate(changes)),
     onSuccess: (saved) => {
-      setConfig(saved)
-      setClaims(saved.claims_to_headers)
-      setRules(saved.access_rules)
-      setCookieSecret(secretFrom(saved.cookie_secret))
-      setDirty(false)
+      queryClient.setQueryData(siteOidcKeys.detail(siteId), saved)
+      reset()
       setRevealed({ cookie: false })
       toast.success(t('pages.oidc.saved'))
       invalidate()
@@ -249,7 +125,7 @@ export function OidcPanel() {
         ? 'x'.repeat(OIDC_MIN_COOKIE_SECRET_LENGTH)
         : ''
   const enforcing =
-    config !== null && config.access_mode !== 'allow_all'
+    config != null && config.access_mode !== 'allow_all'
   const usableRuleCount = rules.filter(
     (rule) =>
       rule.claim.trim() !== '' &&
@@ -274,7 +150,7 @@ export function OidcPanel() {
     : undefined
 
   return (
-    <div>
+    <fieldset className="min-w-0" disabled={save.isPending}>
       <div className="mb-4 flex items-center justify-end gap-2">
         <Button
           variant="secondary"
@@ -299,7 +175,7 @@ export function OidcPanel() {
                 toast.error(t('common.saveFailed'), t(error))
                 return
               }
-              save.mutate(config)
+              save.mutate(changes)
             }}
           >
             {t('common.save')}
@@ -430,7 +306,7 @@ export function OidcPanel() {
                       )}
                     </button>
                   }
-                  onChange={(e) => patchSecret({ value: e.target.value })}
+                  onChange={(e) => patch({ cookie_secret: e.target.value })}
                 />
               </CardBody>
             </Card>
@@ -686,7 +562,7 @@ export function OidcPanel() {
           </div>
         </div>
       )}
-    </div>
+    </fieldset>
   )
 }
 

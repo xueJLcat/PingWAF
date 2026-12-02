@@ -10,6 +10,11 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## Local changes based on PingWAF 0.33.13
 
+- Preserve approved page integrity versions and their content in site and deployment backups. Record site configuration and rollback history in the same transaction.
+- Move rewrite rules by their IDs and adjacent position in one transaction. The dashboard and nodes use the same execution order across pages.
+- Open site access-control and challenge forms after a successful read, persist edited fields and visitor sign-in mode, and show the confirmed failover policy. Editing a visitor preserves visibility preferences on existing grants.
+- Reconcile default listeners after a site's last assignment is withdrawn and restored between reload checks.
+
 - Keep enabled routes attached to a usable origin pool during node removal and moves. Record global configuration changes and their rollback history together, including on an empty deployment.
 - Require a current preview token for configuration backup restores. Global and deployment backups now restore the Server header policy, with compatibility for older snapshots.
 - Persist the site cache switch independently of rules and extension presets. Switching the cache back on preserves exclusions. The console warns before leaving unsaved cache settings.

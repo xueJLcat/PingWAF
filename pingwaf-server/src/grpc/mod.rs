@@ -39,11 +39,12 @@ use uuid::Uuid;
 
 use crate::api::agents::command_type;
 use crate::api::state::AppState;
-use crate::config_history::{self, VersionScope};
+#[cfg(test)]
+use crate::config_history::VersionScope;
 use crate::grpc::config::{
-    build_site_config, history_config_hash, now_timestamp,
+    build_site_config, now_timestamp,
 };
-use crate::models::{agent, agent_sites, api_key, config_version, site};
+use crate::models::{agent, agent_sites, api_key, site};
 
 /// The sites an agent serves: its binding when it has one, otherwise every
 /// site owned by its API key's user. Mirrors the gRPC `visible_sites`, and is
@@ -191,9 +192,7 @@ pub(crate) async fn manual_agent_sync(state: &AppState, row: &agent::Model) -> R
 /// configuration pushed again (see [`repush_agent_config`]). Managed streams
 /// get only a pull hint; this queue cannot advance their applied generation.
 ///
-/// Also records a configuration version (unless the latest
-/// version already carries this fingerprint), which is what makes the console
-/// and the `pingwaf config` CLI able to list and roll back changes.
+/// The writer records any restorable changes before committing.
 pub async fn notify_config_changed(
     state: &AppState,
     site_id: Uuid,
@@ -208,38 +207,8 @@ pub(crate) async fn notify_config_changed_for(
     db: &DatabaseConnection,
     registry: &AgentRegistry,
     site_id: Uuid,
-    actor: Option<&str>,
+    _actor: Option<&str>,
 ) {
-    // Schedule the version capture independently of delivery, including
-    // when no agent is connected to receive it.
-    // The ~19-table capture is best-effort and off the request path (same
-    // detached-task pattern as notification delivery): a slow capture must
-    // not stretch every API mutation. Hash-based dedup happens inside
-    // record_version, so repeat pushes stay cheap even when two spawns race.
-    let history_db = db.clone();
-    let actor = actor.map(str::to_string);
-    tokio::spawn(async move {
-        let config_hash = match history_config_hash(&history_db, &[site_id]).await {
-            Ok(hash) => hash,
-            Err(err) => {
-                tracing::warn!(%site_id, error = %err, "failed to fingerprint site configuration history");
-                // An empty hash disables history deduplication, not capture.
-                String::new()
-            },
-        };
-        if let Err(err) = config_history::record_version(
-            &history_db,
-            VersionScope::Site(site_id),
-            config_version::source::API,
-            actor.as_deref(),
-            &config_hash,
-        )
-        .await
-        {
-            tracing::warn!(%site_id, error = %err, "could not record the configuration version");
-        }
-    });
-
     // Deliver to every agent that serves this site: agents bound to it, and
     // unbound agents of the owning user (they run all of the owner's sites).
     let agents = match agent::Entity::find().all(db).await {
@@ -554,14 +523,6 @@ pub(crate) async fn check_legacy_ingress_delivery(
         assert_eq!(rules.site_policies[0].domain, default.domain);
     };
     assert_legacy(&build_site_config(db, Some(&ids)).await.unwrap());
-    let history_before = history_config_hash(db, &[custom.id]).await.unwrap();
-    assert_ne!(
-        history_before,
-        build_site_config(db, Some(&[custom.id]))
-            .await
-            .unwrap()
-            .config_hash
-    );
     let snapshot = crate::config_catalog::capture(
         db,
         VersionScope::Site(custom.id),
@@ -570,6 +531,7 @@ pub(crate) async fn check_legacy_ingress_delivery(
     .await
     .unwrap();
     assert_eq!(snapshot["tables"]["sites"][0]["ingress_port"], 81);
+    let history_before = crate::config_history::restorable_snapshot_hash(&snapshot).unwrap();
     for port in [84, 81] {
         db.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -579,7 +541,7 @@ pub(crate) async fn check_legacy_ingress_delivery(
         .await
         .unwrap();
         assert_eq!(
-            history_config_hash(db, &[custom.id]).await.unwrap()
+            crate::config_history::restorable_snapshot_hash(&crate::config_history::capture_site_snapshot(db, custom.id).await.unwrap()).unwrap()
                 == history_before,
             port == 81
         );

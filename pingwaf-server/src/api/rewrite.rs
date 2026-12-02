@@ -8,7 +8,7 @@ use axum::Json;
 use axum::Router;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set,
+    ConnectionTrait, DatabaseTransaction, DbBackend, QuerySelect, Set, Statement,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -17,10 +17,9 @@ use crate::api::common::{
     load_site_read, load_site_write, non_empty, parse_uuid, Page, Pagination,
 };
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
+use crate::api::sites::finish_site_change;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
-use crate::grpc::notify_config_changed;
 use crate::models::rewrite_rules;
 
 /// Valid rewrite directions.
@@ -174,6 +173,19 @@ pub struct UpdateRequest {
     pub enabled: Option<bool>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MoveDirection {
+    Up,
+    Down,
+}
+
+#[derive(Deserialize)]
+struct MoveRequest {
+    neighbor_id: Uuid,
+    direction: MoveDirection,
+}
+
 /// Routes contributed to `/api/v1`.
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -181,6 +193,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/sites/{site_id}/rewrite-rules/{rule_id}",
             axum::routing::put(update).delete(remove),
+        )
+        .route(
+            "/sites/{site_id}/rewrite-rules/{rule_id}/move",
+            axum::routing::post(move_rule),
         )
 }
 
@@ -195,15 +211,126 @@ async fn list(
     load_site_read(&state.db, id, &current).await?;
     let pagination = query.pagination.normalise();
 
-    let paginator = rewrite_rules::Entity::find()
-        .filter(rewrite_rules::Column::SiteId.eq(id))
-        .order_by_asc(rewrite_rules::Column::Priority)
-        .order_by_asc(rewrite_rules::Column::Name)
+    let paginator = rewrite_rules::ordered(id)
         .paginate(&state.db, pagination.limit());
 
     let total = paginator.num_items().await?;
     let rows = paginator.fetch_page(pagination.index()).await?;
     Ok(Json(Page::new(rows, total, pagination)))
+}
+
+async fn begin_write(
+    state: &AppState,
+    site_id: Uuid,
+    current: &AuthUser,
+) -> Result<DatabaseTransaction, ApiError> {
+    let tx =
+        crate::config_history::begin_site_change(&state.db, site_id).await?;
+    load_site_write(&tx, site_id, current).await?;
+    Ok(tx)
+}
+
+/// Exchange adjacent rows in canonical order. Reuse their priority slots where
+/// possible. For ties, expand just far enough to allocate distinct integer slots.
+fn moved_priorities(
+    rows: &[(Uuid, i32)],
+    target: Uuid,
+    movement: &MoveRequest,
+) -> Result<Vec<(Uuid, i32)>, ApiError> {
+    let index =
+        rows.iter()
+            .position(|(id, _)| *id == target)
+            .ok_or_else(|| {
+                ApiError::NotFound("rewrite rule no longer exists".into())
+            })?;
+    let adjacent = match movement.direction {
+        MoveDirection::Up => index.checked_sub(1),
+        MoveDirection::Down => index.checked_add(1),
+    };
+    let neighbor = adjacent
+        .filter(|&n| {
+            rows.get(n)
+                .is_some_and(|(id, _)| *id == movement.neighbor_id)
+        })
+        .ok_or_else(|| {
+            ApiError::Conflict(
+                "rewrite rule order changed; refresh and try again".into(),
+            )
+        })?;
+    let a = index.min(neighbor);
+    let b = index.max(neighbor);
+    let (mut left, mut right) = (a, b);
+    loop {
+        let low = left
+            .checked_sub(1)
+            .map_or(i32::MIN as i64, |i| i64::from(rows[i].1) + 1);
+        let high = rows
+            .get(right + 1)
+            .map_or(i32::MAX as i64, |row| i64::from(row.1) - 1);
+        if left == a
+            && right == b
+            && i64::from(rows[a].1) >= low
+            && rows[a].1 < rows[b].1
+            && i64::from(rows[b].1) <= high
+        {
+            return Ok(vec![(rows[b].0, rows[a].1), (rows[a].0, rows[b].1)]);
+        }
+        let span = (right - left) as i64;
+        if high - low >= span {
+            let first = i64::from(rows[left].1).clamp(low, high - span);
+            return Ok((left..=right)
+                .filter_map(|i| {
+                    let source = if i == a {
+                        b
+                    } else if i == b {
+                        a
+                    } else {
+                        i
+                    };
+                    let priority = (first + (i - left) as i64) as i32;
+                    (rows[source].1 != priority)
+                        .then_some((rows[source].0, priority))
+                })
+                .collect());
+        }
+        if left == 0 && right + 1 == rows.len() {
+            return Err(ApiError::Conflict(
+                "rewrite rule priority range exhausted".into(),
+            ));
+        }
+        left = left.saturating_sub(1);
+        right = (right + 1).min(rows.len() - 1);
+    }
+}
+
+async fn move_rule(
+    State(state): State<AppState>,
+    current: AuthUser,
+    Path((site_id, rule_id)): Path<(Uuid, Uuid)>,
+    Json(movement): Json<MoveRequest>,
+) -> Result<StatusCode, ApiError> {
+    let tx = begin_write(&state, site_id, &current).await?;
+    let rows = rewrite_rules::ordered(site_id)
+        .select_only()
+        .column(rewrite_rules::Column::Id)
+        .column(rewrite_rules::Column::Priority)
+        .into_tuple::<(Uuid, i32)>()
+        .all(&tx)
+        .await?;
+    let (ids, priorities): (Vec<_>, Vec<_>) =
+        moved_priorities(&rows, rule_id, &movement)?
+            .into_iter()
+            .unzip();
+    tx.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE rewrite_rules r SET priority = v.priority, updated_at = now()
+         FROM unnest($2::uuid[], $3::integer[]) AS v(id, priority)
+         WHERE r.site_id = $1 AND r.id = v.id",
+        [site_id.into(), ids.into(), priorities.into()],
+    ))
+    .await?;
+    finish_site_change(&state, tx, site_id, &current.email).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /api/v1/sites/{site_id}/rewrite-rules`
@@ -214,7 +341,7 @@ async fn create(
     Json(payload): Json<CreateRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = begin_write(&state, id, &current).await?;
 
     if payload.name.trim().is_empty() || payload.name.len() > 200 {
         return Err(ApiError::BadRequest(
@@ -254,12 +381,11 @@ async fn create(
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
     tracing::info!(site_id = %id, rule_id = %model.id, "rewrite rule created");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok((StatusCode::CREATED, Json(model)).into_response())
 }
@@ -273,9 +399,9 @@ async fn update(
 ) -> Result<Json<rewrite_rules::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "rewrite rule id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = begin_write(&state, id, &current).await?;
 
-    let row = find(&state, id, target).await?;
+    let row = find(&tx, id, target).await?;
     let existing_direction = row.direction.clone();
     let existing_operations = row.operations.clone();
     let mut active: rewrite_rules::ActiveModel = row.into();
@@ -339,10 +465,9 @@ async fn update(
     }
     active.updated_at = Set(chrono::Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
     tracing::info!(site_id = %id, rule_id = %target, "rewrite rule updated");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(updated))
 }
@@ -355,28 +480,27 @@ async fn remove(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "rewrite rule id")?;
-    load_site_write(&state.db, id, &current).await?;
-    find(&state, id, target).await?;
+    let tx = begin_write(&state, id, &current).await?;
+    find(&tx, id, target).await?;
 
     rewrite_rules::Entity::delete_by_id(target)
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
 
     tracing::info!(site_id = %id, rule_id = %target, "rewrite rule deleted");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn find(
-    state: &AppState,
+    db: &DatabaseTransaction,
     site_id: Uuid,
     rule_id: Uuid,
 ) -> Result<rewrite_rules::Model, ApiError> {
     rewrite_rules::Entity::find_by_id(rule_id)
         .filter(rewrite_rules::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("rewrite rule {rule_id} not found"))
@@ -387,6 +511,49 @@ async fn find(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn moving_across_pages_preserves_the_remaining_order_and_rejects_stale_neighbors()
+     {
+        let rows: Vec<_> =
+            (1..=202).map(|i| (Uuid::from_u128(i), i as i32)).collect();
+        let movement = MoveRequest {
+            direction: MoveDirection::Down,
+            neighbor_id: rows[200].0,
+        };
+        let changed = moved_priorities(&rows, rows[199].0, &movement).unwrap();
+        assert_eq!(changed, vec![(rows[200].0, 200), (rows[199].0, 201)]);
+        let mut after = rows.clone();
+        after.swap(199, 200);
+        assert!(matches!(
+            moved_priorities(&after, rows[199].0, &movement),
+            Err(ApiError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn moving_equal_priorities_preserves_tied_neighbors_and_integer_limits() {
+        for priority in [i32::MIN, 0, 100, i32::MAX] {
+            let mut rows: Vec<_> =
+                (1..=9).map(|id| (Uuid::from_u128(id), priority)).collect();
+            let mut expected: Vec<_> = rows.iter().map(|r| r.0).collect();
+            expected.swap(4, 5);
+            let movement = MoveRequest {
+                direction: MoveDirection::Up,
+                neighbor_id: rows[4].0,
+            };
+            for (id, rank) in
+                moved_priorities(&rows, rows[5].0, &movement).unwrap()
+            {
+                rows.iter_mut().find(|r| r.0 == id).unwrap().1 = rank;
+            }
+            rows.sort_by_key(|&(id, rank)| (rank, id));
+            assert_eq!(
+                rows.into_iter().map(|r| r.0).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn known_types_pass_and_unpublished_types_are_refused() {

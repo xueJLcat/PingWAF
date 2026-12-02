@@ -11,10 +11,9 @@ use uuid::Uuid;
 
 use crate::api::common::{load_site_read, load_site_write, parse_uuid};
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
+use crate::api::sites::finish_site_change;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
-use crate::grpc::notify_config_changed;
 use crate::models::waf_settings;
 
 /// Attack categories a site can downgrade to monitor-only. Must stay in sync
@@ -194,7 +193,7 @@ async fn get_waf_settings(
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&state.db, id).await?;
     Ok(Json(row.into()))
 }
 
@@ -208,9 +207,10 @@ async fn update_waf_settings(
     Json(payload): Json<UpdateWafSettingsRequest>,
 ) -> Result<Json<WafSettingsResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&tx, id).await?;
     let mut active: waf_settings::ActiveModel = row.into();
 
     if let Some(waf_enabled) = payload.waf_enabled {
@@ -256,10 +256,9 @@ async fn update_waf_settings(
     // SeaORM; touching updated_at guarantees the row round-trips.
     active.updated_at = Set(chrono::Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
     tracing::info!(site_id = %id, "waf settings updated");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(updated.into()))
 }
@@ -518,7 +517,7 @@ fn normalise_rule_ids(
 /// row as `off` here would silently weaken a site just because an operator
 /// opened its settings page. `off` stays an explicit choice.
 async fn derive_site_mode(
-    db: &sea_orm::DatabaseConnection,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
 ) -> Result<String, ApiError> {
     use crate::models::{mode, rule};
@@ -540,12 +539,12 @@ async fn derive_site_mode(
 /// site's enabled rules once, matching the legacy derivation the data plane
 /// uses when the row is absent (block > monitor, never off).
 async fn find_or_create(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
 ) -> Result<waf_settings::Model, ApiError> {
     if let Some(row) = waf_settings::Entity::find()
         .filter(waf_settings::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
     {
         return Ok(row);
@@ -558,7 +557,7 @@ async fn find_or_create(
         waf_enabled: Set(true),
         // Fresh rows inherit the aggregate rule mode; a site with no rules
         // lands on monitor (see `derive_site_mode`), never off.
-        mode: Set(derive_site_mode(&state.db, site_id).await?),
+        mode: Set(derive_site_mode(db, site_id).await?),
         paranoia_level: Set(2),
         advanced_mode: Set(false),
         monitor_categories: Set(Vec::new()),
@@ -568,7 +567,7 @@ async fn find_or_create(
         created_at: Set(now),
         updated_at: Set(now),
     }
-    .insert(&state.db)
+    .insert(db)
     .await?;
 
     Ok(model)

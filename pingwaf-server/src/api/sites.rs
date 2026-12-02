@@ -747,7 +747,7 @@ pub(crate) struct PoolWithMembers {
 /// check a site owner could route their traffic into any tunnel by guessing a
 /// UUID, and through it into a network they were never given.
 async fn resolve_pool_tunnel(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     current: &AuthUser,
     raw: Option<&str>,
 ) -> Result<Option<Uuid>, ApiError> {
@@ -762,7 +762,7 @@ async fn resolve_pool_tunnel(
     }
     let tunnel_id = parse_uuid(raw, "tunnel id")?;
     let exists = crate::models::tunnel_connector::Entity::find_by_id(tunnel_id)
-        .one(&state.db)
+        .one(db)
         .await?
         .is_some();
     if !exists {
@@ -1934,6 +1934,7 @@ async fn create(
         DbErr::Custom(message) => ApiError::BadRequest(message),
         other => ApiError::from(other),
     })?;
+    crate::config_history::record_site_change(&txn, id, Some(&current.email)).await?;
     txn.commit().await.map_err(map_site_domain_conflict)?;
 
     tracing::info!(%id, %domain, upstream = ?upstream_address, owner = %current.id, "site created");
@@ -2009,11 +2010,11 @@ pub(crate) const CLONE_COPIED_TABLES: &[&str] = &[
     "visitor_site_grants",
 ];
 
-/// Nothing site-scoped is skipped any more. The list stays so a future
-/// decision to exclude a table has one obvious place to record it, and the
-/// coverage test keeps both lists in sync with `config_catalog::SITE_TABLES`.
+/// Page integrity approves public bytes served by one particular site and
+/// path. A new hostname needs its own registration, capture and approval.
 #[cfg(test)]
-pub(crate) const CLONE_INTENTIONALLY_SKIPPED: &[&str] = &[];
+pub(crate) const CLONE_INTENTIONALLY_SKIPPED: &[&str] =
+    &["page_integrity_rules", "page_integrity_versions"];
 
 /// Copies the source site's WAF rule groups and custom rules onto the clone
 /// inside the caller's transaction (C4/L2-001). Groups are inserted first so
@@ -2618,6 +2619,7 @@ async fn clone_site(
         DbErr::Custom(message) => ApiError::BadRequest(message),
         other => ApiError::from(other),
     })?;
+    crate::config_history::record_site_change(&txn, new_id, Some(&current.email)).await?;
     txn.commit().await.map_err(map_site_domain_conflict)?;
 
     tracing::info!(
@@ -2627,7 +2629,6 @@ async fn clone_site(
         owner = %current.id,
         "site cloned"
     );
-    touch_site(&state, new_id).await?;
     notify_config_changed(&state, new_id, Some(&current.email)).await;
 
     Ok((StatusCode::CREATED, Json(SiteResponse::from(model))).into_response())
@@ -2693,6 +2694,7 @@ async fn update(
         .db
         .begin_with_config(Some(sea_orm::IsolationLevel::RepeatableRead), None)
         .await?;
+    crate::config_history::lock_site_change(&txn, id).await?;
     let model = load_site_write(&txn, id, &current).await?;
     let (port, protocol) = payload.ingress.resolve(
         Some(&model),
@@ -2874,6 +2876,7 @@ async fn update(
         DbErr::Custom(message) => ApiError::BadRequest(message),
         other => ApiError::from(other),
     })?;
+    crate::config_history::record_site_change(&txn, id, Some(&current.email)).await?;
     txn.commit().await.map_err(map_site_domain_conflict)?;
     tracing::info!(%id, "site updated");
     notify_config_changed(&state, id, Some(&current.email)).await;
@@ -2927,7 +2930,7 @@ async fn create_upstream(
     Json(payload): Json<CreateUpstreamRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    let tx = state.db.begin().await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
     let site = load_site_write(&tx, id, &current).await?;
     if site.site_handler.is_some() {
         return Err(ApiError::BadRequest("terminal sites cannot use origin pools or routes".into()));
@@ -2967,7 +2970,7 @@ async fn create_upstream(
     .map_err(|err| map_upstream_conflict(err, &address))?;
 
     tracing::info!(site_id = %id, upstream = %model.id, pool = %pool_id, "upstream added");
-    tx.commit().await?;
+    crate::config_history::commit_site_change(tx, id, &current.email).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok((StatusCode::CREATED, Json(model)).into_response())
@@ -2982,7 +2985,7 @@ async fn update_upstream(
 ) -> Result<Json<site_upstreams::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&upstream_id, "upstream id")?;
-    let tx = state.db.begin().await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
     load_site_write(&tx, id, &current).await?;
     touch_site_in(&tx, id).await?;
 
@@ -3061,7 +3064,7 @@ async fn update_upstream(
         .map_err(|err| map_upstream_conflict(err, &next_address))?;
 
     tracing::info!(site_id = %id, upstream = %target, "upstream updated");
-    tx.commit().await?;
+    crate::config_history::commit_site_change(tx, id, &current.email).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok(Json(updated))
@@ -3075,7 +3078,7 @@ async fn delete_upstream(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&upstream_id, "upstream id")?;
-    let tx = state.db.begin().await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
     load_site_write(&tx, id, &current).await?;
     touch_site_in(&tx, id).await?;
 
@@ -3088,7 +3091,7 @@ async fn delete_upstream(
     site_upstreams::Entity::delete_by_id(target).exec(&tx).await?;
 
     tracing::info!(site_id = %id, upstream = %target, "upstream removed");
-    tx.commit().await?;
+    crate::config_history::commit_site_change(tx, id, &current.email).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -3147,7 +3150,8 @@ async fn create_pool(
     Json(payload): Json<CreatePoolRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    if load_site_write(&state.db, id, &current).await?.site_handler.is_some() {
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    if load_site_write(&tx, id, &current).await?.site_handler.is_some() {
         return Err(ApiError::BadRequest("terminal sites cannot use origin pools or routes".into()));
     }
 
@@ -3168,7 +3172,7 @@ async fn create_pool(
     )?;
 
     let tunnel_id =
-        resolve_pool_tunnel(&state, &current, payload.tunnel_id.as_deref())
+        resolve_pool_tunnel(&tx, &current, payload.tunnel_id.as_deref())
             .await?;
 
     let mut health_check = PoolHealthCheck::default_values();
@@ -3212,12 +3216,11 @@ async fn create_pool(
         is_default: Set(false),
         created_at: Set(Utc::now()),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
     tracing::info!(site_id = %id, pool = %model.id, "origin pool added");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok((StatusCode::CREATED, Json(model)).into_response())
 }
@@ -3231,11 +3234,12 @@ async fn update_pool(
 ) -> Result<Json<site_upstream_pools::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&pool_id, "pool id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
     let row = site_upstream_pools::Entity::find_by_id(target)
         .filter(site_upstream_pools::Column::SiteId.eq(id))
-        .one(&state.db)
+        .one(&tx)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("pool {target} not found"))
@@ -3307,14 +3311,13 @@ async fn update_pool(
     active.health_check_healthy_threshold = Set(health_check.healthy_threshold);
     if let Some(raw) = payload.tunnel_id.as_deref() {
         active.tunnel_id =
-            Set(resolve_pool_tunnel(&state, &current, Some(raw)).await?);
+            Set(resolve_pool_tunnel(&tx, &current, Some(raw)).await?);
     }
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
 
     tracing::info!(site_id = %id, pool = %target, "origin pool updated");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(updated))
 }
@@ -3327,7 +3330,7 @@ async fn delete_pool(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&pool_id, "pool id")?;
-    let tx = state.db.begin().await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
     load_site_write(&tx, id, &current).await?;
     touch_site_in(&tx, id).await?;
 
@@ -3369,7 +3372,7 @@ async fn delete_pool(
         .await?;
 
     tracing::info!(site_id = %id, pool = %target, "origin pool removed");
-    tx.commit().await?;
+    crate::config_history::commit_site_change(tx, id, &current.email).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -3401,7 +3404,7 @@ async fn create_route(
     Json(payload): Json<CreateRouteRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    let tx = state.db.begin().await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
     let site = load_site_write(&tx, id, &current).await?;
     if site.site_handler.is_some() {
         return Err(ApiError::BadRequest("terminal sites cannot use origin pools or routes".into()));
@@ -3446,7 +3449,7 @@ async fn create_route(
     .await?;
 
     tracing::info!(site_id = %id, route = %model.id, "route added");
-    tx.commit().await?;
+    crate::config_history::commit_site_change(tx, id, &current.email).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok((StatusCode::CREATED, Json(model)).into_response())
@@ -3461,7 +3464,7 @@ async fn update_route(
 ) -> Result<Json<site_routes::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&route_id, "route id")?;
-    let tx = state.db.begin().await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
     load_site_write(&tx, id, &current).await?;
     touch_site_in(&tx, id).await?;
 
@@ -3552,7 +3555,7 @@ async fn update_route(
     let updated = active.update(&tx).await?;
 
     tracing::info!(site_id = %id, route = %target, "route updated");
-    tx.commit().await?;
+    crate::config_history::commit_site_change(tx, id, &current.email).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok(Json(updated))
@@ -3566,7 +3569,7 @@ async fn delete_route(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&route_id, "route id")?;
-    let tx = state.db.begin().await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
     load_site_write(&tx, id, &current).await?;
     touch_site_in(&tx, id).await?;
 
@@ -3579,7 +3582,7 @@ async fn delete_route(
     }
 
     tracing::info!(site_id = %id, route = %target, "route removed");
-    tx.commit().await?;
+    crate::config_history::commit_site_change(tx, id, &current.email).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -3609,7 +3612,8 @@ async fn upsert_ssl(
     Json(payload): Json<UpsertSslRequest>,
 ) -> Result<Json<SslResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    let site = load_site_write(&state.db, id, &current).await?;
+    let txn = crate::config_history::begin_site_change(&state.db, id).await?;
+    let site = load_site_write(&txn, id, &current).await?;
 
     let domain = normalise_domain(&payload.domain)?;
     if let Some(challenge) = non_empty(&payload.acme_challenge_type) {
@@ -3666,7 +3670,6 @@ async fn upsert_ssl(
     // The posture write and the ACME/certificate fields below hit the same
     // `site_ssl` row twice; a failure between the two writes must not leave a
     // half-applied posture behind, so both go through one transaction.
-    let txn = state.db.begin().await?;
     let posture = save_tls_posture(
         &txn,
         &site,
@@ -3764,11 +3767,9 @@ async fn upsert_ssl(
             inserted
         },
     };
-    txn.commit().await?;
 
     // Bump the site so that agents notice the configuration changed.
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, txn, id, &current.email).await?;
 
     Ok(Json(model.into()))
 }
@@ -3780,16 +3781,16 @@ async fn delete_ssl(
     Path(site_id): Path<String>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
     site_ssl::Entity::delete_many()
         .filter(site_ssl::Column::SiteId.eq(id))
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
 
     tracing::info!(site_id = %id, "SSL configuration removed");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -4563,7 +4564,21 @@ pub fn parse_proxy_range(raw: &str) -> Option<String> {
     }
 }
 
-/// Updates `sites.updated_at` so agents see a fresh configuration fingerprint.
+/// Commit the site's new revision and its restorable history before
+/// notifying nodes. A history failure rolls back the configuration change.
+pub(crate) async fn finish_site_change(
+    state: &AppState,
+    tx: sea_orm::DatabaseTransaction,
+    site_id: Uuid,
+    actor: &str,
+) -> Result<(), ApiError> {
+    touch_site_in(&tx, site_id).await?;
+    crate::config_history::commit_site_change(tx, site_id, actor).await?;
+    notify_config_changed(state, site_id, Some(actor)).await;
+    Ok(())
+}
+
+/// Updates the site timestamp outside a business transaction.
 pub async fn touch_site(
     state: &AppState,
     site_id: Uuid,
@@ -4573,7 +4588,7 @@ pub async fn touch_site(
 
 /// Taking the existing site revision write first serializes route and peer
 /// changes, including moves between pools, until the transaction commits.
-async fn touch_site_in(db: &impl ConnectionTrait, site_id: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn touch_site_in(db: &impl ConnectionTrait, site_id: Uuid) -> Result<(), ApiError> {
     site::Entity::update_many()
         .col_expr(
             site::Column::UpdatedAt,

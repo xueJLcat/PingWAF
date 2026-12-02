@@ -15,7 +15,6 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
 use crate::config_catalog::sanitize_snapshot_for_output;
@@ -231,7 +230,6 @@ async fn rollback_version(
 
     match outcome.scope {
         VersionScope::Site(site_id) => {
-            touch_site(&state, site_id).await?;
             notify_config_changed(&state, site_id, Some(&current.email)).await;
         },
         VersionScope::Global | VersionScope::Deployment => {

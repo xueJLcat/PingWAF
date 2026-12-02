@@ -291,7 +291,7 @@ Partial update: every field is optional and omitted fields keep their value.
 | `remark` | Replaces the note; an empty string clears it. |
 | `disabled` | Disabling also bumps the account's token version, ending every session it holds. |
 | `password` | Sets a new password (at least 8 characters) and ends every existing session the same way. |
-| `site_ids` | Replaces the **whole** grant list (not a merge); an unknown site id is refused with `400`. |
+| `site_ids` | Sets the complete grant list. Existing grants keep their portal visibility. Newly granted sites are visible by default. An empty list revokes all grants, and omitting the field preserves them. An unknown site ID returns `400`. |
 
 Account fields and grants are written in one transaction; a refused grant
 list leaves the other fields untouched.
@@ -690,6 +690,8 @@ Each node includes its live stream connection and latest manual synchronization 
 
 Returns the desired site revision and the current deployment state of each eligible assigned node for each configured ingress. Uses the same site visibility as site detail. The revision is null for a paused site. A missing or stale observation gives no assurance of application. The control plane compares the authenticated session, authority epoch, site ID, revision and listener. `bound` reports the local socket status. Each node includes its name, observation time and applied revision when available. A current, verified receipt for the desired revision yields `received` while the node prepares its proxy view. A live, published view on a bound listener yields `applied`. When another listener changes, the edge can continue serving a listener whose complete routing table and site policies are identical in both snapshots. Other states are `pending`, `unknown`, `revoking` and `withdrawn`. Default sites include HTTP 80 and HTTPS 443. The response includes a summary and each node’s assignment scope and entries with protocol, port, observed time, revision, state and failure code. A partial bind failure is reported as bind_failed.
 
+Withdrawing a default site immediately removes its route. Assigning the same site again requires a fresh application of the default listener configuration, even when its content hash matches the earlier assignment. An earlier reload cannot acknowledge that reassignment.
+
 ### GET /sites/{site_id}
 
 Get site details including upstreams and SSL config.
@@ -831,6 +833,8 @@ immediately would silently double the source site's traffic.
   no selection and logs a warning; pick or link a certificate before enabling
   it.
 - Certificate sharing grants never transfer. A default-to-default clone owns its copied certificates directly. Using a shared certificate requires an explicit link to the new site.
+- Page-integrity registrations and approved copies belong to the source site.
+  Register each protected path on the clone and approve its own public response.
 - Basic-auth credentials (`site_basic_auth`; the row stores them as
   plaintext at rest).
 - OIDC single sign-on (`site_oidc`), including `cookie_secret` /
@@ -4983,7 +4987,7 @@ removed; the database column is dropped by migration `000054`).
 
 ### GET /sites/{site_id}/rewrite-rules
 
-List rewrite rules (paginated), ordered by `priority` then `name`.
+List rewrite rules (paginated), ordered by ascending `priority`, `name` and UUID. The node applies enabled rules in the same order.
 
 ### POST /sites/{site_id}/rewrite-rules
 
@@ -5042,6 +5046,10 @@ as on create.
 ### DELETE /sites/{site_id}/rewrite-rules/{rule_id}
 
 Delete a rewrite rule.
+
+### POST /sites/{site_id}/rewrite-rules/{rule_id}/move
+
+Move a rule by one position in execution order. Send `{"direction":"up","neighbor_id":"<previous-rule-uuid>"}` to exchange it with the preceding rule, or `down` with the following rule's UUID. The same operation works across page boundaries. The server checks adjacency and updates priorities in one transaction. A successful move returns 204. A changed neighbor returns 409 and requires reloading the list. A missing source rule returns 404. The existing single-rule PUT remains available for setting an explicit priority.
 
 ---
 
@@ -5719,14 +5727,11 @@ The login audit trail, newest first. Administrators only.
 
 ## Configuration versions
 
-Every configuration push records a version of the rows it changed — per site,
-or deployment-wide for the global settings. The console's **Config versions**
-page is built on the three endpoints below; all of them are administrators
-only.
+Site and global configuration writes record their restorable content and operator in the same transaction as the change. Node notifications follow a successful commit. The **Config versions** console page and its endpoints are available to administrators.
 
 ### GET /config-versions
 
-List versions, newest first, without their snapshot payloads. Global settings are versioned from their restorable content, including when no sites are assigned. Repeating an identical settings change does not add another global version.
+List versions, newest first, without their snapshot payloads. Identical site or global settings reuse the latest version. Global history also works when no sites are assigned.
 
 | Query | Meaning |
 | --- | --- |
@@ -5816,6 +5821,10 @@ Immediately applies retention to every scope: versions older than 30 days are de
 Administrators only. A backup is a self-contained JSON envelope whose manifest and payload contain a complete deployment, global or site snapshot. Secrets are protected by an operator-supplied password (minimum 12 characters) using Argon2id and AES-256-GCM, compressed with zstd and verified with SHA-256 checksums. Remote targets receive only this encrypted envelope; passwords are never stored or logged.
 
 The restorable catalogue covers site policy, shared resources, OIDC providers and visitors, visitor grants and passkeys, notifications, AI, cache, certificates and approved instance settings. Global and deployment snapshots from schema 5 include the response Server header policy. Restoring an earlier snapshot preserves the current header policy. Console users, console API keys and passkeys, agent state, logs, temporary authentication state, environment variables and local GeoIP files are excluded. `instance_settings.jwt_secret` is always excluded. Instance-sealed AI and notification credentials are opened before encryption and re-sealed with the current instance key on restore.
+
+Site and deployment snapshots in schema 6 include page integrity rules, dynamic protection settings and approved versions with their content, digest and approval metadata. The restore preview validates the references and body digests. Candidates, pending reviews and observation events are runtime data. Restoring an older snapshot preserves protection on surviving sites. If a deployment restore removes a protected site, its baselines can be recovered from the new pre-restore backup.
+
+Approved bodies count toward the encrypted backup limits of 64 MiB for the uncompressed JSON snapshot and 32 MiB for the final envelope. If the pre-restore backup exceeds these limits, the restore transaction aborts before changing the live configuration.
 
 ### GET /config-backup-targets
 
@@ -5976,15 +5985,9 @@ Send `{ "password": "…", "preview_token": "…" }` after confirming the previe
 }
 ```
 
-On success, affected agents are notified (including empty bundles) and
-notifications, API protection and TLS are refreshed where possible;
-post-commit refresh failures are returned as `warnings`, not misreported as a
-failed restore. `new_version` may be `null` when the history row could not be
-recorded — the restore itself still succeeded. The preview (from the upload
-or the `preview` endpoint) reports before/after counts, additions, removals,
-changes, owner mappings and warnings.
+The restore and its configuration history commit together. A history write failure rolls back the restore. `new_version` is `null` for a site or global restore whose content already matches the latest version. After commit, the server notifies affected agents, including those with empty bundles, and refreshes notifications, API protection and TLS where applicable. The `warnings` array reports post-commit refresh errors. The preview reports before/after counts, additions, removals, changes, owner mappings and warnings.
 
-A deployment restore requires a complete schema-2 snapshot. Missing tables are rejected, while an explicitly empty table means an empty configuration. Site ownership is restored when the original owner exists, otherwise the requesting administrator is used as the explicit default owner. Uploads claiming an unsupported algorithm, excessive KDF costs, an invalid scope, a wrong password or a mismatched checksum are refused.
+A deployment snapshot from schema 2 onward must include every table required by its format. An explicitly empty table represents empty configuration. Site ownership is restored when the original owner exists, otherwise the requesting administrator is used as the explicit default owner. Uploads claiming an unsupported algorithm, excessive KDF costs, an invalid scope, a wrong password or a mismatched checksum are refused.
 
 **Agent capability gating.** A restore is also validated against the current
 fleet before it is applied: every path scope in the snapshot is checked

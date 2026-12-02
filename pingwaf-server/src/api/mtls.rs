@@ -16,10 +16,10 @@ use uuid::Uuid;
 
 use crate::api::common::{load_site_write, non_empty, parse_uuid};
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
+use crate::api::sites::finish_site_change;
+use crate::config_history::begin_site_change;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
-use crate::grpc::notify_config_changed;
 use crate::models::{
     ca_source, client_cert_status, mtls_ca, mtls_client_certificate, site_ssl,
 };
@@ -242,13 +242,13 @@ fn validate_label(
 
 /// Loads the site's SSL row, creating it when the site has never had one.
 async fn site_ssl_row(
-    state: &AppState,
+    tx: &sea_orm::DatabaseTransaction,
     site_id: Uuid,
     domain: &str,
 ) -> Result<site_ssl::Model, ApiError> {
     if let Some(row) = site_ssl::Entity::find()
         .filter(site_ssl::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(tx)
         .await?
     {
         return Ok(row);
@@ -282,7 +282,7 @@ async fn site_ssl_row(
         http2_enabled: Set(true),
         created_at: Set(Utc::now()),
     };
-    Ok(active.insert(&state.db).await?)
+    Ok(active.insert(tx).await?)
 }
 
 /// Recomputes the trust anchor stored on `site_ssl` from the active CAs and
@@ -292,15 +292,14 @@ async fn site_ssl_row(
 /// demands the same organization, an empty `mtls_organization` adopts it (an
 /// operator-set value is never overwritten).
 async fn sync_trust_anchor(
-    state: &AppState,
+    tx: &sea_orm::DatabaseTransaction,
     site: &crate::models::site::Model,
-    actor: Option<&str>,
 ) -> Result<(), ApiError> {
     let cas = mtls_ca::Entity::find()
         .filter(mtls_ca::Column::SiteId.eq(site.id))
         .filter(mtls_ca::Column::IsActive.eq(true))
         .order_by_asc(mtls_ca::Column::CreatedAt)
-        .all(&state.db)
+        .all(tx)
         .await?;
 
     let bundle = bundle_pem(
@@ -315,7 +314,7 @@ async fn sync_trust_anchor(
     let shared_organization =
         (organizations.len() == 1).then(|| organizations[0].clone());
 
-    let row = site_ssl_row(state, site.id, &site.domain).await?;
+    let row = site_ssl_row(tx, site.id, &site.domain).await?;
     let mut active: site_ssl::ActiveModel = row.clone().into();
     let bundle = non_empty(&Some(bundle));
     if row.mtls_enabled && bundle.is_none() {
@@ -329,10 +328,8 @@ async fn sync_trust_anchor(
     if row.mtls_organization.is_none() {
         active.mtls_organization = Set(shared_organization);
     }
-    active.update(&state.db).await?;
+    active.update(tx).await?;
 
-    touch_site(state, site.id).await?;
-    notify_config_changed(state, site.id, actor).await;
     Ok(())
 }
 
@@ -378,7 +375,8 @@ async fn create_ca(
     Json(payload): Json<CreateCaRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    let site = load_site_write(&state.db, id, &current).await?;
+    let tx = begin_site_change(&state.db, id).await?;
+    let site = load_site_write(&tx, id, &current).await?;
     let name = validate_label(&payload.name, "name", 200)?;
     let organization = match non_empty(&payload.organization) {
         Some(org) => Some(validate_label(&org, "organization", 255)?),
@@ -426,11 +424,12 @@ async fn create_ca(
         is_active: Set(true),
         created_at: Set(Utc::now()),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
     tracing::info!(site_id = %id, ca = %row.id, "mTLS CA added");
-    sync_trust_anchor(&state, &site, Some(&current.email)).await?;
+    sync_trust_anchor(&tx, &site).await?;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     let response = CaCreatedResponse {
         ca: CaResponse::from_model(row, 0),
@@ -446,18 +445,19 @@ async fn delete_ca(
     Path((site_id, ca_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
+    let tx = begin_site_change(&state.db, id).await?;
     let target = parse_uuid(&ca_id, "ca id")?;
-    let site = load_site_write(&state.db, id, &current).await?;
+    let site = load_site_write(&tx, id, &current).await?;
 
     let row = mtls_ca::Entity::find_by_id(target)
         .filter(mtls_ca::Column::SiteId.eq(id))
-        .one(&state.db)
+        .one(&tx)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("CA {target} not found")))?;
 
     let issued = mtls_client_certificate::Entity::find()
         .filter(mtls_client_certificate::Column::CaId.eq(target))
-        .all(&state.db)
+        .all(&tx)
         .await?;
     if !issued.is_empty() {
         return Err(ApiError::BadRequest(format!(
@@ -467,10 +467,11 @@ async fn delete_ca(
     }
 
     mtls_ca::Entity::delete_by_id(row.id)
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
     tracing::info!(site_id = %id, ca = %target, "mTLS CA removed");
-    sync_trust_anchor(&state, &site, Some(&current.email)).await?;
+    sync_trust_anchor(&tx, &site).await?;
+    finish_site_change(&state, tx, id, &current.email).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -518,11 +519,12 @@ async fn issue_certificate(
     Json(payload): Json<IssueCertificateRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
     let ca = mtls_ca::Entity::find_by_id(payload.ca_id)
         .filter(mtls_ca::Column::SiteId.eq(id))
-        .one(&state.db)
+        .one(&tx)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("CA {} not found", payload.ca_id))
@@ -591,12 +593,11 @@ async fn issue_certificate(
         revocation_reason: Set(None),
         created_at: Set(Utc::now()),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
     tracing::info!(site_id = %id, certificate = %row.id, "mTLS client certificate issued");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     let response = ClientCertIssuedResponse {
         certificate: ClientCertResponse::from_model(row, Some(ca.name)),
@@ -613,12 +614,13 @@ async fn revoke_certificate(
     payload: Option<Json<RevokeRequest>>,
 ) -> Result<Json<ClientCertResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
+    let tx = begin_site_change(&state.db, id).await?;
     let target = parse_uuid(&cert_id, "certificate id")?;
-    load_site_write(&state.db, id, &current).await?;
+    load_site_write(&tx, id, &current).await?;
 
     let row = mtls_client_certificate::Entity::find_by_id(target)
         .filter(mtls_client_certificate::Column::SiteId.eq(id))
-        .one(&state.db)
+        .one(&tx)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("certificate {target} not found"))
@@ -639,11 +641,10 @@ async fn revoke_certificate(
     active.status = Set(client_cert_status::REVOKED.to_string());
     active.revoked_at = Set(Some(Utc::now()));
     active.revocation_reason = Set(reason);
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
 
     tracing::info!(site_id = %id, certificate = %target, "mTLS client certificate revoked");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     let names = ca_names(&state, id).await?;
     let ca_name = names.get(&updated.ca_id).cloned();
@@ -657,12 +658,13 @@ async fn delete_certificate(
     Path((site_id, cert_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
+    let tx = begin_site_change(&state.db, id).await?;
     let target = parse_uuid(&cert_id, "certificate id")?;
-    load_site_write(&state.db, id, &current).await?;
+    load_site_write(&tx, id, &current).await?;
 
     let row = mtls_client_certificate::Entity::find_by_id(target)
         .filter(mtls_client_certificate::Column::SiteId.eq(id))
-        .one(&state.db)
+        .one(&tx)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("certificate {target} not found"))
@@ -676,11 +678,10 @@ async fn delete_certificate(
     }
 
     mtls_client_certificate::Entity::delete_by_id(row.id)
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
     tracing::info!(site_id = %id, certificate = %target, "mTLS client certificate removed");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

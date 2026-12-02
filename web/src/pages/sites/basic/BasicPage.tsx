@@ -163,7 +163,7 @@ export function BasicPage() {
             />
           )}
           {/* Disconnected (failover) policy */}
-          <FailoverPanel />
+          <FailoverPanel key={siteId} />
         </CardBody>
       </Card>
 

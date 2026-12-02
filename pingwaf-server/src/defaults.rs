@@ -311,7 +311,7 @@ pub const RESTORE_WAF_RULE_MODE: &str = mode::MONITOR;
 /// Returns the number of rules inserted. Existing rows are left untouched, so
 /// an operator edit to a built-in rule survives a later restore.
 pub async fn seed_waf_defaults(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     site_id: Uuid,
 ) -> Result<usize, sea_orm::DbErr> {
     seed_waf_defaults_with_mode(db, site_id, RESTORE_WAF_RULE_MODE).await

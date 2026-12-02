@@ -21,6 +21,7 @@ import {
   ResponsiveContainer,
 } from 'recharts'
 import { Card, CardBody, CardHeader } from '@/components/ui/Card'
+import { useConfigDraft } from '@/hooks/useConfigDraft'
 import { useRegisterUnsaved } from '@/hooks/useUnsavedGuard'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
@@ -33,7 +34,6 @@ import { ErrorState } from '@/components/ErrorState'
 import {
   geoApi,
   geoKeys,
-  defaultGeoConfig,
   countriesByContinent,
   countryFlag,
   COUNTRY_NAMES,
@@ -42,24 +42,26 @@ import {
 import { useCanWrite } from '@/hooks'
 import { cn } from '@/lib/utils'
 import { formatCompactNumber, formatNumber } from '@/lib/format'
-import { normalizePathScope, validatePathScope } from '@/lib/pathScope'
+import { validatePathScope } from '@/lib/pathScope'
 import { PathScopeFields } from '@/components/waf/PathScopeFields'
 import {
   GEO_ACTIONS,
   GEO_MODES,
-  type GeoConfig,
+  type UpdateGeoRequest,
 } from '@/api/types'
 
 /** The geo restriction module of the site's access-control tab. */
 export function GeoPanel() {
+  const { siteId = '' } = useParams<{ siteId: string }>()
+  return <GeoForm key={siteId} siteId={siteId} />
+}
+
+function GeoForm({ siteId }: { siteId: string }) {
   const { t } = useTranslation()
   const toast = useToast()
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
-  const { siteId = '' } = useParams<{ siteId: string }>()
 
-  const [config, setConfig] = useState<GeoConfig | null>(null)
-  const [dirty, setDirty] = useState(false)
   const [asnInput, setAsnInput] = useState('')
 
   const configQuery = useQuery({
@@ -74,46 +76,17 @@ export function GeoPanel() {
     enabled: Boolean(siteId),
   })
 
-  // Seed the form from the query (render-phase reset on new data / first
-  // failure), so nothing flashes stale values on the first paint.
-  const serverConfig = configQuery.data
-  const loadFailed = configQuery.isError && Boolean(siteId)
-  // `null` until the first seed: cached query data present at mount must still
-  // reach the form.
-  const [sync, setSync] = useState<{ config: typeof serverConfig; failed: boolean } | null>(null)
-  if (!sync || sync.config !== serverConfig || sync.failed !== loadFailed) {
-    setSync({ config: serverConfig, failed: loadFailed })
-    if (serverConfig) {
-      setConfig(serverConfig)
-      setDirty(false)
-    } else if (loadFailed) {
-      setConfig(defaultGeoConfig(siteId))
-    }
-  }
-
-  const patch = (part: Partial<GeoConfig>) => {
-    setConfig((c) => (c ? { ...c, ...part } : c))
-    setDirty(true)
-  }
+  const { config, changes, dirty, patch, reset } = useConfigDraft(configQuery.data)
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: geoKeys.all(siteId) })
   }
 
   const save = useMutation({
-    mutationFn: (payload: GeoConfig) =>
-      geoApi.update(siteId, {
-        enabled: payload.enabled,
-        mode: payload.mode,
-        countries: payload.countries,
-        blocked_asns: payload.blocked_asns,
-        block_unknown: payload.block_unknown,
-        action: payload.action,
-        ...normalizePathScope(payload.path, payload.match_type),
-      }),
+    mutationFn: (payload: UpdateGeoRequest) => geoApi.update(siteId, payload),
     onSuccess: (saved) => {
-      setConfig(saved)
-      setDirty(false)
+      queryClient.setQueryData(geoKeys.config(siteId), saved)
+      reset()
       toast.success(t('pages.geo.saved'))
       invalidate()
     },
@@ -155,7 +128,7 @@ export function GeoPanel() {
   }
 
   return (
-    <div>
+    <fieldset className="min-w-0" disabled={save.isPending}>
       <div className="mb-4 flex items-center justify-end gap-2">
         <Button
           variant="secondary"
@@ -183,7 +156,7 @@ export function GeoPanel() {
                 toast.error(t('common.saveFailed'), t(error))
                 return
               }
-              save.mutate(config)
+              save.mutate(changes)
             }}
           >
             {t('common.save')}
@@ -421,7 +394,7 @@ export function GeoPanel() {
           </div>
         </div>
       ) : null}
-    </div>
+    </fieldset>
   )
 }
 

@@ -31,10 +31,9 @@ use uuid::Uuid;
 use crate::api::capabilities;
 use crate::api::common::{load_site_read, load_site_write, parse_uuid};
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
+use crate::api::sites::finish_site_change;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
-use crate::grpc::notify_config_changed;
 use crate::models::site_oidc::{AccessMode, AuthMode};
 use crate::models::{oidc_provider, site_oidc as site_oidc_model};
 
@@ -313,9 +312,10 @@ async fn update(
     Json(payload): Json<UpdateOidcRequest>,
 ) -> Result<Json<OidcView>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    let site = load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    let site = load_site_write(&tx, id, &current).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&tx, id).await?;
     let stored_claims = decode_claims(&row.claims_to_headers)?;
     let stored_rules = decode_access_rules(&row.access_rules)?;
 
@@ -402,7 +402,7 @@ async fn update(
         // row), not the raw payload — a partial update that only sends `path`
         // inherits the stored `match_type`.
         capabilities::ensure_attached_scope_supported(
-            &state.db,
+            &tx,
             id,
             Some(&path),
             &match_type,
@@ -435,7 +435,7 @@ async fn update(
         )
         .map_err(|msg| ApiError::BadRequest(msg.into()))?;
     }
-    guard_enabled(&state, &resolved).await?;
+    guard_enabled(&tx, &resolved).await?;
 
     let mut active: site_oidc_model::ActiveModel = row.into();
     active.enabled = Set(resolved.enabled);
@@ -461,7 +461,7 @@ async fn update(
             ApiError::Internal(format!("failed to encode access_rules: {err}"))
         })?);
     active.updated_at = Set(chrono::Utc::now());
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
 
     // Counts only — the secrets themselves never reach the logs.
     tracing::info!(
@@ -472,8 +472,7 @@ async fn update(
         rules = resolved.access_rules.len(),
         "site oidc updated"
     );
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(to_view(&state.db, &updated).await?))
 }
@@ -796,7 +795,7 @@ fn validate_access_rules(
 /// contract's fixed order. Never downgrades to disabled: an operator who
 /// believes authentication is on must not be left with a public site.
 async fn guard_enabled(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     resolved: &ResolvedOidc,
 ) -> Result<(), ApiError> {
     if !resolved.enabled {
@@ -825,7 +824,7 @@ async fn guard_enabled(
         // either open or broken, and neither is what "enabled" was meant to
         // say.
         let provider = oidc_provider::Entity::find_by_id(provider_id)
-            .one(&state.db)
+            .one(db)
             .await?
             .ok_or_else(|| {
                 ApiError::BadRequest(
@@ -974,12 +973,12 @@ fn default_row(site_id: Uuid) -> site_oidc_model::Model {
 ///
 /// Only `PUT` reaches this: a read returns [`default_row`] instead.
 async fn find_or_create(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
 ) -> Result<site_oidc_model::Model, ApiError> {
     if let Some(row) = site_oidc_model::Entity::find()
         .filter(site_oidc_model::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
     {
         return Ok(row);
@@ -1006,7 +1005,7 @@ async fn find_or_create(
         created_at: Set(row.created_at),
         updated_at: Set(row.updated_at),
     }
-    .insert(&state.db)
+    .insert(db)
     .await?;
 
     Ok(model)

@@ -16,7 +16,6 @@ use serde_json::json;
 
 use crate::api::common::{load_site_read, load_site_write, parse_uuid};
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
 use crate::grpc::notify_config_changed;
@@ -72,7 +71,8 @@ async fn update_failover(
     Json(payload): Json<UpdateFailoverRequest>,
 ) -> Result<Json<FailoverSettings>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    let site_row = load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    let site_row = load_site_write(&tx, id, &current).await?;
 
     let policy = payload.policy.trim().to_ascii_lowercase();
     if !POLICIES.contains(&policy.as_str()) {
@@ -87,7 +87,8 @@ async fn update_failover(
     let mut active: site::ActiveModel = site_row.into();
     active.failover_policy = Set(policy);
     active.updated_at = Set(chrono::Utc::now());
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
+    crate::config_history::commit_site_change(tx, id, &current.email).await?;
 
     tracing::info!(site_id = %id, policy = %updated.failover_policy, "failover policy updated");
     // The switch decides whether a disconnected site keeps serving or
@@ -127,7 +128,6 @@ async fn update_failover(
         })
         .await;
     }
-    touch_site(&state, id).await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok(Json(FailoverSettings {

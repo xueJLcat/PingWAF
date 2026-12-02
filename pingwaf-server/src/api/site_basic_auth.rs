@@ -17,10 +17,9 @@ use uuid::Uuid;
 use crate::api::capabilities;
 use crate::api::common::{load_site_read, load_site_write, parse_uuid};
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
+use crate::api::sites::finish_site_change;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
-use crate::grpc::notify_config_changed;
 use crate::models::site_basic_auth;
 
 /// Substituted for a stored password in responses. A `PUT` that sends it back
@@ -95,7 +94,7 @@ async fn show(
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&state.db, id).await?;
     Ok(Json(to_view(&row)?))
 }
 
@@ -107,9 +106,10 @@ async fn update(
     Json(payload): Json<UpdateBasicAuthRequest>,
 ) -> Result<Json<BasicAuthView>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&tx, id).await?;
     let stored = stored_credentials(&row)?;
     let stored_enabled = row.enabled;
     let stored_path = row.path.clone();
@@ -153,7 +153,7 @@ async fn update(
         // row), not the raw payload — a partial update that only sends `path`
         // inherits the stored `match_type`.
         capabilities::ensure_attached_scope_supported(
-            &state.db,
+            &tx,
             id,
             Some(&path),
             &match_type,
@@ -184,7 +184,7 @@ async fn update(
     guard_enabled_state(enabled_after, &resulting)?;
 
     active.updated_at = Set(chrono::Utc::now());
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
 
     tracing::info!(
         site_id = %id,
@@ -192,8 +192,7 @@ async fn update(
         credentials = resulting.len(),
         "site basic auth updated"
     );
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(to_view(&updated)?))
 }
@@ -320,12 +319,12 @@ fn to_view(row: &site_basic_auth::Model) -> Result<BasicAuthView, ApiError> {
 
 /// Finds the row for a site, creating a disabled default when absent.
 async fn find_or_create(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
 ) -> Result<site_basic_auth::Model, ApiError> {
     if let Some(row) = site_basic_auth::Entity::find()
         .filter(site_basic_auth::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
     {
         return Ok(row);
@@ -345,7 +344,7 @@ async fn find_or_create(
         created_at: Set(now),
         updated_at: Set(now),
     }
-    .insert(&state.db)
+    .insert(db)
     .await?;
 
     Ok(model)

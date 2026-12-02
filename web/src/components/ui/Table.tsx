@@ -18,7 +18,7 @@ export interface Column<T> {
   /** Raw value used for sorting. */
   accessor?: (row: T) => string | number | null | undefined
   /** Custom cell renderer. */
-  cell?: (row: T, index: number) => ReactNode
+  cell?: (row: T, index: number, sort: { key: string; dir: SortDir } | null) => ReactNode
   sortable?: boolean
   align?: 'left' | 'right' | 'center'
   width?: string
@@ -263,7 +263,7 @@ export function Table<T>({
                       )}
                     >
                       {col.cell
-                        ? col.cell(row, i)
+                        ? col.cell(row, i, sort)
                         : col.accessor
                           ? String(col.accessor(row) ?? '')
                           : null}

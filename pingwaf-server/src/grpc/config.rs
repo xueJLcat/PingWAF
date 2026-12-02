@@ -499,10 +499,8 @@ async fn load_rewrite_rules(
     db: &impl ConnectionTrait,
     site_id: Uuid,
 ) -> Result<Vec<rewrite_rules::Model>, sea_orm::DbErr> {
-    rewrite_rules::Entity::find()
-        .filter(rewrite_rules::Column::SiteId.eq(site_id))
+    rewrite_rules::ordered(site_id)
         .filter(rewrite_rules::Column::Enabled.eq(true))
-        .order_by_asc(rewrite_rules::Column::Priority)
         .all(db)
         .await
 }
@@ -2213,30 +2211,9 @@ pub async fn build_site_config(
     db: &DatabaseConnection,
     site_ids: Option<&[Uuid]>,
 ) -> Result<SiteConfig, sea_orm::DbErr> {
-    assemble_site_config(db, site_ids, false).await
-}
-
-/// Internal only: history still captures sites on every ingress. Its hash must
-/// change for a port or protocol edit even though the old wire schema has no
-/// field for either. Never send this value to an agent.
-pub(crate) async fn history_config_hash(
-    db: &DatabaseConnection,
-    site_ids: &[Uuid],
-) -> Result<String, DbErr> {
-    Ok(assemble_site_config(db, Some(site_ids), true)
-        .await?
-        .config_hash)
-}
-
-async fn assemble_site_config(
-    db: &DatabaseConnection,
-    site_ids: Option<&[Uuid]>,
-    for_history: bool,
-) -> Result<SiteConfig, DbErr> {
-    let mut query = site::Entity::find().order_by_asc(site::Column::Domain);
-    if !for_history {
-        query = query.filter(site::Column::IngressPort.is_null());
-    }
+    let mut query = site::Entity::find()
+        .order_by_asc(site::Column::Domain)
+        .filter(site::Column::IngressPort.is_null());
     if let Some(ids) = site_ids {
         if ids.is_empty() {
             // Nothing requested: return an empty configuration instead of
@@ -2274,29 +2251,6 @@ async fn assemble_site_config(
         server_header: Some(crate::api::server_header_settings::read_policy(db).await?),
     };
     config.config_hash = fingerprint(&config);
-    if for_history {
-        for row in rows.iter().filter(|row| row.ingress_port.is_some()) {
-            use std::fmt::Write as _;
-            let _ = write!(
-                config.config_hash,
-                ":{}:{}:{}",
-                row.id,
-                row.ingress_port.unwrap_or_default(),
-                row.ingress_protocol.as_deref().unwrap_or_default()
-            );
-            if !row.additional_ingresses.is_empty() {
-                let _ = write!(config.config_hash, ":{:?}", row.additional_ingresses);
-            }
-            if let Some(handler) = &row.site_handler {
-                let _ = write!(config.config_hash, ":{handler}");
-            }
-        }
-        // A deployment-wide history marker may contain thousands of sites;
-        // keep the stored hash the same size as a legacy fingerprint.
-        if config.config_hash.contains(':') {
-            config.config_hash = fingerprint(&config);
-        }
-    }
     Ok(config)
 }
 

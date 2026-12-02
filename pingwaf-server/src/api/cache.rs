@@ -13,7 +13,7 @@ use pingwaf_proto::control_plane::server_command::Payload as CommandPayload;
 use pingwaf_proto::control_plane::{PurgeCacheCommand, ServerCommand};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -25,7 +25,7 @@ use crate::api::common::{
     MAX_PURGE_URLS,
 };
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
+use crate::api::sites::finish_site_change;
 use crate::api::state::AppState;
 use crate::api::validation::validate_expression;
 use crate::auth::AuthUser;
@@ -195,7 +195,8 @@ async fn create(
     Json(payload): Json<CreateRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
     validate(
         &payload.name,
@@ -219,12 +220,11 @@ async fn create(
         enabled: Set(payload.enabled),
         created_at: Set(chrono::Utc::now()),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
     tracing::info!(site_id = %id, rule_id = %model.id, "cache rule created");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok((StatusCode::CREATED, Json(model)).into_response())
 }
@@ -238,9 +238,10 @@ async fn update(
 ) -> Result<Json<cache_rules::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "cache rule id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
-    let row = find(&state, id, target).await?;
+    let row = find(&tx, id, target).await?;
     // Effective expression for this partial update: the payload's value when
     // present, otherwise the stored one. Both sides are validated so an update
     // that only changes TTLs cannot leave an unparsable (silently inert) rule
@@ -289,10 +290,9 @@ async fn update(
         active.enabled = Set(enabled);
     }
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
     tracing::info!(site_id = %id, rule_id = %target, "cache rule updated");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(updated))
 }
@@ -305,28 +305,28 @@ async fn remove(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "cache rule id")?;
-    load_site_write(&state.db, id, &current).await?;
-    find(&state, id, target).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
+    find(&tx, id, target).await?;
 
     cache_rules::Entity::delete_by_id(target)
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
 
     tracing::info!(site_id = %id, rule_id = %target, "cache rule deleted");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn find(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
     rule_id: Uuid,
 ) -> Result<cache_rules::Model, ApiError> {
     cache_rules::Entity::find_by_id(rule_id)
         .filter(cache_rules::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("cache rule {rule_id} not found"))
@@ -860,7 +860,7 @@ async fn update_settings(
     Json(payload): Json<UpdateCacheSettingsRequest>,
 ) -> Result<Json<CacheSettingsResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    let txn = state.db.begin().await?;
+    let txn = crate::config_history::begin_site_change(&state.db, id).await?;
     let model = lock_cache_site(&txn, id, &current).await?;
     let global = crate::api::cache_settings::read_or_default(&txn).await?;
 
@@ -992,7 +992,7 @@ async fn update_settings(
         active.updated_at = Set(Utc::now());
         active.update(&txn).await?;
     }
-    txn.commit().await?;
+    crate::config_history::commit_site_change(txn, id, &current.email).await?;
     if changed {
         notify_config_changed(&state, id, Some(&current.email)).await;
     }
@@ -1311,7 +1311,7 @@ async fn seed_defaults(
     Path(site_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    let txn = state.db.begin().await?;
+    let txn = crate::config_history::begin_site_change(&state.db, id).await?;
     let model = lock_cache_site(&txn, id, &current).await?;
     let inserted = crate::defaults::seed_cache_defaults(&txn, id).await?;
     if inserted > 0 {
@@ -1319,7 +1319,7 @@ async fn seed_defaults(
         active.updated_at = Set(Utc::now());
         active.update(&txn).await?;
     }
-    txn.commit().await?;
+    crate::config_history::commit_site_change(txn, id, &current.email).await?;
     tracing::info!(site_id = %id, inserted, "built-in cache rules restored");
 
     if inserted > 0 {
@@ -1339,6 +1339,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires an empty disposable PostgreSQL database"]
     async fn site_cache_gate_preserves_rules_and_projects_legacy_bundles() {
+        use sea_orm::TransactionTrait;
         use crate::migration::Migrator;
         use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
         use sea_orm_migration::MigratorTrait;

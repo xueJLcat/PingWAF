@@ -4,6 +4,16 @@ use sha2::{Digest, Sha256};
 use std::io::{Cursor, Read};
 
 pub const MAX_PAGE_BYTES: usize = 512 * 1024;
+pub const MAX_PROTECTED_PATHS: usize = 32;
+
+pub fn valid_exact_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= 2048
+        && !path.contains(['?', '#', '*', '\\'])
+        && !path.contains("//")
+        && !path.bytes().any(|c| c.is_ascii_control() || c == b' ')
+        && !path.split('/').any(|part| matches!(part, "." | ".."))
+}
 
 pub fn public_request(
     method: &Method,

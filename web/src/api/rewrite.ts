@@ -32,15 +32,11 @@ export const rewriteApi = {
   toggleEnabled: (siteId: string, id: string, enabled: boolean) =>
     apiClient.put<RewriteRule>(`/sites/${siteId}/rewrite-rules/${id}`, { enabled }),
 
-  /** Persists a new priority ordering after a drag-to-reorder. */
-  reorder: (siteId: string, orderedIds: string[]) =>
-    Promise.all(
-      orderedIds.map((id, index) =>
-        apiClient.put<RewriteRule>(`/sites/${siteId}/rewrite-rules/${id}`, {
-          priority: (index + 1) * 10,
-        }),
-      ),
-    ),
+  move: (siteId: string, id: string, neighborId: string, direction: 'up' | 'down') =>
+    apiClient.post<void>(`/sites/${siteId}/rewrite-rules/${id}/move`, {
+      neighbor_id: neighborId,
+      direction,
+    }),
 }
 
 export const rewriteKeys = {

@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, State},
     routing::{get, post, put},
 };
-use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
+use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -55,7 +55,7 @@ async fn update_mode(
 ) -> Result<axum::http::StatusCode, ApiError> {
     common::require_write(&user)?;
     validate_mode(&body.mode)?;
-    let tx = s.db.begin().await?;
+    let tx = crate::config_history::begin_site_change(&s.db, id).await?;
     common::load_site_write(&tx, id, &user).await?;
     let row = tx.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
         "SELECT active_version,mode FROM page_integrity_rules WHERE site_id=$1 AND id=$2 FOR UPDATE",
@@ -69,7 +69,7 @@ async fn update_mode(
     if current != body.mode {
         tx.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
             "UPDATE page_integrity_rules SET mode=$2 WHERE id=$1", [rule.into(), body.mode.into()])).await?;
-        tx.commit().await?;
+        crate::config_history::commit_site_change(tx, id, &user.email).await?;
         crate::grpc::notify_config_changed(&s, id, Some(&user.email)).await;
     } else {
         tx.commit().await?;
@@ -101,7 +101,8 @@ async fn create(
     Json(body): Json<NewRule>,
 ) -> Result<Json<Uuid>, ApiError> {
     common::require_write(&user)?;
-    let site = common::load_site_write(&s.db, id, &user).await?;
+    let tx = crate::config_history::begin_site_change(&s.db, id).await?;
+    let site = common::load_site_write(&tx, id, &user).await?;
     if site.ingress_port.is_none()
         || site
             .site_handler
@@ -113,19 +114,12 @@ async fn create(
                 .into(),
         ));
     }
-    if !body.path.starts_with('/')
-        || body.path.len() > 2048
-        || body.path.contains(['?', '#', '*', '\\'])
-        || body.path.contains("//")
-        || body.path.bytes().any(|c| c.is_ascii_control() || c == b' ')
-        || body.path.split('/').any(|part| matches!(part, "." | ".."))
-    {
+    if !pingwaf_content::protection::valid_exact_path(&body.path) {
         return Err(ApiError::BadRequest(
             "expected an exact resource path".into(),
         ));
     }
     let rule = Uuid::new_v4();
-    let tx = s.db.begin().await?;
     tx.query_one_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
         "SELECT id FROM sites WHERE id=$1 FOR UPDATE",
@@ -142,7 +136,7 @@ async fn create(
         .await?
         .ok_or_else(|| ApiError::Conflict("site unavailable".into()))?
         .try_get_by_index::<i64>(0)?;
-    if count >= 32 {
+    if count >= pingwaf_content::protection::MAX_PROTECTED_PATHS as i64 {
         return Err(ApiError::BadRequest(
             "site limit of 32 protected paths reached".into(),
         ));
@@ -153,7 +147,7 @@ async fn create(
     if row.rows_affected() == 0 {
         return Err(ApiError::Conflict("path already registered".into()));
     }
-    tx.commit().await?;
+    crate::config_history::commit_site_change(tx, id, &user.email).await?;
     crate::grpc::notify_config_changed(&s, id, Some(&user.email)).await;
     Ok(Json(rule))
 }
@@ -187,7 +181,7 @@ async fn approve(
     if let Some(mode) = &body.mode {
         validate_mode(mode)?;
     }
-    let tx = s.db.begin().await?;
+    let tx = crate::config_history::begin_site_change(&s.db, id).await?;
     common::load_site_write(&tx, id, &user).await?;
     let row=tx.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
         "SELECT candidate_body,candidate_digest,candidate_type,active_version,mode
@@ -233,7 +227,7 @@ async fn approve(
         [rule.into(), version.into(), mode.into()],
     ))
     .await?;
-    tx.commit().await?;
+    crate::config_history::commit_site_change(tx, id, &user.email).await?;
     crate::grpc::notify_config_changed(&s, id, Some(&user.email)).await;
     Ok(Json(version))
 }
@@ -244,9 +238,10 @@ async fn revoke(
     Path((id, rule)): Path<(Uuid, Uuid)>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     common::require_write(&user)?;
-    common::load_site_write(&s.db, id, &user).await?;
+    let tx = crate::config_history::begin_site_change(&s.db, id).await?;
+    common::load_site_write(&tx, id, &user).await?;
     let row =
-        s.db.execute_raw(Statement::from_sql_and_values(
+        tx.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "DELETE FROM page_integrity_rules WHERE site_id=$1 AND id=$2",
             [id.into(), rule.into()],
@@ -255,6 +250,7 @@ async fn revoke(
     if row.rows_affected() == 0 {
         return Err(ApiError::NotFound("rule not found".into()));
     }
+    crate::config_history::commit_site_change(tx, id, &user.email).await?;
     crate::grpc::notify_config_changed(&s, id, Some(&user.email)).await;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -399,8 +395,8 @@ async fn dynamic(
     Json(input): Json<DynamicSelection>,
 ) -> Result<Json<Value>, ApiError> {
     common::require_write(&user)?;
-    common::load_site_write(&s.db, site, &user).await?;
-    let tx = s.db.begin().await?;
+    let tx = crate::config_history::begin_site_change(&s.db, site).await?;
+    common::load_site_write(&tx, site, &user).await?;
     let row = tx.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
         "SELECT dynamic_review,dynamic_stage,dynamic_region,dynamic_preview_digest,candidate_digest,candidate_body,candidate_type FROM page_integrity_rules WHERE site_id=$1 AND id=$2 FOR UPDATE",
         [site.into(),rule.into()])).await?.ok_or_else(||ApiError::NotFound("page not found".into()))?;
@@ -460,7 +456,7 @@ async fn dynamic(
     tx.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
         "UPDATE page_integrity_rules SET dynamic_stage=$3,dynamic_region=$4,dynamic_test_digest=$5,dynamic_preview_digest=$6,dynamic_review=NULL WHERE site_id=$1 AND id=$2",
         [site.into(),rule.into(),input.stage.into(),input.region.into(),token_digest.into(),input.digest.into()])).await?;
-    tx.commit().await?;
+    crate::config_history::commit_site_change(tx, site, &user.email).await?;
     crate::grpc::notify_config_changed(&s, site, Some(&user.email)).await;
     Ok(Json(serde_json::json!({"test_token":token})))
 }
@@ -471,9 +467,11 @@ async fn disable_dynamic(
     Path(site): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     common::require_write(&user)?;
-    common::load_site_write(&s.db, site, &user).await?;
-    s.db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+    let tx = crate::config_history::begin_site_change(&s.db, site).await?;
+    common::load_site_write(&tx, site, &user).await?;
+    tx.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
         "UPDATE page_integrity_rules SET dynamic_stage='off',dynamic_test_digest='',dynamic_review=NULL WHERE site_id=$1 AND (dynamic_stage<>'off' OR dynamic_review IS NOT NULL)",[site.into()])).await?;
+    crate::config_history::commit_site_change(tx, site, &user.email).await?;
     crate::grpc::notify_config_changed(&s, site, Some(&user.email)).await;
     Ok(Json(serde_json::json!({"disabled":true})))
 }

@@ -18,10 +18,9 @@ use crate::api::common::{
     load_site_read, load_site_write, non_empty, parse_uuid, Page, Pagination,
 };
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
+use crate::api::sites::finish_site_change;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
-use crate::grpc::notify_config_changed;
 use crate::models::{ip_access_rules, ip_groups};
 
 /// Valid IP access actions.
@@ -225,7 +224,7 @@ fn mode_conflict(group_id: &Option<String>, ip_ranges: &[String]) -> bool {
 /// Resolves the create request's mode: a group reference or an explicit
 /// range list — exactly one of the two. Returns the validated pair.
 async fn resolve_create_mode(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     group_id: &Option<String>,
     ip_ranges: &[String],
 ) -> Result<(Option<Uuid>, Vec<String>), ApiError> {
@@ -238,7 +237,7 @@ async fn resolve_create_mode(
     match raw {
         Some(raw) => {
             let gid = parse_uuid(raw, "IP group id")?;
-            ensure_group_exists(state, gid).await?;
+            ensure_group_exists(db, gid).await?;
             Ok((Some(gid), Vec::new()))
         },
         None => {
@@ -249,11 +248,11 @@ async fn resolve_create_mode(
 }
 
 async fn ensure_group_exists(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     group_id: Uuid,
 ) -> Result<(), ApiError> {
     ip_groups::Entity::find_by_id(group_id)
-        .one(&state.db)
+        .one(db)
         .await?
         .map(|_| ())
         .ok_or_else(|| {
@@ -328,7 +327,8 @@ async fn create(
     Json(payload): Json<CreateRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
     validate(&payload.name, &payload.action)?;
     let (path, match_type) =
         crate::api::path_exceptions::validate_optional_path(
@@ -336,12 +336,12 @@ async fn create(
             payload.match_type.as_deref(),
         )?;
     let (group_id, ip_ranges) =
-        resolve_create_mode(&state, &payload.group_id, &payload.ip_ranges)
+        resolve_create_mode(&tx, &payload.group_id, &payload.ip_ranges)
             .await?;
 
     // Capability gate: any non-empty scope needs an agent that understands
     // one, and a regex scope needs the matcher on top (see `capabilities`).
-    capabilities::ensure_ip_rule_supported(&state.db, id, &path, &match_type)
+    capabilities::ensure_ip_rule_supported(&tx, id, &path, &match_type)
         .await?;
 
     let timestamp = chrono::Utc::now();
@@ -360,12 +360,11 @@ async fn create(
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
     tracing::info!(site_id = %id, rule_id = %model.id, "IP access rule created");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     let names = group_names(&state.db, std::slice::from_ref(&model)).await?;
     Ok((StatusCode::CREATED, Json(to_response(model, &names))).into_response())
@@ -380,9 +379,10 @@ async fn update(
 ) -> Result<Json<IpRuleResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "IP rule id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
-    let row = find(&state, id, target).await?;
+    let row = find(&tx, id, target).await?;
     let stored_path = row.path.clone();
     let stored_match_type = row.match_type.clone();
     let mut active: ip_access_rules::ActiveModel = row.into();
@@ -413,7 +413,7 @@ async fn update(
         .filter(|v| !v.is_empty())
     {
         let gid = parse_uuid(raw, "IP group id")?;
-        ensure_group_exists(&state, gid).await?;
+        ensure_group_exists(&tx, gid).await?;
         active.group_id = Set(Some(gid));
         active.ip_ranges = Set(Vec::new());
     } else if let Some(ranges) = payload.ip_ranges {
@@ -454,7 +454,7 @@ async fn update(
         active.match_type = Set(match_type.clone());
         // Partial-update semantics: gate the effective scope of this write.
         capabilities::ensure_ip_rule_supported(
-            &state.db,
+            &tx,
             id,
             &path,
             &match_type,
@@ -466,10 +466,9 @@ async fn update(
     }
     active.updated_at = Set(chrono::Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
     tracing::info!(site_id = %id, rule_id = %target, "IP access rule updated");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     let names = group_names(&state.db, std::slice::from_ref(&updated)).await?;
     Ok(Json(to_response(updated, &names)))
@@ -483,16 +482,16 @@ async fn remove(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "IP rule id")?;
-    load_site_write(&state.db, id, &current).await?;
-    find(&state, id, target).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
+    find(&tx, id, target).await?;
 
     ip_access_rules::Entity::delete_by_id(target)
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
 
     tracing::info!(site_id = %id, rule_id = %target, "IP access rule deleted");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -505,7 +504,8 @@ async fn bulk_import(
     Json(payload): Json<BulkImportRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
     if !ip_action::is_valid(&payload.action) {
         return Err(ApiError::BadRequest(format!(
@@ -531,12 +531,11 @@ async fn bulk_import(
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
     tracing::info!(site_id = %id, rule_id = %model.id, count = ip_ranges.len(), "bulk IP import");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok((
         StatusCode::CREATED,
@@ -549,13 +548,13 @@ async fn bulk_import(
 }
 
 async fn find(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
     rule_id: Uuid,
 ) -> Result<ip_access_rules::Model, ApiError> {
     ip_access_rules::Entity::find_by_id(rule_id)
         .filter(ip_access_rules::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("IP access rule {rule_id} not found"))

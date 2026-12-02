@@ -1709,7 +1709,7 @@
       "editRule": "Edit rule",
       "dialogDescription": "Rewrite traffic that matches a condition.",
       "rulesTitle": "Rules",
-      "reorderHint": "Lower priority runs first. Use the arrows to reorder.",
+      "reorderHint": "Lower priorities run first. Arrows move a rule in execution order, including across pages. Reset column sorting to enable them.",
       "emptyDescription": "Create a rule to rewrite requests or responses.",
       "direction": "Direction",
       "dir": {

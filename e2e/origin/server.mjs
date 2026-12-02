@@ -83,6 +83,13 @@ function sendJson(res, status, value, extra) {
 async function handler(req, res) {
   const url = new URL(req.url, `http://${req.headers.host ?? 'origin'}`)
   const path = url.pathname
+  if (req.method === 'GET' && path === '/oidc-fixture/.well-known/openid-configuration') {
+    const issuer = `${req.socket.encrypted ? 'https:' : 'http:'}//${url.host}/oidc-fixture`
+    return sendJson(res, 200, {
+      issuer, authorization_endpoint: `${issuer}/authorize`,
+      token_endpoint: `${issuer}/token`, jwks_uri: `${issuer}/keys`,
+    })
+  }
   if (req.method === 'GET' && path === '/big') {
     res.writeHead(200, headersFor(path, { 'content-type': 'application/octet-stream', 'content-length': large.length }))
     return res.end(large)

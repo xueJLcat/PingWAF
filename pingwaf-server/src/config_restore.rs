@@ -504,6 +504,7 @@ async fn validate_references<C: ConnectionTrait>(
     db: &C,
     tables: &[PreparedTable],
 ) -> Result<(), DbErr> {
+    validate_page_baselines(tables)?;
     for prepared in tables {
         for row in &prepared.rows {
             let mut refs = Vec::new();
@@ -573,6 +574,50 @@ async fn validate_references<C: ConnectionTrait>(
                     }
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_page_baselines(tables: &[PreparedTable]) -> Result<(), DbErr> {
+    let Some(rules) = tables.iter().find(|t| t.spec.name == "page_integrity_rules") else {
+        return Ok(());
+    };
+    let versions = tables.iter().find(|t| t.spec.name == "page_integrity_versions")
+        .ok_or_else(|| DbErr::Custom("missing approved page versions".into()))?;
+    use pingwaf_content::protection::{valid_exact_path, MAX_PROTECTED_PATHS};
+    let mut rule_ids = BTreeSet::new();
+    let mut paths: BTreeMap<Uuid, BTreeSet<&str>> = BTreeMap::new();
+    for rule in &rules.rows {
+        let site = uuid_field(rule, "site_id").ok_or_else(|| DbErr::Custom("invalid protected site ID".into()))?;
+        let id = uuid_field(rule, "id").ok_or_else(|| DbErr::Custom("invalid page rule ID".into()))?;
+        let path = rule["path"].as_str().filter(|p| valid_exact_path(p))
+            .ok_or_else(|| DbErr::Custom("invalid protected resource path".into()))?;
+        let site_paths = paths.entry(site).or_default();
+        if !rule_ids.insert(id) || !site_paths.insert(path) || site_paths.len() > MAX_PROTECTED_PATHS {
+            return Err(DbErr::Custom(format!("duplicate or excessive page integrity rules for site {site}")));
+        }
+    }
+    let mut approved = BTreeSet::new();
+    for row in &versions.rows {
+        let rule = uuid_field(row, "rule_id").ok_or_else(|| DbErr::Custom("missing page rule ID".into()))?;
+        let version = row["version"].as_i64().filter(|v| *v > 0)
+            .ok_or_else(|| DbErr::Custom("invalid approved page version".into()))?;
+        if !rule_ids.contains(&rule) || !approved.insert((rule, version)) {
+            return Err(DbErr::Custom(format!("unknown rule or duplicate approved page version {rule}/{version}")));
+        }
+        let body = row["body"].as_str().and_then(|v| v.strip_prefix("\\x"))
+            .filter(|s| s.len() <= 2 * pingwaf_content::protection::MAX_PAGE_BYTES)
+            .and_then(|s| hex::decode(s).ok())
+            .ok_or_else(|| DbErr::Custom(format!("invalid approved body for {rule}/{version}")))?;
+        if row["digest"] != pingwaf_content::protection::body_digest(&body) {
+            return Err(DbErr::Custom(format!("approved page digest differs for {rule}/{version}")));
+        }
+    }
+    for row in &rules.rows {
+        let id = uuid_field(row, "id").ok_or_else(|| DbErr::Custom("missing page rule ID".into()))?;
+        if !row["active_version"].is_null() && !row["active_version"].as_i64().is_some_and(|v| approved.contains(&(id, v))) {
+            return Err(DbErr::Custom(format!("page rule {id} refers to a missing approved version")));
         }
     }
     Ok(())
@@ -660,6 +705,9 @@ fn compute_change(
     restored: &[Value],
 ) -> TableChange {
     let key = |row: &Value| {
+        if spec.filter == Filter::PageRule {
+            return format!("{}/{}", row["rule_id"], row["version"]);
+        }
         spec.key
             .and_then(|key| json_key(row, key))
             .unwrap_or_else(|| row.to_string())
@@ -1077,6 +1125,11 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
     options: RestoreOptions,
 ) -> Result<RestorePlan, DbErr> {
     let (schema, tables) = normalise_tables(snapshot, scope)?;
+    if schema >= 6 && scope != VersionScope::Global
+        && (!tables.contains_key("page_integrity_rules") || !tables.contains_key("page_integrity_versions"))
+    {
+        return Err(DbErr::Custom("snapshot is missing page integrity rules or approved versions".into()));
+    }
     if scope == VersionScope::Deployment && schema >= 2 {
         let missing: Vec<_> = tables_for_schema(scope, schema)
             .into_iter()
@@ -1123,6 +1176,10 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
     let mut columns = HashMap::new();
     let mut warnings = Vec::new();
     let mut skipped_rows = 0usize;
+    let mut retained_page_rules = BTreeSet::new();
+    if schema < 6 && scope != VersionScope::Global {
+        warnings.push("This snapshot predates page integrity backups. Existing sites keep their page rules. Recreated sites have no saved page baselines in this snapshot.".into());
+    }
     if scope == VersionScope::Deployment && schema == 2 {
         warnings.push("This snapshot predates panel-managed listeners. Existing node address policies are retained.".into());
     }
@@ -1156,6 +1213,9 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                     "{spec_name} contains unknown column {unknown}",
                     spec_name = spec.name
                 )));
+            }
+            if spec.name == "page_integrity_rules" && object.keys().any(|k| k.starts_with("candidate_") || k == "dynamic_review") {
+                return Err(DbErr::Custom("page integrity snapshots cannot supply observations or pending reviews".into()));
             }
             if let Some(id) = site_id {
                 match spec.filter {
@@ -1286,7 +1346,11 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
             }
             merged.push(restored);
         }
-        if spec.filter == Filter::SiteId && !retained_site_ids.is_empty() {
+        if spec.name == "page_integrity_rules" {
+            retained_page_rules.extend(live_rows.iter().filter(|row| uuid_field(row, "site_id")
+                .is_some_and(|id| retained_site_ids.contains(&id))).filter_map(|row| uuid_field(row, "id")));
+        }
+        if matches!(spec.filter, Filter::SiteId | Filter::PageRule) && !retained_site_ids.is_empty() {
             // A site retained outside an ordinary rollback keeps its complete
             // configuration too, not merely its `sites` root row. These live
             // rows are therefore retained in the replacement plan as well.
@@ -1294,8 +1358,11 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                 live_rows
                     .iter()
                     .filter(|row| {
-                        uuid_field(row, "site_id")
-                            .is_some_and(|id| retained_site_ids.contains(&id))
+                        if spec.filter == Filter::PageRule {
+                            uuid_field(row, "rule_id").is_some_and(|id| retained_page_rules.contains(&id))
+                        } else {
+                            uuid_field(row, "site_id").is_some_and(|id| retained_site_ids.contains(&id))
+                        }
                     })
                     .cloned(),
             );
@@ -1330,6 +1397,16 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                         ));
                     }
                 }
+            }
+        }
+    }
+    if schema < 6 && !prune_site_ids.is_empty() {
+        let spec = spec_for("page_integrity_rules").expect("catalogued page rules");
+        for id in &prune_site_ids {
+            let rules = query_rows(db, spec, Some(*id)).await?;
+            if !rules.is_empty() {
+                warnings.push(format!("Deleting site {id} removes {} page integrity rules. They are included in the new pre-restore backup.", rules.len()));
+                hash_restore_rows(&mut state_digest, spec.name, &rules, &[]);
             }
         }
     }
@@ -1397,6 +1474,10 @@ async fn delete_rows(
             values.push(id.into());
             " WHERE site_id = $1"
         },
+        (Filter::PageRule, Some(id)) => {
+            values.push(id.into());
+            " WHERE rule_id IN (SELECT id FROM page_integrity_rules WHERE site_id = $1)"
+        },
         (Filter::Singleton, _) => " WHERE id = 1",
         (Filter::InstanceKeys(keys), _) => {
             values.push(keys.iter().map(|key| key.to_string()).collect::<Vec<_>>().into());
@@ -1404,6 +1485,16 @@ async fn delete_rows(
         },
         _ => "",
     };
+    if spec.name == "page_integrity_rules" {
+        // Keep the row and its observations/events when restoring the same
+        // rule. Only removed rules should cascade to their runtime data.
+        let ids: Vec<Uuid> = prepared.rows.iter().filter_map(|r| uuid_field(r, "id")).collect();
+        let conjunction = if scope_sql.is_empty() { " WHERE " } else { " AND " };
+        values.push(ids.into());
+        let sql = format!("DELETE FROM {table}{scope_sql}{conjunction}NOT (id = ANY(${}::uuid[]))", values.len());
+        txn.execute_raw(statement(txn, sql, values)).await?;
+        return Ok(());
+    }
     if spec.name == "site_certificates" {
         // Preserve the excluded audit history when replacing certificates.
         let sql = format!(
@@ -1488,7 +1579,8 @@ async fn upsert_rows(
     let conflict = quote_ident(key);
     let assignments = columns
         .keys()
-        .filter(|column| *column != key)
+        .filter(|column| *column != key && (spec.name != "page_integrity_rules"
+            || (!column.starts_with("candidate_") && column.as_str() != "dynamic_review")))
         .map(|column| {
             let quoted = quote_ident(column);
             if spec.name == "node_listener_policies" && column == "revision" {
@@ -1499,17 +1591,23 @@ async fn upsert_rows(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!(
+    let mut sql = format!(
         "INSERT INTO {table} SELECT * FROM \
          jsonb_populate_recordset(NULL::{table}, $1::jsonb) \
          ON CONFLICT ({conflict}) DO UPDATE SET {assignments}"
     );
-    txn.execute_raw(statement(
+    if spec.name == "page_integrity_rules" {
+        sql.push_str(" WHERE page_integrity_rules.site_id = EXCLUDED.site_id");
+    }
+    let result = txn.execute_raw(statement(
         txn,
         sql,
         vec![Value::Array(rows.to_vec()).into()],
     ))
     .await?;
+    if result.rows_affected() != rows.len() as u64 {
+        return Err(DbErr::Custom(format!("could not restore all rows in {table} within the selected scope")));
+    }
     Ok(())
 }
 
@@ -1554,6 +1652,7 @@ pub async fn apply_restore(
     for prepared in by_layer {
         let singleton = prepared.spec.filter == Filter::Singleton;
         let upsert = prepared.spec.name == "sites"
+            || prepared.spec.name == "page_integrity_rules"
             || prepared.spec.name == "instance_settings"
             || prepared.spec.name == "node_listener_policies"
             || (singleton && !prepared.rows.is_empty());

@@ -44,7 +44,7 @@ use pingwaf_proto::control_plane::{
 };
 use sea_orm::DatabaseConnection;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
 };
 use tonic::{Request, Response, Status};
 use tracing::debug;
@@ -946,10 +946,12 @@ pub(crate) async fn visitor_set_site_visible(
     let visitor_id = Uuid::parse_str(payload.visitor_id.trim())
         .map_err(|_| Status::invalid_argument("visitor_id is not a UUID"))?;
 
+    let txn = service.db.begin().await.map_err(db_status)?;
+    crate::config_history::lock_site_change(&txn, site_id).await.map_err(db_status)?;
     let Some(grant) = visitor_site_grant::Entity::find()
         .filter(visitor_site_grant::Column::VisitorId.eq(visitor_id))
         .filter(visitor_site_grant::Column::SiteId.eq(site_id))
-        .one(&service.db)
+        .one(&txn)
         .await
         .map_err(db_status)?
     else {
@@ -958,9 +960,14 @@ pub(crate) async fn visitor_set_site_visible(
             error: "No access to this site.".to_string(),
         }));
     };
-    let mut active: visitor_site_grant::ActiveModel = grant.into();
-    active.visible = Set(payload.visible);
-    active.update(&service.db).await.map_err(db_status)?;
+    if grant.visible != payload.visible {
+        let mut active: visitor_site_grant::ActiveModel = grant.into();
+        active.visible = Set(payload.visible);
+        active.update(&txn).await.map_err(db_status)?;
+        crate::config_history::record_site_change(&txn, site_id, Some(&visitor_id.to_string()))
+            .await.map_err(db_status)?;
+    }
+    txn.commit().await.map_err(db_status)?;
     Ok(Response::new(VisitorSetVisibleResponse {
         ok: true,
         error: String::new(),

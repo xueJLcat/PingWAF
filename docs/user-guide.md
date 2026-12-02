@@ -76,6 +76,10 @@ Duplicate an existing site's whole configuration onto a new domain with the
 it is always an explicit decision — it can never silently start doubling the
 source site's traffic.
 
+Register page-integrity paths on the clone and approve the public response
+from its own origin. Each approval belongs to the site and path whose
+response the operator reviewed.
+
 The clone receives a full copy of the source's configuration: origin pools,
 nodes and routes, WAF / challenge / geo / bot / IP-access / cache / rate-limit
 settings, custom rules with their rule groups, path exceptions, AI crawler
@@ -1743,6 +1747,12 @@ peer, even with the switch on.
 every change and lets you roll one back. Administrators only: other roles are
 redirected away from the page.
 
+For a site edit, the control plane saves the configuration and its history
+entry in the same transaction. The entry identifies the operator and contains
+the configuration that operator committed. Saving the same restorable values
+again reuses the latest entry. Routine timestamps and origin health readings
+do not create a new version. Nodes receive the update after the commit.
+
 - **The list** shows each version's scope (site domain, global settings or full
   deployment), config hash, source, operator and row counts. Filter by scope
   and date, and page through the history. Versions older than 30 days and
@@ -1758,6 +1768,8 @@ redirected away from the page.
   `path`) and retry (see [Path Exceptions](#path-exceptions)).
 
 ### Encrypted configuration backups
+
+Site and deployment backups include approved page integrity baselines starting with snapshot schema 6. After recovering a site, check its protected paths, approved version and effective node assignment. Older backups preserve existing rules on surviving sites. To recover a site removed by a restore, use the pre-restore backup created by a schema-6 server.
 
 The same page also manages complete encrypted backups:
 

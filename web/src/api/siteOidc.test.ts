@@ -26,11 +26,13 @@ import {
 } from '@/api/types'
 import {
   defaultSiteOidc,
+  oidcFormUpdate,
   oidcProviderApi,
   oidcProviderKeys,
   siteOidcApi,
   siteOidcKeys,
 } from '@/api/siteOidc'
+import { mergeConfigChanges } from '@/hooks/useConfigDraft'
 
 const read = (path: string) => readFileSync(resolve(process.cwd(), path), 'utf8')
 
@@ -183,16 +185,11 @@ describe('OidcPanel contract', () => {
     expect(src).toContain('pages.oidc.providerRequired')
   })
 
-  it('respects the mask semantics: stored secrets send the mask, new values update', () => {
-    expect(src).toContain('OIDC_SECRET_MASK')
-  })
-
-  it('can drop a stored secret: an emptied field sends "" instead of the mask', () => {
-    // Without this a cookie_secret could never be replaced by leaving the
-    // field blank.
-    expect(src).toContain('cleared')
-    expect(src).toContain('state.cleared')
-    expect(src).toContain('cookieSecret.cleared')
+  it('sends only the selected sign-in mode and distinguishes clearing a secret from leaving it stored', () => {
+    const saved = { ...defaultSiteOidc('test'), cookie_secret: OIDC_SECRET_MASK }
+    expect(oidcFormUpdate(mergeConfigChanges(saved, {}, { auth_mode: 'local' }))).toEqual({ auth_mode: 'local' })
+    expect(oidcFormUpdate(mergeConfigChanges(saved, {}, { cookie_secret: '' }))).toEqual({ cookie_secret: '' })
+    expect(oidcFormUpdate(mergeConfigChanges(saved, { access_rules: [] }, { access_rules: [] }))).toEqual({})
   })
 
   /**
@@ -207,8 +204,12 @@ describe('OidcPanel contract', () => {
 
   /** Half-filled rows are dropped rather than sent, since the API rejects them. */
   it('drops half-filled access rules instead of sending them', () => {
-    expect(src).toContain('cleanedRules')
-    expect(src).toContain("rule.operator === 'exists'")
+    expect(oidcFormUpdate({
+      access_rules: [
+        { claim: ' incomplete ', operator: 'eq', value: ' ' },
+        { claim: ' email ', operator: 'exists', value: '' },
+      ],
+    })).toEqual({ access_rules: [{ claim: 'email', operator: 'exists', value: '' }] })
   })
 })
 

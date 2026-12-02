@@ -10,10 +10,9 @@ use uuid::Uuid;
 
 use crate::api::common::{load_site_read, load_site_write, parse_uuid};
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
+use crate::api::sites::finish_site_change;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
-use crate::grpc::notify_config_changed;
 use crate::models::challenge_settings;
 
 /// Valid challenge levels.
@@ -92,7 +91,7 @@ async fn get_challenge(
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&state.db, id).await?;
     Ok(Json(row))
 }
 
@@ -104,9 +103,10 @@ async fn update_challenge(
     Json(payload): Json<UpdateChallengeRequest>,
 ) -> Result<Json<challenge_settings::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&tx, id).await?;
     // The current row is kept for cross-field validation: a partial update
     // must be checked against the values it does not touch.
     let existing = row.clone();
@@ -183,10 +183,9 @@ async fn update_challenge(
     }
     active.updated_at = Set(chrono::Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
     tracing::info!(site_id = %id, "challenge settings updated");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(updated))
 }
@@ -280,12 +279,12 @@ fn validate_exempt_paths(paths: &[String]) -> Result<Vec<String>, ApiError> {
 
 /// Finds the challenge_settings row for a site, creating a default one if absent.
 async fn find_or_create(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
 ) -> Result<challenge_settings::Model, ApiError> {
     if let Some(row) = challenge_settings::Entity::find()
         .filter(challenge_settings::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
     {
         return Ok(row);
@@ -309,7 +308,7 @@ async fn find_or_create(
         verify_limit_per_min: Set(300),
         updated_at: Set(now),
     }
-    .insert(&state.db)
+    .insert(db)
     .await?;
 
     Ok(model)

@@ -50,12 +50,18 @@ export function createVisitorPayload(
 
 export function updateVisitorPayload(
   form: VisitorFormState,
+  original: Visitor,
 ): UpdateVisitorRequest {
+  const oldSites = new Set(original.site_ids)
+  const grantsChanged = oldSites.size !== form.siteIds.length ||
+    form.siteIds.some((id) => !oldSites.has(id))
+  const name = form.name.trim()
+  const remark = form.remark.trim()
   return {
-    name: form.name.trim(),
-    remark: form.remark.trim(),
-    disabled: form.disabled,
-    site_ids: form.siteIds,
+    ...(name === original.name ? {} : { name }),
+    ...(remark === original.remark ? {} : { remark }),
+    ...(form.disabled === original.disabled ? {} : { disabled: form.disabled }),
+    ...(grantsChanged ? { site_ids: form.siteIds } : {}),
     ...(form.password === '' ? {} : { password: form.password }),
   }
 }

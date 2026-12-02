@@ -236,7 +236,7 @@ async fn site_ingress_migration_postgres() {
     let scope = config_catalog::VersionScope::Deployment;
     // Capture precisely what a schema-2 producer knew before the listener migration.
     let mut tables = serde_json::Map::new();
-    for spec in config_catalog::tables_for(scope) {
+    for spec in config_catalog::tables_for_schema(scope, 2) {
         if !matches!(spec.name, "node_listener_policies" | "node_listener_overrides" | "tunnel_settings" | "tunnel_connectors") {
             tables.insert(spec.name.into(), config_catalog::query_rows(&db, spec, None).await.unwrap().into());
         }

@@ -47,8 +47,21 @@ describe('visitor form payloads', () => {
       remark: '   ',
       disabled: false,
       siteIds: visitor.site_ids,
-    })
+    }, visitor)
     expect(payload.remark).toBe('')
     expect(payload).not.toHaveProperty('password')
+    expect(payload).not.toHaveProperty('site_ids')
+  })
+
+  it('sends a password reset alone and an explicit empty list to revoke all sites', () => {
+    const form = visitorFormFrom(visitor)
+    expect(updateVisitorPayload({ ...form, password: 'new-password' }, visitor))
+      .toEqual({ password: 'new-password' })
+    expect(updateVisitorPayload({ ...form, siteIds: [] }, visitor)).toEqual({ site_ids: [] })
+  })
+
+  it('ignores reordering the same grants', () => {
+    const original = { ...visitor, site_ids: ['a', 'b'] }
+    expect(updateVisitorPayload({ ...visitorFormFrom(original), siteIds: ['b', 'a'] }, original)).toEqual({})
   })
 })

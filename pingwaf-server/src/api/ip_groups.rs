@@ -462,7 +462,18 @@ async fn remove(
     }
 
     let affected = affected_sites(&txn, target, group.is_global).await?;
+    // A group is deployment-owned. Its deletion may also cascade site grants
+    // or clear foreign keys in the site-owned configuration.
+    let mut referenced = affected_sites(&txn, target, false).await?;
+    referenced.sort_unstable();
+    referenced.dedup();
+    for &id in &referenced {
+        crate::config_history::lock_site_change(&txn, id).await?;
+    }
     ip_groups::Entity::delete_by_id(target).exec(&txn).await?;
+    for id in referenced {
+        crate::config_history::record_site_change(&txn, id, Some(&_current.email)).await?;
+    }
     txn.commit().await?;
 
     tracing::info!(group_id = %target, "IP group deleted");
@@ -646,13 +657,23 @@ async fn replace_group_sites(
         .all(txn)
         .await?;
 
-    ip_group_sites::Entity::delete_many()
-        .filter(ip_group_sites::Column::IpGroupId.eq(group.id))
-        .exec(txn)
-        .await?;
+    let previous: std::collections::BTreeSet<_> = old_site_ids.iter().copied().collect();
+    let requested: std::collections::BTreeSet<_> = site_ids.into_iter().collect();
+    let changed: Vec<_> = previous.symmetric_difference(&requested).copied().collect();
+    for &id in &changed {
+        crate::config_history::lock_site_change(txn, id).await?;
+    }
+    let removed: Vec<_> = previous.difference(&requested).copied().collect();
+    if !removed.is_empty() {
+        ip_group_sites::Entity::delete_many()
+            .filter(ip_group_sites::Column::IpGroupId.eq(group.id))
+            .filter(ip_group_sites::Column::SiteId.is_in(removed))
+            .exec(txn)
+            .await?;
+    }
 
     let timestamp = chrono::Utc::now();
-    for sid in &site_ids {
+    for sid in requested.difference(&previous) {
         let assoc = ip_group_sites::ActiveModel {
             ip_group_id: Set(group.id),
             site_id: Set(*sid),
@@ -661,6 +682,9 @@ async fn replace_group_sites(
         assoc.insert(txn).await?;
     }
 
+    for id in changed {
+        crate::config_history::record_site_change(txn, id, Some(&current.email)).await?;
+    }
     Ok(old_site_ids)
 }
 

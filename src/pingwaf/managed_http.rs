@@ -56,9 +56,10 @@ impl HostSession {
 
 #[derive(Default)]
 struct DefaultRoutes {
-    expected_hash: String,
+    revision: u64,
+    expected_hash: Option<Arc<str>>,
     expected: HashMap<Uuid, String>,
-    applied_hash: Option<Arc<str>>,
+    applied_revision: Option<u64>,
     applied: HashMap<Uuid, String>,
 }
 
@@ -70,12 +71,18 @@ struct DefaultProjection {
 }
 
 impl DefaultRoutes {
-    fn expect(&mut self, candidate: &Candidate, hash: &str) {
-        self.expected = candidate.sites().iter()
-            .filter(|(_, envelope)| envelope.ingress.is_none() && envelope.site.as_ref().is_some_and(|site| site.status == pingwaf_proto::SiteStatusEnum::SiteStatusActive as i32))
-            .map(|(id, envelope)| (*id, envelope.site_revision.clone())).collect();
+    fn expect(&mut self, expected: HashMap<Uuid, String>) {
+        self.revision += 1;
+        self.expected = expected;
+        self.expected_hash = None;
         self.applied.retain(|id, revision| self.expected.get(id) == Some(revision));
-        self.expected_hash = hash.to_owned();
+    }
+
+    fn acknowledge(&mut self, revision: u64, hash: &str) {
+        if self.revision == revision && self.expected_hash.as_deref() == Some(hash) {
+            self.applied.clone_from(&self.expected);
+            self.applied_revision = Some(revision);
+        }
     }
 }
 
@@ -84,16 +91,21 @@ impl Host {
         self.defaults.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
-    pub(super) fn default_routes_applied(&self, hash: Arc<str>) {
-        let mut routes = self.default_routes.write().unwrap_or_else(|e| e.into_inner());
-        if routes.expected_hash == hash.as_ref() {
-            routes.applied = routes.expected.clone();
-            routes.applied_hash = Some(hash);
-        }
+    pub(super) fn default_reload_snapshot(&self) -> (Arc<pingwaf_agent::cache::CachedRules>, u64) {
+        // candidate_received holds this lock across revocation and cache publication.
+        let _projection = self.defaults.lock().unwrap_or_else(|e| e.into_inner());
+        let revision = self.default_routes.read().unwrap_or_else(|e| e.into_inner()).revision;
+        (self.cache.all_sites(), revision)
+    }
+
+    pub(super) fn default_routes_applied(&self, revision: u64, hash: &str) {
+        self.default_routes.write().unwrap_or_else(|e| e.into_inner()).acknowledge(revision, hash);
     }
 
     fn default_routes_ready(&self) -> bool {
-        self.default_routes.read().unwrap_or_else(|e| e.into_inner()).applied_hash.as_ref() == Some(&self.cache.config_hash())
+        let routes = self.default_routes.read().unwrap_or_else(|e| e.into_inner());
+        routes.applied_revision == Some(routes.revision)
+            && routes.expected_hash.as_ref() == Some(&self.cache.config_hash())
     }
 
     fn has_default_routes(&self) -> bool {
@@ -316,12 +328,17 @@ impl pingwaf_agent::client::ManagedHost for HostCallbacks {
             let mut config = defaults.config.clone();
             config.config_hash =
                 hex::encode(pending.candidate().version().hash);
-            host.default_routes.write().unwrap_or_else(|e| e.into_inner()).expect(pending.candidate(), &config.config_hash);
+            let expected = pending.candidate().sites().iter()
+                .filter(|(_, envelope)| envelope.ingress.is_none() && envelope.site.as_ref().is_some_and(|site| site.status == pingwaf_proto::SiteStatusEnum::SiteStatusActive as i32))
+                .map(|(id, envelope)| (*id, envelope.site_revision.clone())).collect();
+            host.default_routes.write().unwrap_or_else(|e| e.into_inner()).expect(expected);
             if let Err(error) = host.cache.update_from_site_config_with_policy(&config, policy) {
+                *previous = None;
                 current.revoke_tunnels();
                 tracing::warn!(%error, "default configuration update failed");
                 return;
             }
+            host.default_routes.write().unwrap_or_else(|e| e.into_inner()).expected_hash = Some(config.config_hash.into());
             *previous = Some(defaults);
         }
         super::apply_tunnel_policies(&host.cache.all_sites());
@@ -896,6 +913,37 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::JoinSet;
+
+    #[test]
+    fn default_routes_require_current_ack_after_fast_or_slow_reassignment() {
+        let id = Uuid::new_v4();
+        let expected = HashMap::from([(id, "site revision".to_owned())]);
+        for acknowledge_empty in [false, true] {
+            let mut routes = DefaultRoutes::default();
+            routes.expect(expected.clone());
+            routes.expected_hash = Some("assigned".into());
+            let first = routes.revision;
+            routes.acknowledge(first, "assigned");
+            assert_eq!(routes.applied, expected);
+            routes.expect(HashMap::new());
+            routes.expected_hash = Some("empty".into());
+            assert!(routes.applied.is_empty());
+            let empty = routes.revision;
+            if acknowledge_empty {
+                routes.acknowledge(empty, "empty");
+            }
+            routes.expect(expected.clone());
+            routes.expected_hash = Some("assigned".into());
+            assert_ne!(routes.revision, first);
+            routes.acknowledge(first, "assigned");
+            routes.acknowledge(empty, "empty");
+            assert!(routes.applied.is_empty());
+            assert_ne!(routes.applied_revision, Some(routes.revision));
+            routes.acknowledge(routes.revision, "assigned");
+            assert_eq!(routes.applied, expected);
+            assert_eq!(routes.applied_revision, Some(routes.revision));
+        }
+    }
 
     fn site(port: Option<u16>, origin: std::net::SocketAddr) -> ManagedSite {
         let id = Uuid::new_v4().to_string();

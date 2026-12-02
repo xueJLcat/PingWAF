@@ -32,7 +32,6 @@ use crate::api::common::{
 use crate::api::error::ApiError;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
-use crate::grpc::notify_config_changed;
 use crate::models::{
     site_ai_bot_policies as policy_model,
     site_ai_crawl_settings as settings_model,
@@ -421,9 +420,10 @@ async fn update_settings(
     require_write(&current)?;
     let id = parse_uuid(&site_id, "site id")?;
     // Write access and existence in one check; the row itself is not needed.
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
-    let mut next = load_settings(&state.db, id).await?;
+    let mut next = load_settings(&tx, id).await?;
     if let Some(value) = payload.enabled {
         next.enabled = value;
     }
@@ -471,12 +471,11 @@ async fn update_settings(
 
     let policies = match payload.policies {
         Some(items) => validate_policies(items)?,
-        None => load_policies(&state.db, id).await?,
+        None => load_policies(&tx, id).await?,
     };
 
-    persist(&state, id, &next, &policies).await?;
-    crate::api::sites::touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    persist(&tx, id, &next, &policies).await?;
+    crate::api::sites::finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(AiCrawlSettingsResponse {
         enabled: next.enabled,
@@ -611,16 +610,14 @@ fn validate_policies(
 
 /// Upserts the settings row and replaces the override set in one transaction.
 async fn persist(
-    state: &AppState,
+    txn: &sea_orm::DatabaseTransaction,
     site_id: Uuid,
     settings: &AiCrawlSettings,
     policies: &[AiBotPolicyView],
 ) -> Result<(), ApiError> {
-    use sea_orm::TransactionTrait;
-    let txn = state.db.begin().await?;
     let existing = settings_model::Entity::find()
         .filter(settings_model::Column::SiteId.eq(site_id))
-        .one(&txn)
+        .one(txn)
         .await?;
     match existing {
         Some(row) => {
@@ -639,7 +636,7 @@ async fn persist(
             active.content_signal_ai_input =
                 Set(settings.content_signal_ai_input);
             active.updated_at = Set(Utc::now());
-            active.update(&txn).await?;
+            active.update(txn).await?;
         },
         None => {
             let active = settings_model::ActiveModel {
@@ -659,7 +656,7 @@ async fn persist(
                 created_at: Set(Utc::now()),
                 updated_at: Set(Utc::now()),
             };
-            active.insert(&txn).await?;
+            active.insert(txn).await?;
         },
     }
 
@@ -667,7 +664,7 @@ async fn persist(
     // being enforced, and an upsert per row cannot express that.
     policy_model::Entity::delete_many()
         .filter(policy_model::Column::SiteId.eq(site_id))
-        .exec(&txn)
+        .exec(txn)
         .await?;
     for item in policies {
         let active = policy_model::ActiveModel {
@@ -677,10 +674,9 @@ async fn persist(
             action: Set(item.action.clone()),
             created_at: Set(Utc::now()),
         };
-        active.insert(&txn).await?;
+        active.insert(txn).await?;
     }
 
-    txn.commit().await?;
     Ok(())
 }
 

@@ -11,7 +11,7 @@ use sea_orm::{ConnectionTrait, DbErr, Statement, Value as DbValue};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-pub const SNAPSHOT_SCHEMA: i64 = 5;
+pub const SNAPSHOT_SCHEMA: i64 = 6;
 const LEGACY_KEYS: &[&str] = &["notification_settings", "login_security", "passkey_enabled"];
 const HEADER_KEY: &str = crate::api::server_header_settings::SETTINGS_KEY;
 const DEPLOYMENT_KEYS: &[&str] = &["notification_settings", "login_security", "passkey_enabled", HEADER_KEY];
@@ -59,6 +59,7 @@ pub enum ScopeKind {
 pub enum Filter {
     SiteRoot,
     SiteId,
+    PageRule,
     All,
     Singleton,
     InstanceKeys(&'static [&'static str]),
@@ -195,6 +196,16 @@ pub static SITE_TABLES: &[TableSpec] = &[
         ..site("mtls_client_certificates", 4, "id")
     },
     site("visitor_site_grants", 3, "id"),
+    site("page_integrity_rules", 3, "id"),
+    TableSpec {
+        name: "page_integrity_versions",
+        scopes: SD,
+        filter: Filter::PageRule,
+        layer: 4,
+        key: None,
+        order: "version",
+        secrets: &[],
+    },
 ];
 
 pub static GLOBAL_TABLES: &[TableSpec] = &[
@@ -332,6 +343,9 @@ pub(crate) fn tables_for_schema(scope: VersionScope, schema: i64) -> Vec<&'stati
             *spec = &LEGACY_INSTANCE_SETTINGS;
         }
     }
+    if schema < 6 {
+        tables.retain(|spec| !matches!(spec.name, "page_integrity_rules" | "page_integrity_versions"));
+    }
     tables.sort_by_key(|table| table.layer);
     tables
 }
@@ -366,7 +380,11 @@ pub(crate) async fn query_rows<C: ConnectionTrait>(
     site_id: Option<Uuid>,
 ) -> Result<Vec<Value>, DbErr> {
     let table = quote_ident(spec.name);
-    let order = quote_ident(spec.order);
+    let order = if spec.filter == Filter::PageRule {
+        "t.rule_id, t.version".to_owned()
+    } else {
+        format!("t.{}", quote_ident(spec.order))
+    };
     // Preserve the legacy snapshot shape when both columns are unset. Older
     // readers reject unknown columns, even if the stored values are null.
     let row = if spec.name == "sites" {
@@ -377,11 +395,23 @@ pub(crate) async fn query_rows<C: ConnectionTrait>(
                 THEN to_jsonb(t) - 'additional_ingresses'
             ELSE to_jsonb(t)
         END"#
+    } else if spec.name == "page_integrity_rules" {
+        // Captures and pending operator reviews are transient. Avoid loading
+        // the candidate body when constructing a configuration snapshot.
+        "jsonb_build_object('id',t.id,'site_id',t.site_id,'path',t.path,'mode',t.mode,\
+         'active_version',t.active_version,'dynamic_stage',t.dynamic_stage,\
+         'dynamic_region',t.dynamic_region,'dynamic_preview_digest',t.dynamic_preview_digest,\
+         'dynamic_test_digest',t.dynamic_test_digest)"
+    } else if spec.filter == Filter::PageRule {
+        // Specify the bytea representation independently of the session's bytea_output.
+        "jsonb_build_object('rule_id',t.rule_id,'version',t.version,'digest',t.digest,\
+         'content_type',t.content_type,'body',chr(92)||'x'||encode(t.body,'hex'),\
+         'approved_by',t.approved_by,'approved_at',t.approved_at)"
     } else {
         "to_jsonb(t)"
     };
     let mut sql = format!(
-        "SELECT COALESCE(jsonb_agg({row} ORDER BY t.{order}), \
+        "SELECT COALESCE(jsonb_agg({row} ORDER BY {order}), \
          '[]'::jsonb) AS rows FROM {table} t"
     );
     let mut values = Vec::new();
@@ -392,6 +422,10 @@ pub(crate) async fn query_rows<C: ConnectionTrait>(
         },
         (Filter::SiteId, Some(id)) => {
             sql.push_str(" WHERE t.site_id = $1");
+            values.push(id.into());
+        },
+        (Filter::PageRule, Some(id)) => {
+            sql.push_str(" WHERE t.rule_id IN (SELECT id FROM page_integrity_rules WHERE site_id = $1)");
             values.push(id.into());
         },
         (Filter::Singleton, _) => sql.push_str(" WHERE t.id = 1"),
@@ -576,19 +610,20 @@ mod tests {
 
     #[test]
     fn catalogue_covers_the_confirmed_configuration() {
-        assert_eq!(SITE_TABLES.len(), 26);
+        assert_eq!(SITE_TABLES.len(), 28);
         // log_retention_settings moved from deployment-only to global: the
         // static-asset access-log filter rides inside every rule bundle.
         // tunnel_settings joins the global singletons for the same reason:
         // the limits ride inside every bundle.
         assert_eq!(GLOBAL_TABLES.len(), 6);
         assert_eq!(DEPLOYMENT_ONLY_TABLES.len(), 12);
-        assert_eq!(tables_for(VersionScope::Deployment).len(), 44);
+        assert_eq!(tables_for_schema(VersionScope::Deployment, 5).len(), 44);
+        assert_eq!(tables_for(VersionScope::Deployment).len(), 46);
         let names: BTreeSet<_> = tables_for(VersionScope::Deployment)
             .into_iter()
             .map(|table| table.name)
             .collect();
-        assert_eq!(names.len(), 44, "table names must be unique");
+        assert_eq!(names.len(), 46, "table names must be unique");
     }
 
     #[test]

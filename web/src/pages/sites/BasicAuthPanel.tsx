@@ -12,6 +12,7 @@ import {
   Trash,
 } from '@phosphor-icons/react'
 import { Card, CardBody, CardHeader } from '@/components/ui/Card'
+import { useConfigDraft } from '@/hooks/useConfigDraft'
 import { useRegisterUnsaved } from '@/hooks/useUnsavedGuard'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
@@ -24,7 +25,6 @@ import { ErrorState } from '@/components/ErrorState'
 import {
   siteBasicAuthApi,
   siteBasicAuthKeys,
-  defaultSiteBasicAuth,
 } from '@/api/siteBasicAuth'
 import { useCanWrite } from '@/hooks'
 import {
@@ -32,44 +32,23 @@ import {
   BASIC_AUTH_MIN_DELAY_SECONDS,
   BASIC_AUTH_SECRET_MASK,
   type BasicAuthCredential,
-  type SiteBasicAuth,
+  type UpdateBasicAuthRequest,
 } from '@/api/types'
-import { normalizePathScope, validatePathScope } from '@/lib/pathScope'
+import { validatePathScope } from '@/lib/pathScope'
 import { PathScopeFields } from '@/components/waf/PathScopeFields'
-
-/** One credential row being edited; `stored` marks a password the API masked. */
-interface CredentialRow {
-  username: string
-  password: string
-  stored: boolean
-}
-
-function rowsFrom(config: SiteBasicAuth): CredentialRow[] {
-  return config.credentials.map((credential) => ({
-    username: credential.username,
-    password: credential.password,
-    stored: credential.password === BASIC_AUTH_SECRET_MASK,
-  }))
-}
-
-function rowsToCredentials(rows: CredentialRow[]): BasicAuthCredential[] {
-  return rows.map((row) => ({
-    username: row.username,
-    password: row.password,
-  }))
-}
 
 /** The basic auth module of the site's access-control tab. */
 export function BasicAuthPanel() {
+  const { siteId = '' } = useParams<{ siteId: string }>()
+  return <BasicAuthForm key={siteId} siteId={siteId} />
+}
+
+function BasicAuthForm({ siteId }: { siteId: string }) {
   const { t } = useTranslation()
   const toast = useToast()
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
-  const { siteId = '' } = useParams<{ siteId: string }>()
 
-  const [config, setConfig] = useState<SiteBasicAuth | null>(null)
-  const [rows, setRows] = useState<CredentialRow[]>([])
-  const [dirty, setDirty] = useState(false)
   const [revealed, setRevealed] = useState<Set<number>>(new Set())
 
   const configQuery = useQuery({
@@ -78,51 +57,17 @@ export function BasicAuthPanel() {
     enabled: Boolean(siteId),
   })
 
-  // Seed the form from the query (render-phase reset on new data / first
-  // failure), so nothing flashes stale values on the first paint.
-  const serverConfig = configQuery.data
-  const loadFailed = configQuery.isError && Boolean(siteId)
-  // `null` until the first seed: cached query data present at mount must still
-  // reach the form.
-  const [sync, setSync] = useState<{ config: typeof serverConfig; failed: boolean } | null>(null)
-  if (!sync || sync.config !== serverConfig || sync.failed !== loadFailed) {
-    setSync({ config: serverConfig, failed: loadFailed })
-    if (serverConfig) {
-      setConfig(serverConfig)
-      setRows(rowsFrom(serverConfig))
-      setDirty(false)
-      setRevealed(new Set())
-    } else if (loadFailed) {
-      setConfig(defaultSiteBasicAuth(siteId))
-      setRows([])
-      setDirty(false)
-    }
+  const { config, changes, dirty, patch, reset } = useConfigDraft(configQuery.data)
+  const rows = config?.credentials ?? []
+
+  const updateRow = (index: number, part: Partial<BasicAuthCredential>) => {
+    patch({ credentials: rows.map((row, i) => i === index ? { ...row, ...part } : row) })
   }
 
-  const patch = (part: Partial<SiteBasicAuth>) => {
-    setConfig((c) => (c ? { ...c, ...part } : c))
-    setDirty(true)
-  }
-
-  const updateRow = (index: number, part: Partial<CredentialRow>) => {
-    setRows((current) =>
-      current.map((row, i) =>
-        i === index ? { ...row, ...part, stored: false } : row,
-      ),
-    )
-    setDirty(true)
-  }
-
-  const addRow = () => {
-    setRows((current) => [
-      ...current,
-      { username: '', password: '', stored: false },
-    ])
-    setDirty(true)
-  }
+  const addRow = () => patch({ credentials: [...rows, { username: '', password: '' }] })
 
   const removeRow = (index: number) => {
-    setRows((current) => current.filter((_, i) => i !== index))
+    patch({ credentials: rows.filter((_, i) => i !== index) })
     setRevealed((current) => {
       const next = new Set<number>()
       for (const i of current) {
@@ -131,7 +76,6 @@ export function BasicAuthPanel() {
       }
       return next
     })
-    setDirty(true)
   }
 
   const toggleReveal = (index: number) => {
@@ -150,19 +94,10 @@ export function BasicAuthPanel() {
   }
 
   const save = useMutation({
-    mutationFn: (payload: SiteBasicAuth) =>
-      siteBasicAuthApi.update(siteId, {
-        enabled: payload.enabled,
-        realm: payload.realm,
-        credentials: rowsToCredentials(rows),
-        delay_seconds: payload.delay_seconds,
-        hide_credentials: payload.hide_credentials,
-        ...normalizePathScope(payload.path ?? '', payload.match_type ?? 'prefix'),
-      }),
+    mutationFn: (payload: UpdateBasicAuthRequest) => siteBasicAuthApi.update(siteId, payload),
     onSuccess: (saved) => {
-      setConfig(saved)
-      setRows(rowsFrom(saved))
-      setDirty(false)
+      queryClient.setQueryData(siteBasicAuthKeys.detail(siteId), saved)
+      reset()
       setRevealed(new Set())
       toast.success(t('pages.basicAuth.saved'))
       invalidate()
@@ -186,7 +121,7 @@ export function BasicAuthPanel() {
           : undefined
 
   return (
-    <div>
+    <fieldset className="min-w-0" disabled={save.isPending}>
       <div className="mb-4 flex items-center justify-end gap-2">
         <Button
           variant="secondary"
@@ -211,7 +146,7 @@ export function BasicAuthPanel() {
                 toast.error(t('common.saveFailed'), t(error))
                 return
               }
-              save.mutate(config)
+              save.mutate(changes)
             }}
           >
             {t('common.save')}
@@ -290,7 +225,7 @@ export function BasicAuthPanel() {
                             disabled={!canWrite}
                             autoComplete="new-password"
                             placeholder={
-                              row.stored ? t('pages.basicAuth.storedPassword') : undefined
+                              row.password === BASIC_AUTH_SECRET_MASK ? t('pages.basicAuth.storedPassword') : undefined
                             }
                             suffixIcon={
                               <button
@@ -428,7 +363,7 @@ export function BasicAuthPanel() {
           </div>
         </div>
       )}
-    </div>
+    </fieldset>
   )
 }
 

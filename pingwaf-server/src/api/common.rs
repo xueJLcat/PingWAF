@@ -315,7 +315,7 @@ pub async fn load_site(
 
 /// Convenience wrapper around [`load_site`] for read-only handlers.
 pub async fn load_site_read(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     site_id: Uuid,
     user: &AuthUser,
 ) -> Result<site::Model, ApiError> {

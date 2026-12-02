@@ -67,16 +67,16 @@ export function VisitorsCard({ canWrite }: { canWrite: boolean }) {
     queryClient.invalidateQueries({ queryKey: visitorKeys.all })
 
   const save = useMutation({
-    mutationFn: (payload: { id: string | null; form: FormState }) => {
-      const { id, form } = payload
-      if (id === null) {
+    mutationFn: (payload: { visitor: Visitor | null; form: FormState }) => {
+      const { visitor, form } = payload
+      if (visitor === null) {
         return visitorApi.create(createVisitorPayload(form))
       }
-      return visitorApi.update(id, updateVisitorPayload(form))
+      return visitorApi.update(visitor.id, updateVisitorPayload(form, visitor))
     },
     onSuccess: (_saved, variables) => {
       toast.success(
-        variables.id === null
+        variables.visitor === null
           ? t('pages.account.visitorCreated')
           : t('pages.account.visitorSaved'),
       )
@@ -216,7 +216,7 @@ export function VisitorsCard({ canWrite }: { canWrite: boolean }) {
             </Button>
             <Button
               onClick={() =>
-                save.mutate({ id: editing?.id ?? null, form })
+                save.mutate({ visitor: editing, form })
               }
               disabled={Boolean(blockedReason)}
               loading={save.isPending}

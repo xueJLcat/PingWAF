@@ -112,15 +112,154 @@ pub(crate) async fn commit_global_change(tx: DatabaseTransaction, actor: &str) -
     tx.commit().await
 }
 
-fn global_snapshot_hash(snapshot: &Value) -> Result<String, DbErr> {
+/// Serialize edits to a site's restorable data before reading or changing any
+/// of its rows. Locks on multiple sites must be acquired in UUID order.
+pub(crate) async fn lock_site_change(
+    tx: &DatabaseTransaction,
+    id: Uuid,
+) -> Result<(), DbErr> {
+    tx.query_one_raw(sea_orm::Statement::from_sql_and_values(
+        tx.get_database_backend(),
+        "SELECT id FROM sites WHERE id = $1 FOR UPDATE",
+        [id.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn begin_site_change(
+    db: &DatabaseConnection,
+    id: Uuid,
+) -> Result<DatabaseTransaction, DbErr> {
+    let tx = db
+        .begin_with_config(Some(IsolationLevel::ReadCommitted), None)
+        .await?;
+    lock_site_change(&tx, id).await?;
+    Ok(tx)
+}
+
+/// Lock in one order for site and deployment restores, including the sites
+/// about to be removed. Return only sites that will exist after application.
+pub(crate) async fn lock_restore_sites(
+    tx: &DatabaseTransaction,
+    plan: &config_restore::RestorePlan,
+) -> Result<Vec<Uuid>, DbErr> {
+    let mut restored = Vec::new();
+    for table in &plan.tables {
+        if table.spec.name == "sites" {
+            for row in &table.rows {
+                restored.push(
+                    serde_json::from_value::<Uuid>(row["id"].clone()).map_err(
+                        |error| {
+                            DbErr::Custom(format!(
+                                "invalid restored site id: {error}"
+                            ))
+                        },
+                    )?,
+                );
+            }
+        }
+    }
+    restored.sort_unstable();
+    restored.dedup();
+    let mut locked = restored.clone();
+    locked.extend_from_slice(&plan.prune_site_ids);
+    locked.sort_unstable();
+    locked.dedup();
+    for id in locked {
+        lock_site_change(tx, id).await?;
+    }
+    Ok(restored)
+}
+
+pub(crate) async fn record_restored_sites(
+    tx: &DatabaseTransaction,
+    sites: &[Uuid],
+    source: &str,
+    actor: Option<&str>,
+) -> Result<(), DbErr> {
+    for id in sites {
+        record_version_in(tx, VersionScope::Site(*id), source, actor, "")
+            .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn record_site_change(
+    tx: &DatabaseTransaction,
+    id: Uuid,
+    actor: Option<&str>,
+) -> Result<Option<i64>, DbErr> {
+    record_version_in(
+        tx,
+        VersionScope::Site(id),
+        config_version::source::API,
+        actor,
+        "",
+    )
+    .await
+}
+
+pub(crate) async fn commit_site_change(
+    tx: DatabaseTransaction,
+    id: Uuid,
+    actor: &str,
+) -> Result<(), DbErr> {
+    record_site_change(&tx, id, Some(actor)).await?;
+    tx.commit().await
+}
+
+pub(crate) fn restorable_snapshot_hash(
+    snapshot: &Value,
+) -> Result<String, DbErr> {
+    let legacy = snapshot.get("schema").and_then(Value::as_i64) == Some(1)
+        || snapshot.get("site").is_some();
     let mut tables = snapshot["tables"].clone();
+    if legacy {
+        if let Some(tables) = tables.as_object_mut() {
+            if let Some(site) =
+                snapshot.get("site").filter(|row| row.is_object())
+            {
+                tables.entry("sites").or_insert_with(|| json!([site]));
+            }
+            for value in tables.values_mut() {
+                if value.is_object() {
+                    *value = json!([value.take()]);
+                }
+            }
+        }
+    }
     tables.sort_all_objects();
     if let Some(tables) = tables.as_object_mut() {
-        for rows in tables.values_mut().filter_map(Value::as_array_mut) {
+        // A new catalog can add an empty table without changing that site's configuration.
+        tables.retain(|_, rows| {
+            !rows.is_null() && !rows.as_array().is_some_and(Vec::is_empty)
+        });
+        for (name, table) in tables.iter_mut() {
+            let Some(rows) = table.as_array_mut() else {
+                continue;
+            };
             for row in rows.iter_mut().filter_map(Value::as_object_mut) {
                 // Saving the same settings updates these audit fields.
                 row.remove("updated_at");
                 row.remove("created_at");
+                match name.as_str() {
+                    // The restore path gives these missing legacy fields the
+                    // same values. Keep explicit cache gates and custom values.
+                    "sites" if row.get("cache_enabled") == Some(&Value::Null) => {
+                        row.remove("cache_enabled");
+                    }
+                    "site_upstreams" => {
+                        row.remove("health_status");
+                        if row.get("name").and_then(Value::as_str) == Some("") {
+                            row.remove("name");
+                        }
+                    }
+                    "cache_rules" if row.get("disk_quota_mb").and_then(Value::as_i64) == Some(0) => {
+                        row.remove("disk_quota_mb");
+                    }
+                    _ => {},
+                }
             }
             // Some tables order by status code, which can tie across scopes.
             rows.sort_by_cached_key(Value::to_string);
@@ -141,10 +280,10 @@ pub async fn record_version(
     // Every table in one snapshot comes from the same PostgreSQL view. The
     // previous sequence of independent reads could mix two concurrent edits.
     // Read-write: the snapshot and its insert now share this transaction.
-    let txn = if scope == VersionScope::Global {
-        begin_global_change(db).await?
-    } else {
-        db.begin_with_config(Some(IsolationLevel::RepeatableRead), None).await?
+    let txn = match scope {
+        VersionScope::Global => begin_global_change(db).await?,
+        VersionScope::Site(id) => begin_site_change(db, id).await?,
+        VersionScope::Deployment => db.begin_with_config(Some(IsolationLevel::RepeatableRead), None).await?,
     };
     let recorded =
         record_version_in(&txn, scope, source, actor, config_hash).await?;
@@ -157,33 +296,26 @@ pub async fn record_version(
 /// Rollback uses this to record its pre-rollback snapshot inside the same
 /// transaction that holds the advisory lock, so the archived version and the
 /// restore cannot observe different states.
-async fn record_version_in<C: ConnectionTrait>(
+pub(crate) async fn record_version_in<C: ConnectionTrait>(
     db: &C,
     scope: VersionScope,
     source: &str,
     actor: Option<&str>,
     config_hash: &str,
 ) -> Result<Option<i64>, DbErr> {
-    let latest = latest_version(db, scope).await?;
-    if scope != VersionScope::Global && !config_hash.is_empty()
-        && latest.as_ref().is_some_and(|row| row.config_hash == config_hash)
-    {
-        return Ok(None);
-    }
-
     let snapshot = config_catalog::capture(db, scope, false).await?;
-    let config_hash = if scope == VersionScope::Global {
-        let hash = global_snapshot_hash(&snapshot)?;
-        if let Some(previous) = latest {
-            // Old versions fingerprinted a node payload rather than the
-            // archived settings. Compare their stored content on upgrade.
-            if previous.config_hash == hash || global_snapshot_hash(&previous.snapshot)? == hash {
+    let config_hash = if matches!(scope, VersionScope::Global | VersionScope::Site(_)) {
+        let hash = restorable_snapshot_hash(&snapshot)?;
+        if let Some(previous) = latest_version(db, scope).await? {
+            // Earlier versions fingerprinted a node payload; compare their
+            // stored content once when transitioning to snapshot hashes.
+            if previous.config_hash == hash || restorable_snapshot_hash(&previous.snapshot)? == hash {
                 return Ok(None);
             }
         }
         hash
     } else {
-        config_hash.to_string()
+        config_hash.to_owned()
     };
 
     let snapshot_bytes = serde_json::to_vec(&snapshot)
@@ -212,7 +344,7 @@ async fn record_version_in<C: ConnectionTrait>(
     .insert(db)
     .await?;
 
-    prune_scope(db, scope).await;
+    prune_scope(db, scope).await?;
     tracing::info!(
         version = row.id,
         scope = %scope.describe(),
@@ -261,7 +393,7 @@ pub async fn prune_expired(db: &DatabaseConnection) -> Result<u64, DbErr> {
     Ok(result.rows_affected())
 }
 
-async fn prune_scope<C: ConnectionTrait>(db: &C, scope: VersionScope) {
+async fn prune_scope<C: ConnectionTrait>(db: &C, scope: VersionScope) -> Result<(), DbErr> {
     let cutoff = Utc::now() - chrono::Duration::days(VERSION_RETENTION_DAYS);
     let sql = "\
         DELETE FROM config_versions \
@@ -281,13 +413,11 @@ async fn prune_scope<C: ConnectionTrait>(db: &C, scope: VersionScope) {
             MAX_VERSIONS_PER_SCOPE.into(),
         ],
     );
-    if let Err(err) = db.execute_raw(stmt).await {
-        tracing::warn!(error = %err, "could not prune config versions");
-    }
+    db.execute_raw(stmt).await?;
+    Ok(())
 }
 
-/// Restores a stored version. History recording after the commit is best
-/// effort: it must never prevent the caller from pushing the restored config.
+/// Restores a stored version and records the result in the same transaction.
 pub async fn rollback(
     db: &DatabaseConnection,
     version_id: i64,
@@ -343,9 +473,11 @@ pub async fn rollback_with_agents(
     // transaction: the archived "before" snapshot and the restore then see
     // the same state. If this fails, the rollback stops here rather than
     // proceeding without a way back.
-    let before_hash = config_hash_after(db, scope).await.unwrap_or_default();
+    if let VersionScope::Site(id) = scope {
+        lock_site_change(&txn, id).await?;
+    }
     let pre_rollback_version =
-        record_version_in(&txn, scope, "pre-rollback", actor, &before_hash)
+        record_version_in(&txn, scope, "pre-rollback", actor, "")
             .await?;
     let plan = config_restore::prepare_restore_with_agents(
         &txn,
@@ -355,12 +487,17 @@ pub async fn rollback_with_agents(
         RestoreOptions::default(),
     )
     .await?;
+    let restored_sites = lock_restore_sites(&txn, &plan).await?;
     config_restore::apply_restore(&txn, plan).await?;
-    let global_version = if matches!(scope, VersionScope::Global | VersionScope::Deployment) {
-        record_global_change(&txn, config_version::source::ROLLBACK, actor).await?
-    } else {
-        None
-    };
+    if let VersionScope::Site(id) = scope {
+        txn.execute_raw(sea_orm::Statement::from_sql_and_values(txn.get_database_backend(),
+            "UPDATE sites SET updated_at = now() WHERE id = $1", [id.into()])).await?;
+    }
+    if scope == VersionScope::Deployment {
+        record_restored_sites(&txn, &restored_sites, config_version::source::ROLLBACK, actor).await?;
+        record_global_change(&txn, config_version::source::ROLLBACK, actor).await?;
+    }
+    let new_version = record_version_in(&txn, scope, config_version::source::ROLLBACK, actor, "").await?;
     txn.commit().await?;
 
     tracing::info!(
@@ -370,45 +507,12 @@ pub async fn rollback_with_agents(
         "configuration rolled back"
     );
 
-    let new_version = if scope == VersionScope::Global {
-        global_version
-    } else {
-        let hash = config_hash_after(db, scope).await.unwrap_or_default();
-        match record_version(
-            db,
-            scope,
-            config_version::source::ROLLBACK,
-            actor,
-            &hash,
-        )
-        .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(error = %error, "rollback succeeded but its history row failed");
-                None
-            },
-        }
-    };
-
     Ok(RollbackOutcome {
         restored_version: version.id,
         scope,
         new_version,
         pre_rollback_version,
     })
-}
-
-async fn config_hash_after(
-    db: &DatabaseConnection,
-    scope: VersionScope,
-) -> Option<String> {
-    let VersionScope::Site(site_id) = scope else {
-        return None;
-    };
-    crate::grpc::config::history_config_hash(db, &[site_id])
-        .await
-        .ok()
 }
 
 #[cfg(test)]
@@ -423,9 +527,30 @@ mod tests {
         let mut after = json!({"tables":{"error_pages":[
             {"id":"b","body":"other","updated_at":"t3"},
             {"id":"a","body":"old","updated_at":"t4"}]}});
-        assert_eq!(global_snapshot_hash(&before).unwrap(), global_snapshot_hash(&after).unwrap());
+        assert_eq!(restorable_snapshot_hash(&before).unwrap(), restorable_snapshot_hash(&after).unwrap());
         after["tables"]["error_pages"][1]["body"] = json!("new");
-        assert_ne!(global_snapshot_hash(&before).unwrap(), global_snapshot_hash(&after).unwrap());
+        assert_ne!(restorable_snapshot_hash(&before).unwrap(), restorable_snapshot_hash(&after).unwrap());
+    }
+
+    #[test]
+    fn legacy_site_defaults_have_the_same_history_hash() {
+        let legacy = json!({"schema":1,"site":{"id":"s"},"tables":{
+            "site_upstreams":{"id":"u"}, "cache_rules":{"id":"c"}
+        }});
+        let mut current = json!({"schema":6,"tables":{
+            "sites":[{"id":"s","cache_enabled":null}],
+            "site_upstreams":[{"id":"u","name":""}],
+            "cache_rules":[{"id":"c","disk_quota_mb":0}]
+        }});
+        let original = restorable_snapshot_hash(&legacy).unwrap();
+        assert_eq!(original, restorable_snapshot_hash(&current).unwrap());
+        for (table, field, value) in [("sites","cache_enabled",json!(false)),
+            ("site_upstreams","name",json!("custom")), ("cache_rules","disk_quota_mb",json!(100))] {
+            let old = current["tables"][table][0][field].clone();
+            current["tables"][table][0][field] = value;
+            assert_ne!(original, restorable_snapshot_hash(&current).unwrap());
+            current["tables"][table][0][field] = old;
+        }
     }
 
     #[test]
@@ -453,6 +578,6 @@ mod tests {
         assert_eq!(VersionScope::Site(id).column_value(), Some(id));
         assert_eq!(VersionScope::Global.column_value(), None);
         assert_eq!(VersionScope::Deployment.as_str(), "deployment");
-        assert_eq!(crate::config_catalog::SNAPSHOT_SCHEMA, 5);
+        assert_eq!(crate::config_catalog::SNAPSHOT_SCHEMA, 6);
     }
 }

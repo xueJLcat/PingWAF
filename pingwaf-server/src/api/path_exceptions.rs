@@ -22,10 +22,9 @@ use uuid::Uuid;
 use crate::api::capabilities;
 use crate::api::common::{load_site_read, load_site_write, parse_uuid};
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
+use crate::api::sites::finish_site_change;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
-use crate::grpc::notify_config_changed;
 use crate::models::path_exceptions;
 
 /// Per-site cap: small by nature, and the whole list ships in every bundle.
@@ -314,7 +313,7 @@ async fn show_exception(
     let site_id = parse_uuid(&site_id, "site id")?;
     let id = parse_uuid(&id, "path exception id")?;
     load_site_read(&state.db, site_id, &current).await?;
-    let row = find_exception(&state, site_id, id).await?;
+    let row = find_exception(&state.db, site_id, id).await?;
     Ok(Json(PathExceptionView::from(row)))
 }
 
@@ -326,7 +325,8 @@ async fn create_exception(
     Json(payload): Json<PathExceptionRequest>,
 ) -> Result<Json<PathExceptionView>, ApiError> {
     let site_id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, site_id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, site_id).await?;
+    load_site_write(&tx, site_id, &current).await?;
 
     let match_type = validate_match_type(payload.match_type.as_deref())?;
     let path = validate_path(
@@ -353,7 +353,7 @@ async fn create_exception(
     // match type additionally needs a data plane that implements regex
     // scopes at all (see `capabilities` for the evidence trail).
     capabilities::ensure_path_exception_supported(
-        &state.db,
+        &tx,
         site_id,
         &match_type,
         &skip_layers,
@@ -362,7 +362,7 @@ async fn create_exception(
 
     let count = path_exceptions::Entity::find()
         .filter(path_exceptions::Column::SiteId.eq(site_id))
-        .all(&state.db)
+        .all(&tx)
         .await?
         .len();
     if count >= MAX_PATH_EXCEPTIONS {
@@ -373,7 +373,7 @@ async fn create_exception(
     let duplicate = path_exceptions::Entity::find()
         .filter(path_exceptions::Column::SiteId.eq(site_id))
         .filter(path_exceptions::Column::Path.eq(&path))
-        .one(&state.db)
+        .one(&tx)
         .await?;
     if duplicate.is_some() {
         return Err(ApiError::Conflict(format!(
@@ -394,7 +394,7 @@ async fn create_exception(
         created_at: Set(now),
         updated_at: Set(now),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
     tracing::info!(
@@ -403,8 +403,7 @@ async fn create_exception(
         actor = %current.email,
         "path exception created"
     );
-    touch_site(&state, site_id).await?;
-    notify_config_changed(&state, site_id, Some(&current.email)).await;
+    finish_site_change(&state, tx, site_id, &current.email).await?;
     Ok(Json(PathExceptionView::from(model)))
 }
 
@@ -417,9 +416,10 @@ async fn update_exception(
 ) -> Result<Json<PathExceptionView>, ApiError> {
     let site_id = parse_uuid(&site_id, "site id")?;
     let id = parse_uuid(&id, "path exception id")?;
-    load_site_write(&state.db, site_id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, site_id).await?;
+    load_site_write(&tx, site_id, &current).await?;
 
-    let row = find_exception(&state, site_id, id).await?;
+    let row = find_exception(&tx, site_id, id).await?;
     let stored_skip_layers = row.skip_layers.clone();
     let stored_enabled = row.enabled;
     let mut match_type = row.match_type.clone();
@@ -433,7 +433,7 @@ async fn update_exception(
             .filter(path_exceptions::Column::SiteId.eq(site_id))
             .filter(path_exceptions::Column::Path.eq(&path))
             .filter(path_exceptions::Column::Id.ne(id))
-            .one(&state.db)
+            .one(&tx)
             .await?;
         if duplicate.is_some() {
             return Err(ApiError::Conflict(format!(
@@ -480,7 +480,7 @@ async fn update_exception(
         let effective_layers =
             payload.skip_layers.clone().unwrap_or(stored_skip_layers);
         capabilities::ensure_path_exception_supported(
-            &state.db,
+            &tx,
             site_id,
             &match_type,
             &effective_layers,
@@ -488,15 +488,14 @@ async fn update_exception(
         .await?;
     }
 
-    let model = active.update(&state.db).await?;
+    let model = active.update(&tx).await?;
     tracing::info!(
         site_id = %site_id,
         exception_id = %id,
         actor = %current.email,
         "path exception updated"
     );
-    touch_site(&state, site_id).await?;
-    notify_config_changed(&state, site_id, Some(&current.email)).await;
+    finish_site_change(&state, tx, site_id, &current.email).await?;
     Ok(Json(PathExceptionView::from(model)))
 }
 
@@ -508,12 +507,13 @@ async fn delete_exception(
 ) -> Result<axum::http::StatusCode, ApiError> {
     let site_id = parse_uuid(&site_id, "site id")?;
     let id = parse_uuid(&id, "path exception id")?;
-    load_site_write(&state.db, site_id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, site_id).await?;
+    load_site_write(&tx, site_id, &current).await?;
 
     let result = path_exceptions::Entity::delete_many()
         .filter(path_exceptions::Column::SiteId.eq(site_id))
         .filter(path_exceptions::Column::Id.eq(id))
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
     if result.rows_affected == 0 {
         return Err(ApiError::NotFound(format!(
@@ -526,19 +526,18 @@ async fn delete_exception(
         actor = %current.email,
         "path exception deleted"
     );
-    touch_site(&state, site_id).await?;
-    notify_config_changed(&state, site_id, Some(&current.email)).await;
+    finish_site_change(&state, tx, site_id, &current.email).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 async fn find_exception(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
     id: Uuid,
 ) -> Result<path_exceptions::Model, ApiError> {
     path_exceptions::Entity::find_by_id(id)
         .filter(path_exceptions::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("path exception {id} not found"))

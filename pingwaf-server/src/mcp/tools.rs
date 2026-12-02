@@ -27,7 +27,7 @@ use crate::api::logs::escape_like;
 use crate::api::ssl::cert_status;
 use crate::api::state::AppState;
 use crate::api::{defense, self_protection, sites};
-use crate::grpc::{notify_all_config_changed, notify_config_changed};
+use crate::grpc::notify_all_config_changed;
 use crate::models::{
     access_log, agent, agent_status, control_plane_access_log,
     ip_groups, security_event, site, site_certificates,
@@ -986,8 +986,9 @@ async fn set_site_status(
         (None, Some(domain)) => query.filter(site::Column::Domain.eq(domain)),
         (None, None) => return Err("provide 'site_id' or 'domain'".to_string()),
     };
+    let tx = ctx.state.db.begin().await.map_err(db_error)?;
     let mut matches =
-        query.limit(2).all(&ctx.state.db).await.map_err(db_error)?;
+        query.limit(2).lock_exclusive().all(&tx).await.map_err(db_error)?;
     if matches.len() > 1 {
         return Err(
             "domain matches multiple sites; provide 'site_id'".to_string()
@@ -1000,16 +1001,13 @@ async fn set_site_status(
     if previous != status {
         let mut active: site::ActiveModel = row.into();
         active.status = Set(status.clone());
-        let tx = ctx.state.db.begin().await.map_err(db_error)?;
         let updated = active.update(&tx).await.map_err(db_error)?;
         if status == site_status::ACTIVE {
             crate::grpc::check_site_ingress(&tx, &ctx.state.agents, &updated)
                 .await
                 .map_err(api_error)?;
         }
-        tx.commit().await.map_err(db_error)?;
-        sites::touch_site(ctx.state, id).await.map_err(api_error)?;
-        notify_config_changed(ctx.state, id, Some(ctx.actor)).await;
+        sites::finish_site_change(ctx.state, tx, id, ctx.actor).await.map_err(api_error)?;
         tracing::info!(
             actor = %ctx.actor,
             site_id = %id,

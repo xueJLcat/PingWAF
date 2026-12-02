@@ -10,10 +10,9 @@ use uuid::Uuid;
 
 use crate::api::common::{load_site_read, load_site_write, parse_uuid};
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
+use crate::api::sites::finish_site_change;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
-use crate::grpc::notify_config_changed;
 use crate::models::bot_protection;
 
 /// Valid bot protection actions.
@@ -67,7 +66,7 @@ async fn get_bot(
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&state.db, id).await?;
     Ok(Json(row))
 }
 
@@ -79,9 +78,10 @@ async fn update_bot(
     Json(payload): Json<UpdateBotRequest>,
 ) -> Result<Json<bot_protection::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&tx, id).await?;
     let mut active: bot_protection::ActiveModel = row.into();
 
     if let Some(enabled) = payload.enabled {
@@ -126,16 +126,15 @@ async fn update_bot(
             active.verified_ip_group_id = Set(None);
         } else {
             let group_id = parse_uuid(&group, "verified ip group id")?;
-            ensure_verified_group_usable(&state, id, group_id).await?;
+            ensure_verified_group_usable(&tx, id, group_id).await?;
             active.verified_ip_group_id = Set(Some(group_id));
         }
     }
     active.updated_at = Set(chrono::Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
     tracing::info!(site_id = %id, "bot protection updated");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(updated))
 }
@@ -143,12 +142,12 @@ async fn update_bot(
 /// Ensures the IP group referenced as the verified-bot source is usable: it
 /// must exist, be enabled and be reachable by this site (global or linked).
 async fn ensure_verified_group_usable(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
     group_id: Uuid,
 ) -> Result<(), ApiError> {
     let group = crate::models::ip_groups::Entity::find_by_id(group_id)
-        .one(&state.db)
+        .one(db)
         .await?
         .ok_or_else(|| ApiError::NotFound("ip group not found".to_string()))?;
     if !group.enabled {
@@ -162,7 +161,7 @@ async fn ensure_verified_group_usable(
     let linked = crate::models::ip_group_sites::Entity::find()
         .filter(crate::models::ip_group_sites::Column::SiteId.eq(site_id))
         .filter(crate::models::ip_group_sites::Column::IpGroupId.eq(group_id))
-        .one(&state.db)
+        .one(db)
         .await?
         .is_some();
     if !linked {
@@ -175,12 +174,12 @@ async fn ensure_verified_group_usable(
 
 /// Finds the bot_protection row for a site, creating a default one if absent.
 async fn find_or_create(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
 ) -> Result<bot_protection::Model, ApiError> {
     if let Some(row) = bot_protection::Entity::find()
         .filter(bot_protection::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
     {
         return Ok(row);
@@ -202,7 +201,7 @@ async fn find_or_create(
         dns_verification_enabled: Set(false),
         updated_at: Set(now),
     }
-    .insert(&state.db)
+    .insert(db)
     .await?;
 
     Ok(model)

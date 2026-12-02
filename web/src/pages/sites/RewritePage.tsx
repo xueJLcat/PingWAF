@@ -29,6 +29,8 @@ import { SkeletonRows } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
 import { rewriteApi, rewriteKeys } from '@/api/rewrite'
+import { readInventory } from '@/api/pagination'
+import { errorMessage } from '@/api/errors'
 import { useCanWrite, useSiteDetail } from '@/hooks'
 import { ResponseReplaceCard } from './ResponseReplaceCard'
 import {
@@ -155,18 +157,13 @@ export function RewritePage() {
 
   const rulesQuery = useQuery({
     queryKey: rewriteKeys.list(siteId),
-    queryFn: () => rewriteApi.list(siteId),
+    queryFn: () => readInventory((page) => rewriteApi.list(siteId, { page })),
     enabled: Boolean(siteId),
     select: (page) => page.items,
   })
 
-  const rules = useMemo(
-    () =>
-      [...(rulesQuery.data ?? [])].sort(
-        (a, b) => a.priority - b.priority || a.name.localeCompare(b.name),
-      ),
-    [rulesQuery.data],
-  )
+  const rules = rulesQuery.data ?? []
+  const positions = useMemo(() => new Map(rulesQuery.data?.map((rule, i) => [rule.id, i])), [rulesQuery.data])
 
   // Builder fields depend on the direction: response rules only match on the
   // response status, request rules on the request attributes.
@@ -241,14 +238,10 @@ export function RewritePage() {
   })
 
   const move = useMutation({
-    mutationFn: ({ index, dir }: { index: number; dir: -1 | 1 }) => {
-      const ids = rules.map((r) => r.id)
-      const target = index + dir
-      if (target < 0 || target >= ids.length) return Promise.resolve([] as RewriteRule[])
-      ;[ids[index], ids[target]] = [ids[target], ids[index]]
-      return rewriteApi.reorder(siteId, ids)
-    },
-    onSuccess: () => invalidate(),
+    mutationFn: ({ id, neighborId, direction }: { id: string; neighborId: string; direction: 'up' | 'down' }) =>
+      rewriteApi.move(siteId, id, neighborId, direction),
+    onError: (error) => toast.error(errorMessage(error)),
+    onSettled: () => invalidate(),
   })
 
   const closeDialog = () => {
@@ -383,46 +376,52 @@ export function RewritePage() {
       header: '',
       align: 'right',
       width: '1%',
-      cell: (r, index) => (
-        <div className="flex items-center justify-end gap-0.5">
-          <Button
-            size="icon"
-            variant="ghost"
-            aria-label={t('pages.rewrite.moveUp')}
-            disabled={!canWrite || move.isPending || index === 0}
-            onClick={() => move.mutate({ index, dir: -1 })}
-            icon={<ArrowUp weight="bold" className="h-3.5 w-3.5" />}
-          />
-          <Button
-            size="icon"
-            variant="ghost"
-            aria-label={t('pages.rewrite.moveDown')}
-            disabled={!canWrite || move.isPending || index === rules.length - 1}
-            onClick={() => move.mutate({ index, dir: 1 })}
-            icon={<ArrowDown weight="bold" className="h-3.5 w-3.5" />}
-          />
-          <Button
-            size="icon"
-            variant="ghost"
-            aria-label={t('common.edit')}
-            disabled={!canWrite}
-            onClick={() => {
-              setEditing(r)
-              setDialogOpen(true)
-            }}
-            icon={<PencilSimple weight="duotone" className="h-4 w-4" />}
-          />
-          <Button
-            size="icon"
-            variant="ghost"
-            className="hover:text-fg-danger"
-            aria-label={t('common.delete')}
-            disabled={!canWrite}
-            onClick={() => setPendingDelete(r)}
-            icon={<Trash weight="duotone" className="h-4 w-4" />}
-          />
-        </div>
-      ),
+      cell: (r, _index, sort) => {
+        const index = positions.get(r.id)!
+        const executionOrder = !sort || (sort.key === 'priority' && sort.dir === 'asc')
+        const previous = rules[index - 1]
+        const next = rules[index + 1]
+        return (
+          <div className="flex items-center justify-end gap-0.5">
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label={t('pages.rewrite.moveUp')}
+              disabled={!canWrite || move.isPending || !executionOrder || !previous}
+              onClick={() => move.mutate({ id: r.id, neighborId: previous.id, direction: 'up' })}
+              icon={<ArrowUp weight="bold" className="h-3.5 w-3.5" />}
+            />
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label={t('pages.rewrite.moveDown')}
+              disabled={!canWrite || move.isPending || !executionOrder || !next}
+              onClick={() => move.mutate({ id: r.id, neighborId: next.id, direction: 'down' })}
+              icon={<ArrowDown weight="bold" className="h-3.5 w-3.5" />}
+            />
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label={t('common.edit')}
+              disabled={!canWrite}
+              onClick={() => {
+                setEditing(r)
+                setDialogOpen(true)
+              }}
+              icon={<PencilSimple weight="duotone" className="h-4 w-4" />}
+            />
+            <Button
+              size="icon"
+              variant="ghost"
+              className="hover:text-fg-danger"
+              aria-label={t('common.delete')}
+              disabled={!canWrite}
+              onClick={() => setPendingDelete(r)}
+              icon={<Trash weight="duotone" className="h-4 w-4" />}
+            />
+          </div>
+        )
+      },
     },
   ]
 
@@ -494,7 +493,7 @@ export function RewritePage() {
                 }
               />
             ) : (
-              <Table columns={columns} data={rules} rowKey={(r) => r.id} dense />
+              <Table columns={columns} data={rules} rowKey={(r) => r.id} pageSize={25} dense />
             )}
           </CardBody>
         </Card>

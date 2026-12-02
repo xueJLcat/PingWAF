@@ -63,15 +63,19 @@ pub async fn reconcile(state: &AppState) -> Result<usize, DbErr> {
     for row in rows {
         let tx = state.db.begin().await?;
         let Some(site) =
-            site::Entity::find_by_id(row.site_id).lock_shared().one(&tx).await?
+            site::Entity::find_by_id(row.site_id).lock_exclusive().one(&tx).await?
         else {
             // The FK cascades, so this is a torn read, not a real state.
             continue;
         };
         match issue_if_needed(&tx, &site).await {
             Ok(changed) => {
-                tx.commit().await?;
-                if changed { written += 1; }
+                if changed {
+                    crate::config_history::commit_site_change(tx, site.id, "site-cert-renewal").await?;
+                    written += 1;
+                } else {
+                    tx.commit().await?;
+                }
             },
             Err(err) => tracing::warn!(
                 site_id = %site.id,

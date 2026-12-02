@@ -25,10 +25,10 @@ use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
     TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
@@ -213,7 +213,7 @@ async fn create(
     .await?;
 
     if let Some(site_ids) = payload.site_ids {
-        replace_grants(&txn, model.id, site_ids).await?;
+        replace_grants(&txn, model.id, site_ids, &admin.email).await?;
     }
     txn.commit().await?;
 
@@ -232,7 +232,19 @@ async fn update(
     Path(visitor_id): Path<String>,
     Json(payload): Json<UpdateVisitorRequest>,
 ) -> Result<Json<VisitorView>, ApiError> {
-    let row = load(&state, &visitor_id).await?;
+    let password_hash = if let Some(password) = payload.password {
+        Some(hash_password_offloaded(password)
+            .await
+            .map_err(|error| {
+                ApiError::BadRequest(format!(
+                    "password must be at least {MIN_PASSWORD_LENGTH} characters ({error})"
+                ))
+            })?)
+    } else {
+        None
+    };
+    let txn = state.db.begin().await?;
+    let row = lock_visitor(&txn, &visitor_id).await?;
     let mut active: site_visitor::ActiveModel = row.clone().into();
     let mut touched = false;
 
@@ -255,14 +267,7 @@ async fn update(
         }
         touched = true;
     }
-    if let Some(password) = payload.password {
-        let hash = hash_password_offloaded(password.clone())
-            .await
-            .map_err(|error| {
-                ApiError::BadRequest(format!(
-                    "password must be at least {MIN_PASSWORD_LENGTH} characters ({error})"
-                ))
-            })?;
+    if let Some(hash) = password_hash {
         active.password_hash = Set(hash);
         // Bumping the version invalidates every session already issued, which
         // is what makes an operator's password reset actually end the sessions
@@ -272,13 +277,12 @@ async fn update(
     }
     // The same transaction boundary as `create`: a grant list that is refused
     // must not leave the account fields already written.
-    let txn = state.db.begin().await?;
     if touched {
         active.updated_at = Set(chrono::Utc::now());
         active.update(&txn).await?;
     }
     if let Some(site_ids) = payload.site_ids {
-        replace_grants(&txn, row.id, site_ids).await?;
+        replace_grants(&txn, row.id, site_ids, &admin.email).await?;
     }
     txn.commit().await?;
 
@@ -293,12 +297,15 @@ async fn destroy(
     admin: AdminUser,
     Path(visitor_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let row = load(&state, &visitor_id).await?;
+    let txn = state.db.begin().await?;
+    let row = lock_visitor(&txn, &visitor_id).await?;
+    replace_grants(&txn, row.id, vec![], &admin.email).await?;
     // The grants and any passkeys cascade with the row: an account that no
     // longer exists must not leave a usable credential behind.
     site_visitor::Entity::delete_by_id(row.id)
-        .exec(&state.db)
+        .exec(&txn)
         .await?;
+    txn.commit().await?;
     tracing::info!(
         visitor_id = %row.id,
         email = %row.email,
@@ -314,35 +321,51 @@ async fn destroy(
 /// a merge would make "remove this site" impossible to express. Unknown site
 /// ids are refused rather than silently skipped — a grant to a site that does
 /// not exist would look like access that never works.
-async fn replace_grants<C>(
-    db: &C,
+async fn replace_grants(
+    db: &DatabaseTransaction,
     visitor_id: Uuid,
     site_ids: Vec<Uuid>,
-) -> Result<(), ApiError>
-where
-    C: sea_orm::ConnectionTrait,
-{
-    let unique: Vec<Uuid> = {
-        let mut seen = std::collections::BTreeSet::new();
-        site_ids.into_iter().filter(|id| seen.insert(*id)).collect()
-    };
-    if !unique.is_empty() {
+    actor: &str,
+) -> Result<(), ApiError> {
+    let wanted: BTreeSet<_> = site_ids.into_iter().collect();
+    let current: BTreeSet<Uuid> = visitor_site_grant::Entity::find()
+        .select_only()
+        .column(visitor_site_grant::Column::SiteId)
+        .filter(visitor_site_grant::Column::VisitorId.eq(visitor_id))
+        .into_tuple()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
+    let changed: Vec<_> = current.symmetric_difference(&wanted).copied().collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let added: Vec<_> = wanted.difference(&current).copied().collect();
+    if !added.is_empty() {
         let found = site::Entity::find()
-            .filter(site::Column::Id.is_in(unique.clone()))
+            .filter(site::Column::Id.is_in(added.clone()))
             .all(db)
             .await?;
-        if found.len() != unique.len() {
+        if found.len() != added.len() {
             return Err(ApiError::BadRequest(
                 "site_ids contains a site that does not exist".to_string(),
             ));
         }
     }
-    visitor_site_grant::Entity::delete_many()
-        .filter(visitor_site_grant::Column::VisitorId.eq(visitor_id))
-        .exec(db)
-        .await?;
+    for &id in &changed {
+        crate::config_history::lock_site_change(db, id).await?;
+    }
+    let removed: Vec<_> = current.difference(&wanted).copied().collect();
+    if !removed.is_empty() {
+        visitor_site_grant::Entity::delete_many()
+            .filter(visitor_site_grant::Column::VisitorId.eq(visitor_id))
+            .filter(visitor_site_grant::Column::SiteId.is_in(removed))
+            .exec(db)
+            .await?;
+    }
     let now = chrono::Utc::now();
-    for site_id in unique {
+    for site_id in added {
         visitor_site_grant::ActiveModel {
             id: Set(Uuid::new_v4()),
             visitor_id: Set(visitor_id),
@@ -355,16 +378,31 @@ where
         .insert(db)
         .await?;
     }
+    for id in changed {
+        crate::config_history::record_site_change(db, id, Some(actor)).await?;
+    }
     Ok(())
+}
+
+fn parse_visitor_id(visitor_id: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(visitor_id.trim()).map_err(|_| {
+        ApiError::BadRequest("visitor id is not a uuid".to_string())
+    })
+}
+
+async fn lock_visitor(tx: &DatabaseTransaction, visitor_id: &str) -> Result<site_visitor::Model, ApiError> {
+    site_visitor::Entity::find_by_id(parse_visitor_id(visitor_id)?)
+        .lock_exclusive()
+        .one(tx)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("visitor not found".to_string()))
 }
 
 async fn load(
     state: &AppState,
     visitor_id: &str,
 ) -> Result<site_visitor::Model, ApiError> {
-    let id = Uuid::parse_str(visitor_id.trim()).map_err(|_| {
-        ApiError::BadRequest("visitor id is not a uuid".to_string())
-    })?;
+    let id = parse_visitor_id(visitor_id)?;
     site_visitor::Entity::find_by_id(id)
         .one(&state.db)
         .await?
@@ -439,6 +477,57 @@ fn validate_remark(raw: &str) -> Result<String, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PostgreSQL database"]
+    async fn visitor_grants_preserve_preferences_postgres() {
+        use sea_orm::ConnectionTrait;
+        use sea_orm_migration::MigratorTrait;
+        use serde_json::json;
+
+        let db = sea_orm::Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let owner = Uuid::new_v4();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        db.execute_unprepared(&format!(
+            "INSERT INTO users(id,email,password_hash,created_at,updated_at)
+             VALUES ('{owner}','admin@example.test','unused',now(),now());
+             INSERT INTO sites(id,user_id,name,domain,created_at,updated_at)
+             VALUES ('{first}','{owner}','First','first.test',now(),now()),
+                    ('{second}','{owner}','Second','second.test',now(),now())"
+        )).await.unwrap();
+        let state = State(AppState::new(db.clone(), Default::default(), crate::grpc::AgentRegistry::new()));
+        let admin = || AdminUser(crate::auth::AuthUser::new(owner, "admin@example.test", "admin"));
+        let new_visitor = json!({"email":"visitor@example.test","password":"original visitor password","site_ids":[first]});
+        let Json(visitor) = create(state.clone(), admin(), Json(serde_json::from_value(new_visitor).unwrap())).await.unwrap();
+        let grant = |site_id| visitor_site_grant::Entity::find()
+            .filter(visitor_site_grant::Column::VisitorId.eq(visitor.id))
+            .filter(visitor_site_grant::Column::SiteId.eq(site_id)).one(&db);
+        let mut hidden: visitor_site_grant::ActiveModel = grant(first).await.unwrap().unwrap().into();
+        hidden.visible = Set(false);
+        let original = hidden.update(&db).await.unwrap();
+        let write = |fields| update(state.clone(), admin(), Path(visitor.id.to_string()),
+            Json(serde_json::from_value(fields).unwrap()));
+        for fields in [
+            json!({"remark":"new note"}),
+            json!({"password":"replacement visitor password"}),
+            json!({"site_ids":[first]}),
+            json!({"site_ids":[first,second,second]}),
+        ] {
+            assert_eq!(write(fields).await.unwrap().id, visitor.id);
+            assert_eq!(grant(first).await.unwrap().unwrap(), original);
+        }
+        assert!(grant(second).await.unwrap().unwrap().visible);
+        assert!(write(json!({"remark":"invalid change","site_ids":[Uuid::new_v4()]})).await.is_err());
+        assert_eq!(load(&state, &visitor.id.to_string()).await.unwrap().remark, "new note");
+        assert_eq!(grant(first).await.unwrap().unwrap(), original);
+        assert_eq!(write(json!({"site_ids":[first]})).await.unwrap().site_ids, vec![first]);
+        assert!(grant(second).await.unwrap().is_none());
+        assert_eq!(grant(first).await.unwrap().unwrap(), original);
+        assert!(write(json!({"site_ids":[]})).await.unwrap().site_ids.is_empty());
+        assert!(grant(first).await.unwrap().is_none());
+    }
 
     /// The sign-in path normalises the same way; a mismatch would mean an
     /// account created here could not be signed into.

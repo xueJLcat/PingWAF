@@ -13,10 +13,9 @@ use crate::api::common::{
     load_site_read, load_site_write, parse_uuid, query_all,
 };
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
+use crate::api::sites::finish_site_change;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
-use crate::grpc::notify_config_changed;
 use crate::models::{action, geo_rules, site};
 
 /// Valid geo modes.
@@ -208,7 +207,7 @@ async fn get_geo(
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&state.db, id).await?;
     Ok(Json(row))
 }
 
@@ -220,9 +219,10 @@ async fn update_geo(
     Json(payload): Json<UpdateGeoRequest>,
 ) -> Result<Json<geo_rules::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&tx, id).await?;
     let stored_path = row.path.clone();
     let stored_match_type = row.match_type.clone();
     let mut active: geo_rules::ActiveModel = row.into();
@@ -287,7 +287,7 @@ async fn update_geo(
         // row), not the raw payload — a partial update that only sends `path`
         // inherits the stored `match_type`.
         capabilities::ensure_attached_scope_supported(
-            &state.db,
+            &tx,
             id,
             Some(&path),
             &match_type,
@@ -298,22 +298,21 @@ async fn update_geo(
     }
     active.updated_at = Set(chrono::Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
     tracing::info!(site_id = %id, "geo rules updated");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(updated))
 }
 
 /// Finds the geo_rules row for a site, creating a default one if absent.
 async fn find_or_create(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
 ) -> Result<geo_rules::Model, ApiError> {
     if let Some(row) = geo_rules::Entity::find()
         .filter(geo_rules::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
     {
         return Ok(row);
@@ -333,8 +332,133 @@ async fn find_or_create(
         match_type: Set("prefix".to_string()),
         updated_at: Set(now),
     }
-    .insert(&state.db)
+    .insert(db)
     .await?;
 
     Ok(model)
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use crate::models::config_version;
+    use sea_orm::{ConnectionTrait, DbBackend, QueryOrder, Statement};
+    use sea_orm_migration::MigratorTrait;
+
+    #[tokio::test]
+    #[ignore = "requires a fresh disposable PostgreSQL database"]
+    async fn site_history_tracks_concurrent_writers_postgres() {
+        let db = sea_orm::Database::connect(
+            std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        let empty = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT to_regclass('sites') IS NULL",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(empty.try_get_by_index::<bool>(0).unwrap());
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let owner = Uuid::new_v4();
+        let site = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+            "INSERT INTO users(id,email,password_hash,created_at,updated_at) VALUES($1,'owner@example.test','unused',now(),now())",
+            [owner.into()])).await.unwrap();
+        db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+            "INSERT INTO sites(id,user_id,name,domain,created_at,updated_at) VALUES($1,$2,'test','history.example.test',now(),now())",
+            [site.into(),owner.into()])).await.unwrap();
+        let state = State(AppState::new(
+            db.clone(),
+            Default::default(),
+            crate::grpc::AgentRegistry::new(),
+        ));
+        let codes = ["AT", "BE", "CH", "DE", "ES", "PT"];
+        let mut actors = std::collections::HashMap::new();
+        for code in codes.into_iter().chain(["FR"]) {
+            let admin = AuthUser::new(
+                Uuid::new_v4(),
+                format!("{code}@example.test"),
+                "admin",
+            );
+            db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+                "INSERT INTO users(id,email,password_hash,role,created_at,updated_at) VALUES($1,$2,'unused','admin',now(),now())",
+                [admin.id.into(), admin.email.clone().into()])).await.unwrap();
+            actors.insert(code, admin);
+        }
+        let save = |code: &str| {
+            let body =
+                serde_json::from_value(serde_json::json!({"countries":[code]}))
+                    .unwrap();
+            update_geo(
+                state.clone(),
+                actors[code].clone(),
+                Path(site.to_string()),
+                Json(body),
+            )
+        };
+        let results =
+            futures_util::future::join_all(codes.iter().map(|code| save(code)))
+                .await;
+        for (result, code) in results.into_iter().zip(codes) {
+            assert_eq!(result.unwrap().0.countries, [code]);
+        }
+        let history = || {
+            config_version::Entity::find()
+                .filter(config_version::Column::SiteId.eq(site))
+                .order_by_asc(config_version::Column::Id)
+                .all(&db)
+        };
+        let versions = history().await.unwrap();
+        assert_eq!(versions.len(), codes.len());
+        for code in codes {
+            let email = format!("{code}@example.test");
+            let version = versions
+                .iter()
+                .find(|v| v.actor.as_deref() == Some(email.as_str()))
+                .unwrap();
+            assert_eq!(
+                version.snapshot["tables"]["geo_rules"][0]["countries"],
+                serde_json::json!([code])
+            );
+        }
+        let last_code = versions.last().unwrap().snapshot["tables"]["geo_rules"][0]["countries"][0].as_str().unwrap();
+        // Older digests can also be 64 characters. Missing catalog tables that
+        // are still empty and a different digest scheme must not add a version.
+        db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+            "UPDATE config_versions SET config_hash=repeat('0',64), snapshot=jsonb_set(snapshot::jsonb,'{tables}',(snapshot::jsonb->'tables')-'page_integrity_rules'-'page_integrity_versions')::json WHERE id=$1",
+            [versions.last().unwrap().id.into()])).await.unwrap();
+        assert_eq!(save(last_code).await.unwrap().0.countries, [last_code]);
+        assert_eq!(history().await.unwrap().len(), versions.len());
+
+        db.execute_unprepared("ALTER TABLE config_versions ADD CONSTRAINT reject_test_actor CHECK (actor IS DISTINCT FROM 'FR@example.test')").await.unwrap();
+        assert!(save("FR").await.is_err());
+        let current = || {
+            geo_rules::Entity::find()
+                .filter(geo_rules::Column::SiteId.eq(site))
+                .one(&db)
+        };
+        assert_eq!(current().await.unwrap().unwrap().countries, [last_code]);
+        assert_eq!(history().await.unwrap().len(), versions.len());
+
+        let target = &versions[0];
+        let outcome = crate::config_history::rollback(
+            &db,
+            target.id,
+            Some("rollback@example.test"),
+        )
+        .await
+        .unwrap();
+        let last = history().await.unwrap().pop().unwrap();
+        assert_eq!(outcome.new_version, Some(last.id));
+        assert_eq!(last.actor.as_deref(), Some("rollback@example.test"));
+        assert_eq!(last.config_hash, target.config_hash);
+        assert_eq!(
+            serde_json::json!(current().await.unwrap().unwrap().countries),
+            target.snapshot["tables"]["geo_rules"][0]["countries"]
+        );
+    }
 }

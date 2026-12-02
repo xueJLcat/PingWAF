@@ -19,7 +19,7 @@ use chrono::{DateTime, Duration, Utc};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -345,6 +345,26 @@ async fn update(
         .ok_or_else(|| ApiError::NotFound("tunnel not found".to_string()))
 }
 
+fn delete_conflict() -> ApiError {
+    ApiError::Conflict("Origin pool bindings changed concurrently; retry the tunnel deletion".into())
+}
+
+fn delete_write_error(error: sea_orm::DbErr) -> ApiError {
+    if crate::api::error::database_error(&error)
+        .is_some_and(|db| matches!(db.code().as_deref(), Some("40001" | "40P01"))) {
+        delete_conflict()
+    } else {
+        error.into()
+    }
+}
+
+async fn bound_pool_sites(tx: &sea_orm::DatabaseTransaction, tunnel: Uuid) -> Result<Vec<Uuid>, ApiError> {
+    site_upstream_pools::Entity::find()
+        .filter(site_upstream_pools::Column::TunnelId.eq(tunnel))
+        .select_only().column(site_upstream_pools::Column::SiteId)
+        .into_tuple().all(tx).await.map_err(delete_write_error)
+}
+
 /// `DELETE /api/v1/tunnels/{id}`.
 ///
 /// The pools bound to it keep their rows: the foreign key clears their
@@ -358,16 +378,29 @@ async fn remove(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_write(&current)?;
     let tunnel_id = parse_uuid(&tunnel_id, "tunnel id")?;
-    let row = load(&state, tunnel_id).await?;
-    let name = row.name.clone();
+    let tx = state.db.begin_with_config(Some(sea_orm::IsolationLevel::ReadCommitted), None)
+        .await.map_err(delete_write_error)?;
+    // Pool writers lock their site before referencing the tunnel. Take all
+    // discovered site locks in UUID order, then the tunnel's foreign-key lock.
+    let locked: std::collections::BTreeSet<_> = bound_pool_sites(&tx, tunnel_id).await?.into_iter().collect();
+    for id in &locked {
+        crate::config_history::lock_site_change(&tx, *id).await.map_err(delete_write_error)?;
+    }
+    let row = tunnel_connector::Entity::find_by_id(tunnel_id).lock_exclusive().one(&tx)
+        .await.map_err(delete_write_error)?
+        .ok_or_else(|| ApiError::NotFound(format!("tunnel {tunnel_id} not found")))?;
+    let name = row.name;
     // Deleting a bound tunnel silently turns its pools into DIRECT origins:
     // the edge starts dialing `10.0.0.5:8080` itself, which may either fail or
     // — worse — reach a network the tunnel was there to isolate. Make that an
     // explicit decision (`?force=true`) instead of a side effect.
-    let bound = site_upstream_pools::Entity::find()
-        .filter(site_upstream_pools::Column::TunnelId.eq(tunnel_id))
-        .all(&state.db)
-        .await?;
+    // Under READ COMMITTED this sees bindings added or removed while we
+    // waited for the locks. New bindings cannot commit past the tunnel lock.
+    let bound = bound_pool_sites(&tx, tunnel_id).await?;
+    let affected: std::collections::BTreeSet<_> = bound.iter().copied().collect();
+    if !affected.is_subset(&locked) {
+        return Err(delete_conflict());
+    }
     if !bound.is_empty() {
         if !query.force.unwrap_or(false) {
             return Err(ApiError::Conflict(format!(
@@ -381,8 +414,8 @@ async fn remove(
                 Expr::value(Option::<Uuid>::None),
             )
             .filter(site_upstream_pools::Column::TunnelId.eq(tunnel_id))
-            .exec(&state.db)
-            .await?;
+            .exec(&tx)
+            .await.map_err(delete_write_error)?;
         tracing::info!(
             %tunnel_id,
             pools = bound.len(),
@@ -390,15 +423,19 @@ async fn remove(
         );
     }
     tunnel_connector::Entity::delete_by_id(tunnel_id)
-        .exec(&state.db)
-        .await?;
+        .exec(&tx)
+        .await.map_err(delete_write_error)?;
     // The per-edge session rows have no foreign key (an agent reports them and
     // may be offline when the tunnel goes away), so they are cleared here
     // instead of waiting for a heartbeat that may never come.
-    let _ = tunnel_session::Entity::delete_many()
+    tunnel_session::Entity::delete_many()
         .filter(tunnel_session::Column::TunnelId.eq(tunnel_id))
-        .exec(&state.db)
-        .await;
+        .exec(&tx)
+        .await.map_err(delete_write_error)?;
+    for id in affected {
+        crate::config_history::record_site_change(&tx, id, Some(&current.email)).await.map_err(delete_write_error)?;
+    }
+    tx.commit().await.map_err(delete_write_error)?;
     notify_tunnel_connectors(
         &state.db,
         tunnel_id,
@@ -843,6 +880,69 @@ fn validate_description(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a fresh disposable PostgreSQL database"]
+    async fn tunnel_delete_serializes_site_bindings_postgres() {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        use sea_orm_migration::MigratorTrait;
+        use std::time::Duration;
+
+        let db = sea_orm::Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        let empty = db.query_one_raw(Statement::from_string(DbBackend::Postgres,
+            "SELECT to_regclass('sites') IS NULL")).await.unwrap().unwrap();
+        assert!(empty.try_get_by_index::<bool>(0).unwrap());
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let owner = Uuid::new_v4();
+        let tunnel = Uuid::new_v4();
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+        db.execute_unprepared(&format!("
+            INSERT INTO users(id,email,password_hash,created_at,updated_at) VALUES('{owner}','u@example.test','x',now(),now());
+            INSERT INTO tunnel_connectors(id,name,status,created_at,updated_at) VALUES('{tunnel}','t','pending',now(),now());
+            INSERT INTO sites(id,user_id,name,domain,created_at,updated_at) VALUES
+                ('{first}','{owner}','a','a.test',now(),now()),('{second}','{owner}','b','b.test',now(),now());
+            INSERT INTO site_upstream_pools(id,site_id,name,lb_algorithm,tunnel_id,created_at) VALUES
+                (gen_random_uuid(),'{first}','a','round_robin','{tunnel}',now()),
+                (gen_random_uuid(),'{second}','b','round_robin',NULL,now());"
+        )).await.unwrap();
+        let state = AppState::new(db.clone(), Default::default(), crate::grpc::AgentRegistry::new());
+        for adding in [true, false] {
+            let pending = db.begin().await.unwrap();
+            crate::config_history::lock_site_change(&pending, first).await.unwrap();
+            let pid: i32 = pending.query_one_raw(Statement::from_string(DbBackend::Postgres,
+                "SELECT pg_backend_pid()")).await.unwrap().unwrap().try_get_by_index(0).unwrap();
+            let job = tokio::spawn(remove(State(state.clone()), AuthUser::new(owner,"u@example.test","admin"),
+                Path(tunnel.to_string()), Query(DeleteQuery {force:Some(true)})));
+            // Wait for discovery to finish and the remover to block on site A.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let waiting = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+                        "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                        [pid.into()])).await.unwrap().unwrap();
+                    if waiting.try_get_by_index::<bool>(0).unwrap() { break; }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            crate::config_history::lock_site_change(&pending, second).await.unwrap();
+            pending.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+                "UPDATE site_upstream_pools SET tunnel_id=$1 WHERE site_id=$2",
+                [adding.then_some(tunnel).into(), second.into()])).await.unwrap();
+            pending.commit().await.unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(10), job).await.unwrap().unwrap();
+            if adding {
+                assert!(matches!(result, Err(ApiError::Conflict(_))));
+                assert!(tunnel_connector::Entity::find_by_id(tunnel).one(&db).await.unwrap().is_some());
+                assert_eq!(crate::models::config_version::Entity::find().count(&db).await.unwrap(), 0);
+            } else {
+                assert_eq!(result.unwrap().0["deleted"], serde_json::json!(tunnel));
+                let versions = crate::models::config_version::Entity::find().all(&db).await.unwrap();
+                assert_eq!(versions.len(), 1);
+                assert_eq!(versions[0].site_id, Some(first));
+                assert!(versions[0].snapshot["tables"]["site_upstream_pools"][0]["tunnel_id"].is_null());
+            }
+        }
+    }
 
     #[test]
     fn names_are_trimmed_and_bounded() {

@@ -17,7 +17,7 @@ use crate::api::common::{
     load_site_read, load_site_write, non_empty, parse_uuid, Page, Pagination,
 };
 use crate::api::error::ApiError;
-use crate::api::sites::touch_site;
+use crate::api::sites::{finish_site_change, touch_site_in};
 use crate::api::state::AppState;
 use crate::api::validation::validate_expression;
 use crate::auth::AuthUser;
@@ -172,13 +172,17 @@ async fn seed_defaults(
     Path(site_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
-    let inserted = crate::defaults::seed_waf_defaults(&state.db, id).await?;
+    let inserted = crate::defaults::seed_waf_defaults(&tx, id).await?;
     tracing::info!(site_id = %id, inserted, "built-in WAF rules restored");
 
     if inserted > 0 {
-        touch_site(&state, id).await?;
+        touch_site_in(&tx, id).await?;
+    }
+    crate::config_history::commit_site_change(tx, id, &current.email).await?;
+    if inserted > 0 {
         notify_config_changed(&state, id, Some(&current.email)).await;
     }
 
@@ -340,7 +344,8 @@ async fn create_group(
     Json(payload): Json<CreateGroupRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
     validate_group(&payload.name, &payload.phase)?;
 
     let timestamp = chrono::Utc::now();
@@ -354,12 +359,11 @@ async fn create_group(
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
     tracing::info!(site_id = %id, group_id = %model.id, "rule group created");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok((StatusCode::CREATED, Json(model)).into_response())
 }
@@ -373,9 +377,10 @@ async fn update_group(
 ) -> Result<Json<rule_groups::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&group_id, "group id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
-    let row = find_group(&state, id, target).await?;
+    let row = find_group(&tx, id, target).await?;
     let mut active: rule_groups::ActiveModel = row.into();
     if let Some(name) = non_empty(&payload.name) {
         active.name = Set(name);
@@ -396,10 +401,9 @@ async fn update_group(
     }
     active.updated_at = Set(chrono::Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
     tracing::info!(site_id = %id, group_id = %target, "rule group updated");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(updated))
 }
@@ -412,8 +416,9 @@ async fn delete_group(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&group_id, "group id")?;
-    load_site_write(&state.db, id, &current).await?;
-    find_group(&state, id, target).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
+    find_group(&tx, id, target).await?;
 
     // Rules are cascade-deleted by `fk_rules_group_id`, which would take the
     // built-in overrides in the group with them.
@@ -421,7 +426,7 @@ async fn delete_group(
         .filter(rule::Column::SiteId.eq(id))
         .filter(rule::Column::GroupId.eq(target))
         .filter(rule::Column::ManagedRuleId.is_not_null())
-        .count(&state.db)
+        .count(&tx)
         .await?;
     if managed_overrides > 0 {
         return Err(ApiError::BadRequest(
@@ -433,12 +438,11 @@ async fn delete_group(
     }
 
     rule_groups::Entity::delete_by_id(target)
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
 
     tracing::info!(site_id = %id, group_id = %target, "rule group deleted");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -490,7 +494,8 @@ async fn create_rule(
     Json(payload): Json<CreateRuleRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
     validate_rule(
         &payload.name,
@@ -503,7 +508,7 @@ async fn create_rule(
     let group_id = match non_empty(&payload.group_id) {
         Some(raw) => {
             let parsed = parse_uuid(&raw, "group id")?;
-            find_group(&state, id, parsed).await?;
+            find_group(&tx, id, parsed).await?;
             Some(parsed)
         },
         None => None,
@@ -530,12 +535,11 @@ async fn create_rule(
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
     tracing::info!(site_id = %id, rule_id = %model.id, "rule created");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok((StatusCode::CREATED, Json(model)).into_response())
 }
@@ -549,7 +553,7 @@ async fn show_rule(
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "rule id")?;
     load_site_read(&state.db, id, &current).await?;
-    Ok(Json(find_rule(&state, id, target).await?))
+    Ok(Json(find_rule(&state.db, id, target).await?))
 }
 
 /// `PUT /api/v1/sites/{site_id}/rules/{rule_id}`
@@ -561,9 +565,10 @@ async fn update_rule(
 ) -> Result<Json<rule::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "rule id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
 
-    let row = find_rule(&state, id, target).await?;
+    let row = find_rule(&tx, id, target).await?;
     // A managed-linked seed row is now an override, not a custom rule: only
     // its enabled/mode switch is delivered. Reject silent no-op edits instead
     // of returning 200 while the expression/action never reach the edge.
@@ -643,15 +648,14 @@ async fn update_rule(
         active.group_id = Set(None);
     } else if let Some(group) = non_empty(&payload.group_id) {
         let parsed = parse_uuid(&group, "group id")?;
-        find_group(&state, id, parsed).await?;
+        find_group(&tx, id, parsed).await?;
         active.group_id = Set(Some(parsed));
     }
     active.updated_at = Set(chrono::Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
     tracing::info!(site_id = %id, rule_id = %target, "rule updated");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(Json(updated))
 }
@@ -664,15 +668,15 @@ async fn delete_rule(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "rule id")?;
-    load_site_write(&state.db, id, &current).await?;
-    let row = find_rule(&state, id, target).await?;
+    let tx = crate::config_history::begin_site_change(&state.db, id).await?;
+    load_site_write(&tx, id, &current).await?;
+    let row = find_rule(&tx, id, target).await?;
     ensure_deletable(&row)?;
 
-    rule::Entity::delete_by_id(target).exec(&state.db).await?;
+    rule::Entity::delete_by_id(target).exec(&tx).await?;
 
     tracing::info!(site_id = %id, rule_id = %target, "rule deleted");
-    touch_site(&state, id).await?;
-    notify_config_changed(&state, id, Some(&current.email)).await;
+    finish_site_change(&state, tx, id, &current.email).await?;
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -693,13 +697,13 @@ fn ensure_deletable(row: &rule::Model) -> Result<(), ApiError> {
 
 /// Loads a rule group scoped to a site.
 async fn find_group(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
     group_id: Uuid,
 ) -> Result<rule_groups::Model, ApiError> {
     rule_groups::Entity::find_by_id(group_id)
         .filter(rule_groups::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("rule group {group_id} not found"))
@@ -708,13 +712,13 @@ async fn find_group(
 
 /// Loads a rule scoped to a site.
 async fn find_rule(
-    state: &AppState,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
     rule_id: Uuid,
 ) -> Result<rule::Model, ApiError> {
     rule::Entity::find_by_id(rule_id)
         .filter(rule::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("rule {rule_id} not found")))
 }

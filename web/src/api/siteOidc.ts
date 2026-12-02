@@ -67,6 +67,26 @@ export const siteOidcKeys = {
   detail: (siteId: string) => [...siteOidcKeys.all, siteId] as const,
 }
 
+/** Trim the edited rows and drop incomplete rows before submitting the form. */
+export function oidcFormUpdate(changes: UpdateOidcRequest): UpdateOidcRequest {
+  const request = { ...changes }
+  if (changes.claims_to_headers) {
+    request.claims_to_headers = changes.claims_to_headers.filter(
+      (row) => row.claim.trim() !== '' && row.header.trim() !== '',
+    )
+  }
+  if (changes.access_rules) {
+    request.access_rules = changes.access_rules
+      .map((rule) => ({
+        claim: rule.claim.trim(),
+        operator: rule.operator,
+        value: rule.operator === 'exists' ? '' : rule.value.trim(),
+      }))
+      .filter((rule) => rule.claim !== '' && (rule.operator === 'exists' || rule.value !== ''))
+  }
+  return request
+}
+
 /** The shape the server describes for a site that never saved OIDC settings. */
 export function defaultSiteOidc(siteId: string): SiteOidc {
   const now = new Date().toISOString()

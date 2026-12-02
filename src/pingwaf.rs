@@ -2070,7 +2070,7 @@ async fn start_legacy_data_plane(
         ))
     }));
 
-    let (config, initial_hash, initial_key) = loop {
+    let (config, initial_hash, initial_key, _initial_revision) = loop {
         // On a warm start the disk snapshot may arrive before the control plane.
         // Initialize from the first accepted projection so its application can
         // be acknowledged even when the persisted and incoming hashes match.
@@ -2079,14 +2079,14 @@ async fn start_legacy_data_plane(
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
-        let snapshot = rule_cache.all_sites();
+        let (snapshot, revision) = reload_snapshot(&rule_cache, &_host);
         if _host.is_none() { apply_tunnel_policies(&snapshot); }
-        let (key, orders) = runtime_certificate_orders(&_host, &snapshot);
+        let (key, orders) = runtime_certificate_orders(&_host, &snapshot, revision);
         if !orders.is_empty() || !snapshot.sites.is_empty() {
             let mut config = convert_cached_rules(&snapshot, rule_cache.cache_dir());
             config.certificates.extend(orders.iter().map(|(id, cert)| (id.clone(), cert.clone())));
             if !config.locations.is_empty() || !config.certificates.is_empty() {
-                break (config, snapshot.config_hash.clone(), key);
+                break (config, snapshot.config_hash.clone(), key, revision);
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2452,7 +2452,7 @@ async fn start_legacy_data_plane(
     if initial_errors.is_empty() {
         watcher_cache.set_config_apply_error(None);
         #[cfg(target_os = "linux")]
-        if let Some(host) = &_host { host.default_routes_applied(initial_hash.clone()); }
+        if let Some(host) = &_host { host.default_routes_applied(_initial_revision, &initial_hash); }
     } else {
         tracker.failed(initial_key, Instant::now());
         watcher_cache.set_config_apply_error(Some(initial_errors.join("; ")));
@@ -2460,8 +2460,8 @@ async fn start_legacy_data_plane(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(RELOAD_POLL_INTERVAL).await;
-            let snapshot = watcher_cache.all_sites();
-            let (hash, orders) = runtime_certificate_orders(&_host, &snapshot);
+            let (snapshot, revision) = reload_snapshot(&watcher_cache, &_host);
+            let (hash, orders) = runtime_certificate_orders(&_host, &snapshot, revision);
             if !tracker.is_due(&hash, Instant::now()) {
                 continue;
             }
@@ -2491,7 +2491,7 @@ async fn start_legacy_data_plane(
             if errors.is_empty() {
                 #[cfg(target_os = "linux")]
                 if let Some(host) = &_host {
-                    host.default_routes_applied(snapshot.config_hash.clone());
+                    host.default_routes_applied(revision, &snapshot.config_hash);
                 }
                 tracker.succeeded(hash);
                 watcher_cache.set_config_apply_error(None);
@@ -2578,14 +2578,18 @@ const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// parse) then costs one reload every five minutes, not one every poll.
 const RELOAD_RETRY_MAX: Duration = Duration::from_secs(300);
 
-/// The key the hot-reload watcher compares.
-///
-/// The rule cache's hash alone is not enough once tunnels exist: a connector
-/// connecting or dropping changes which pools have an upstream without
-/// touching the cache, so the registry's generation is folded in.
-fn runtime_certificate_orders(_host: &IngressHost, snapshot: &CachedRules) -> (Arc<str>, Arc<BTreeMap<String, CertificateConf>>) {
+/// Read the default-route revision alongside the cache it describes.
+fn reload_snapshot(cache: &RuleCache, _host: &IngressHost) -> (Arc<CachedRules>, u64) {
+    #[cfg(target_os = "linux")]
+    if let Some(host) = _host {
+        return host.default_reload_snapshot();
+    }
+    (cache.all_sites(), 0)
+}
+
+fn runtime_certificate_orders(_host: &IngressHost, snapshot: &CachedRules, revision: u64) -> (Arc<str>, Arc<BTreeMap<String, CertificateConf>>) {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    let key = reload_key(snapshot);
+    let key = Arc::<str>::from(format!("{}#routes{revision}", reload_key(snapshot)));
     #[cfg(target_os = "linux")]
     if let Some(orders) = _host.as_ref().and_then(|host| host.certificate_orders()).filter(|orders| !orders.is_empty()) {
         let mut hasher = DefaultHasher::new();
