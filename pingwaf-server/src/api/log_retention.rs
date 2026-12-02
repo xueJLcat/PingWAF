@@ -51,7 +51,7 @@ async fn show(
     current: AuthUser,
 ) -> Result<Json<log_retention::Model>, ApiError> {
     current.require_admin().map_err(ApiError::from)?;
-    Ok(Json(load(&state.db).await?))
+    Ok(Json(read_or_default(&state.db).await?))
 }
 
 /// `PUT /api/v1/settings/log-retention` — administrators only.
@@ -82,7 +82,7 @@ async fn update(
         .map_err(ApiError::BadRequest)?;
 
     let tx = crate::config_history::begin_global_change(&state.db).await?;
-    let row = load(&tx).await?;
+    let row = load_for_update(&tx).await?;
     let mut active: log_retention::ActiveModel = row.into();
 
     if let Some(days) = payload.access_log_retention_days {
@@ -138,7 +138,7 @@ fn validate_days(days: i32, label: &str) -> Result<i32, ApiError> {
 /// `on_conflict_do_nothing` keeps two concurrent first requests from racing
 /// each other into a duplicate-key error; whoever lost the insert reads the
 /// row the winner wrote.
-pub async fn load(
+async fn load_for_update(
     db: &impl sea_orm::ConnectionTrait,
 ) -> Result<log_retention::Model, ApiError> {
     if let Some(row) = log_retention::Entity::find_by_id(SETTINGS_ID)
@@ -192,4 +192,41 @@ pub(crate) async fn read_or_default(
         .one(db)
         .await?
         .unwrap_or_else(default_row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{ConnectionTrait, Database};
+    use sea_orm_migration::MigratorTrait;
+
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PostgreSQL database"]
+    async fn reads_and_retention_sweep_preserve_backup_preview_postgres() {
+        let db = Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        db.execute_unprepared("DELETE FROM log_retention_settings").await.unwrap();
+        let state = State(AppState::new(db.clone(), Default::default(), crate::grpc::AgentRegistry::new()));
+        let admin = AuthUser::new(uuid::Uuid::new_v4(), "admin@example.test", "admin");
+        // As at server startup, establish the independent control-plane policy before taking the backup.
+        crate::api::self_protection::load_settings(&db).await.unwrap();
+        let scope = crate::config_history::VersionScope::Deployment;
+        let snapshot = crate::config_catalog::capture(&db, scope, true).await.unwrap();
+        let prepare = || crate::config_restore::prepare_restore(&db, scope, &snapshot, Default::default());
+        let reviewed = prepare().await.unwrap().state_digest;
+        let defaults = show(state.clone(), admin.clone()).await.unwrap().0;
+        assert_eq!(defaults.access_log_retention_days, log_retention::DEFAULT_RETENTION_DAYS);
+        assert!(defaults.skip_static_access_logs);
+        crate::api::logs::run_retention_sweep(&state.0).await.unwrap();
+        assert!(log_retention::Entity::find_by_id(SETTINGS_ID).one(&db).await.unwrap().is_none());
+        assert_eq!(prepare().await.unwrap().state_digest, reviewed);
+
+        update(state.clone(), admin.clone(), Json(UpdateLogRetentionRequest {
+            access_log_retention_days: Some(7), security_event_retention_days: None,
+            skip_static_access_logs: None, static_suffixes: None,
+        })).await.unwrap();
+        assert_eq!(show(state.clone(), admin).await.unwrap().access_log_retention_days, 7);
+        assert_eq!(log_retention::Entity::find_by_id(SETTINGS_ID).one(&db).await.unwrap().unwrap().access_log_retention_days, 7);
+        assert_ne!(prepare().await.unwrap().state_digest, reviewed);
+    }
 }

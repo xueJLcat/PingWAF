@@ -1820,7 +1820,7 @@ pub async fn build_rule_bundle(
         server_header: crate::api::server_header_settings::read_policy(db).await?,
         cache: crate::api::cache_settings::load(db).await.ok(),
         origin: crate::api::origin_settings::load(db).await.ok(),
-        log: crate::api::log_retention::load(db).await.ok(),
+        log: crate::api::log_retention::read_or_default(db).await.ok(),
         tunnels: crate::tunnel_policy::bundle_tunnels(db, visible_sites).await?,
     };
     build_rule_bundle_with_settings(db, site_row, &settings, None).await

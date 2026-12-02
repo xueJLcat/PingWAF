@@ -859,8 +859,8 @@ pub fn start_retention_scheduler(
 }
 
 /// One scheduled sweep: read the settings row, then delete what aged out.
-async fn run_retention_sweep(state: &AppState) -> Result<(), ApiError> {
-    let settings = crate::api::log_retention::load(&state.db).await?;
+pub(super) async fn run_retention_sweep(state: &AppState) -> Result<(), ApiError> {
+    let settings = crate::api::log_retention::read_or_default(&state.db).await?;
     let outcome = purge_logs(
         &state.db,
         i64::from(settings.access_log_retention_days),
