@@ -33,7 +33,11 @@ export function SiteArchiveField({ site, digest, onChange, onBusy, disabled }: P
   }
   useEffect(() => () => { discard(); onBusy(false) }, [onBusy])
   async function upload(file: File) {
-    const generation = ++version.current
+    discard()
+    const generation = version.current
+    setPreview('')
+    onChange('')
+    if (fileInput.current) fileInput.current.value = ''
     let candidate: string | undefined
     setUploading(true)
     onBusy(true)
@@ -44,7 +48,6 @@ export function SiteArchiveField({ site, digest, onChange, onBusy, disabled }: P
       if (generation !== version.current) return
       const session = await sitesApi.previewArchive(result.id)
       if (generation === version.current) {
-        if (draft.current) void sitesApi.discardArchive(draft.current).catch(() => {})
         draft.current = candidate
         candidate = undefined
         setPreview(session.url)

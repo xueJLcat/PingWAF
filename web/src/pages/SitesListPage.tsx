@@ -1098,7 +1098,7 @@ export function SitesListPage() {
             <Button variant="ghost" onClick={closeDialog} disabled={pending}>
               {t('common.cancel')}
             </Button>
-            <Button variant="primary" onClick={submit} loading={pending} disabled={archiveBusy || draftPortError(form.ingress) === 'pages.sites.protocolConflict'}>
+            <Button variant="primary" onClick={submit} loading={pending} disabled={archiveBusy || (!!form.zip && !form.zip.digest) || draftPortError(form.ingress) === 'pages.sites.protocolConflict'}>
               {editing ? t('common.save') : t('common.create')}
             </Button>
           </>
