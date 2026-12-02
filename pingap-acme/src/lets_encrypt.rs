@@ -1511,18 +1511,18 @@ mod tests {
 
         let error = Error::Fail {
             category: "poll_ready".to_string(),
-            message: "API error: Invalid response from http://mirror.liveflowhub.com/.well-known/acme-challenge/abc: 404 (urn:ietf:params:acme:error:unauthorized)".to_string(),
+            message: "API error: Invalid response from http://acme-test.example.test/.well-known/acme-challenge/abc: 404 (urn:ietf:params:acme:error:unauthorized)".to_string(),
         };
         let message = acme_failure_event_message(
             &[
-                "mirror.liveflowhub.com".to_string(),
-                "www.mirror.liveflowhub.com".to_string(),
+                "acme-test.example.test".to_string(),
+                "www.acme-test.example.test".to_string(),
             ],
             &error,
         );
         assert!(message.starts_with(&format!("{ACME_FAILURE_MARKER} ")));
         assert!(message.contains(
-            "domain=mirror.liveflowhub.com,www.mirror.liveflowhub.com"
+            "domain=acme-test.example.test,www.acme-test.example.test"
         ));
         assert!(message.contains("404"));
         assert!(!message.contains('\n'));

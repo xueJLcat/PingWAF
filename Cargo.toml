@@ -326,7 +326,7 @@ members = [
     "pingwaf-tunnel",
 ]
 [workspace.package]
-version = "0.33.9"
+version = "0.33.13"
 
 [workspace.dependencies]
 zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
@@ -341,7 +341,7 @@ base64 = "0.23.1"
 bytes = "1.12.1"
 bytesize = { version = "2.7.0", features = ["serde"] }
 bollard = "0.21.1"
-brotli = "8"
+brotli = "9"
 bstr = "1.13.1"
 dashmap = "6.2.1"
 cfg-if = "1.0.4"
@@ -359,7 +359,7 @@ derive_more = { version = "2.1.1", default-features = false, features = [
 diff = "0.1.13"
 dirs = "7.0.0"
 etcd-client = "0.21.0"
-fancy-regex = "0.19.1"
+fancy-regex = "0.20.2"
 flate2 = "1.1.10"
 futures = "0.3.34"
 futures-util = "0.3.34"
@@ -371,7 +371,7 @@ hmac = "0.13.0"
 # AES-256-GCM sealing of notification channel secrets at rest (secretbox).
 ring = "0.17"
 # Reads uploaded MaxMind-format mmdb files for login geolocation.
-maxminddb = "0.32"
+maxminddb = "0.33"
 # SMTP client for the notification system's e-mail channel. rustls keeps the
 # control plane free of OpenSSL, like every other TLS consumer in the tree.
 lettre = { version = "0.11.24", default-features = false, features = [
@@ -393,7 +393,7 @@ itoa = "1.0.18"
 # jsonwebtoken >= 10 ships no crypto backend by default and panics at the
 # first verification without one. aws-lc-rs is already in the tree via
 # rustls, so it costs no extra dependency.
-jsonwebtoken = { version = "11.0.0", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 local-ip-address = "0.6.13"
 memory-stats = { version = "1.2.0", features = ["always_use_statm"] }
 mime_guess = "2.0.5"
@@ -412,25 +412,25 @@ opentelemetry_sdk = { version = "0.33.0", features = [
     "trace",
 ], default-features = false }
 path-absolutize = "4.0.1"
-pingap-acme = { version = "0.33.9", path = "pingap-acme", default-features = false }
-pingap-cache = { version = "0.33.9", path = "pingap-cache" }
-pingap-certificate = { version = "0.33.9", path = "pingap-certificate", default-features = false }
-pingap-config = { version = "0.33.9", path = "pingap-config" }
-pingap-core = { version = "0.33.9", path = "pingap-core" }
-pingap-discovery = { version = "0.33.9", path = "pingap-discovery" }
-pingap-health = { version = "0.33.9", path = "pingap-health" }
-pingap-imageoptim = { version = "0.33.9", path = "pingap-imageoptim", default-features = false }
-pingap-location = { version = "0.33.9", path = "pingap-location" }
-pingap-logger = { version = "0.33.9", path = "pingap-logger" }
-pingap-otel = { version = "0.33.9", path = "pingap-otel" }
-pingap-performance = { version = "0.33.9", path = "pingap-performance", default-features = false }
-pingap-plugin = { version = "0.33.9", path = "pingap-plugin", default-features = false }
-pingap-proxy = { version = "0.33.9", path = "pingap-proxy", default-features = false }
-pingap-pyroscope = { version = "0.33.9", path = "pingap-pyroscope" }
-pingap-sentry = { version = "0.33.9", path = "pingap-sentry" }
-pingap-upstream = { version = "0.33.9", path = "pingap-upstream", default-features = false }
-pingap-util = { version = "0.33.9", path = "pingap-util" }
-pingap-webhook = { version = "0.33.9", path = "pingap-webhook" }
+pingap-acme = { version = "0.33.13", path = "pingap-acme", default-features = false }
+pingap-cache = { version = "0.33.13", path = "pingap-cache" }
+pingap-certificate = { version = "0.33.13", path = "pingap-certificate", default-features = false }
+pingap-config = { version = "0.33.13", path = "pingap-config" }
+pingap-core = { version = "0.33.13", path = "pingap-core" }
+pingap-discovery = { version = "0.33.13", path = "pingap-discovery" }
+pingap-health = { version = "0.33.13", path = "pingap-health" }
+pingap-imageoptim = { version = "0.33.13", path = "pingap-imageoptim", default-features = false }
+pingap-location = { version = "0.33.13", path = "pingap-location" }
+pingap-logger = { version = "0.33.13", path = "pingap-logger" }
+pingap-otel = { version = "0.33.13", path = "pingap-otel" }
+pingap-performance = { version = "0.33.13", path = "pingap-performance", default-features = false }
+pingap-plugin = { version = "0.33.13", path = "pingap-plugin", default-features = false }
+pingap-proxy = { version = "0.33.13", path = "pingap-proxy", default-features = false }
+pingap-pyroscope = { version = "0.33.13", path = "pingap-pyroscope" }
+pingap-sentry = { version = "0.33.13", path = "pingap-sentry" }
+pingap-upstream = { version = "0.33.13", path = "pingap-upstream", default-features = false }
+pingap-util = { version = "0.33.13", path = "pingap-util" }
+pingap-webhook = { version = "0.33.13", path = "pingap-webhook" }
 # The edge half of the tunnel (acceptor + loopback bridge) is always compiled
 # into the data plane; the connector client is the crate's `connector` feature,
 # which only the `pingwaf-tunnel` binary enables.
@@ -492,7 +492,7 @@ sha1 = "0.11.0"
 sha2 = { version = "0.11.0", default-features = false }
 strum = { version = "0.28.0", features = ["derive"] }
 substring = "1.4.5"
-sysinfo = { version = "0.39.6", features = [
+sysinfo = { version = "0.40.4", features = [
     "system",
     "disk",
 ], default-features = false }
@@ -512,7 +512,7 @@ tokio = { version = "=1.54.1", default-features = false, features = ["fs"] }
 # connect a loopback socket to a multiplexed tunnel stream.
 tokio-util = { version = "0.7.20", features = ["compat"] }
 toml = "1.1.6"
-hcl-rs = "0.19"
+hcl-rs = "0.20"
 kdl = "6.7.1"
 tonic = "0.14.6"
 tonic-health = "0.14.6"
@@ -603,6 +603,6 @@ pyroscope = { version = "2.1.1", features = ["backend-pprof-rs"] }
 rgb = { version = "0.8.52", features = ["bytemuck"] }
 syslog = "7.0.0"
 tokio-test = "0.4.5"
-tor-geoip = { version = "0.47.0", default-features = false, features = [
+tor-geoip = { version = "0.48.0", default-features = false, features = [
     "embedded-db",
 ] }

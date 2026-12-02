@@ -159,7 +159,7 @@ jobs:
 
       - name: Typos
         if: matrix.toolchain == 'stable' && always()
-        uses: crate-ci/typos@v1.51.1
+        uses: crate-ci/typos@v1.52.2
 
   # The alternative TLS backend gets the same clippy gate and the full test
   # suite, in its own job: `openssl` and `tls-rustls` are mutually exclusive
@@ -238,7 +238,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
-          node-version: 26.12.1
+          node-version: 26.13.1
           cache: npm
           cache-dependency-path: web/package-lock.json
 
@@ -421,14 +421,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # .codebuddy/ holds IDE-session data (plans, agent prompts, rules) and is
+      # .codebuddy/ holds IDE-session data; .agent-teams/ holds AgentTeams
+      # session state (rosters, mailboxes, host addresses, deployment commands);
+      # the top-level results/*.md|*.mjs are internal review notes. All are
       # local-only by design — see .gitignore and scripts/hooks/pre-commit.
-      # Fail loudly if it ever sneaks back into the index.
-      - name: Guard — .codebuddy must not be tracked
+      # Fail loudly if any sneaks back into the index.
+      - name: Guard — local-only trees must not be tracked
         run: |
-          if [ -n "$(git ls-files .codebuddy)" ]; then
-            echo "::error::.codebuddy/ is local-only and must never be committed:"
-            git ls-files .codebuddy
+          # `:(glob)` keeps `*` from crossing `/`: without it the pathspec
+          # would also match the nested benchmark summaries under
+          # results/<version>/, which are tracked on purpose.
+          tracked=$(git ls-files .codebuddy .agent-teams \
+            ':(glob)results/**/*.md' ':(glob)results/**/*.mjs' \
+            | grep -vE '/summary\.md$' || true)
+          if [ -n "$tracked" ]; then
+            echo "::error::local-only path(s) tracked (.codebuddy/, .agent-teams/, results/*.md|*.mjs):"
+            echo "$tracked"
             exit 1
           fi
 

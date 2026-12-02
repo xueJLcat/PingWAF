@@ -17,12 +17,20 @@ set -uo pipefail
 errors=0
 fail() { echo "pre-commit: $*" >&2; errors=$((errors + 1)); }
 
-# 1 ─ .codebuddy/ must never be staged ---------------------------------------
-staged_codebuddy=$(git diff --cached --name-only -- .codebuddy)
-if [ -n "$staged_codebuddy" ]; then
-  fail ".codebuddy/ is local-only and must not be committed. Unstage with:"
-  echo "  git restore --staged .codebuddy" >&2
-  printf '  staged: %s\n' "$staged_codebuddy" >&2
+# 1 ─ Local-only trees must never be staged ---------------------------------
+# .codebuddy/ holds IDE-session data; .agent-teams/ holds AgentTeams session
+# state (rosters, mailboxes, host addresses, deployment commands); the
+# top-level results/*.md|*.mjs files are internal review notes. None belongs in
+# a public repository.
+# `:(glob)` keeps `*` from crossing `/`, so the nested benchmark summaries
+# under results/<version>/ (tracked on purpose) do not trip the guard.
+staged_local=$(git diff --cached --name-only -- .codebuddy .agent-teams \
+  ':(glob)results/**/*.md' ':(glob)results/**/*.mjs' \
+  | grep -vE '/summary\.md$' || true)
+if [ -n "$staged_local" ]; then
+  fail "local-only path(s) staged (.codebuddy/, .agent-teams/, results/*.md|*.mjs). Unstage with:"
+  echo "  git restore --staged <path>" >&2
+  printf '  staged: %s\n' "$staged_local" >&2
 fi
 
 # 2 ─ High-signal secret patterns in staged additions ------------------------

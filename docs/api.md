@@ -5363,6 +5363,61 @@ edit.
 
 **Response (200):** the updated row, same shape as `GET`.
 
+### GET /settings/server-header
+
+The deployment-wide `Server` response header policy. Administrators only. It
+applies to every edge listener (HTTP and HTTPS) on every connected agent; the
+value rides in the rule bundle and in the site configuration, so an agent with
+zero sites still receives it. Managed snapshots also carry the policy outside
+the per-site bundles, including on nodes assigned only custom ports.
+
+Three modes:
+
+| Mode | Response |
+|------|----------|
+| `default` | `Server: pingwaf` (the historical identity stamp). |
+| `custom` | The configured `value`. |
+| `hidden` | No `Server` header at all. |
+
+**Response (200):**
+```json
+{
+  "mode": "default",
+  "value": ""
+}
+```
+
+The row is created on first read (no migration: it lives in
+`instance_settings` under `response.server_header`). An unparsable stored value
+degrades to `default`.
+
+### PUT /settings/server-header
+
+Set the global `Server` header policy. Administrators only. A successful write
+pushes fresh bundles to the agents immediately; the data plane reads the policy
+per response, so the new value applies to the next request on both listeners —
+no restart, no per-listener edit.
+
+**Request:**
+```json
+{
+  "mode": "custom",
+  "value": "edge-1"
+}
+```
+
+| Field | Rules |
+|-------|-------|
+| `mode` | `default`, `custom` or `hidden`; anything else is a `400`. |
+| `value` | Required only for `custom`: 1-256 bytes, valid HTTP header characters (a control character or a value that cannot be a header value is a `400`). Ignored otherwise. |
+
+`custom` values are applied after the response plugins, so neither the origin
+nor a plugin can override them; switching back to `default` restores
+`Server: pingwaf`, and `hidden` removes any value the origin sent. All three
+modes take effect on the next request.
+
+**Response (200):** the updated setting, same shape as `GET`.
+
 ### GET /settings/api-protection
 
 The 9080 listener's self-protection: its own access log, IP allowlist and

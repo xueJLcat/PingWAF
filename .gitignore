@@ -115,3 +115,17 @@ docs-internal/
 e2e/node_modules/
 e2e/test-results/
 e2e/artifacts/
+
+# ─── Local agent state & internal review notes ────────────────────────────────
+# AgentTeams session state (team rosters, mailboxes, task output) is local-only:
+# it carries host addresses, deployment commands and internal discussion, none of
+# which belongs in a public repository. The internal review/audit notes under
+# `results/` are the same kind of material; the versioned benchmark artefacts
+# under `results/<version>/` stay tracked because they carry the numbers quoted
+# in the reports.
+.agent-teams/
+# Any markdown note anywhere under results/ is internal unless it is the
+# per-case benchmark summary, which is tracked on purpose.
+results/**/*.md
+!results/**/summary.md
+results/**/*.mjs

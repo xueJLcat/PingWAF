@@ -2143,6 +2143,7 @@ rules = '[{"id":"zeros","direction":"request","operations":[{"type":"regex_repla
             rewrite_rules: Vec<proto::RewriteRule>,
         ) -> proto::SiteConfig {
             proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),

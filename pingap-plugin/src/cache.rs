@@ -1280,6 +1280,7 @@ mod tests {
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -1352,6 +1353,7 @@ purge_ip_list = ["127.0.0.1"]
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),

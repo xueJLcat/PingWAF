@@ -49,7 +49,8 @@ static CPU_SAMPLER: LazyLock<Mutex<System>> = LazyLock::new(|| {
         RefreshKind::nothing()
             .with_cpu(CpuRefreshKind::everything())
             .with_memory(MemoryRefreshKind::nothing().with_ram()),
-    );
+    )
+    .expect("sysinfo::System::new cannot fail on Linux");
     sys.refresh_cpu_specifics(CpuRefreshKind::everything());
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,

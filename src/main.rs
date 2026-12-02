@@ -649,7 +649,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let mut sys = System::new();
+    let mut sys =
+        System::new().expect("sysinfo::System::new cannot fail on Linux");
     sys.refresh_memory();
     pingap_cache::update_available_memory(sys.available_memory());
 

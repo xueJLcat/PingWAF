@@ -178,6 +178,7 @@ impl ManagedSiteConfig {
     pub fn from_sites(sites: Vec<ManagedSite>) -> Self {
         Self {
             listeners: Some(PanelListeners::for_sites(&sites)),
+            server_header: None,
             sites,
         }
     }

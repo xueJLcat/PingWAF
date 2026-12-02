@@ -119,6 +119,6 @@ body:
     attributes:
       label: Version and environment / 版本与环境
       description: Build under test and where it ran. / 被测构建与运行环境。
-      placeholder: "0.32.24 (00071b0b)，demo 47.242.20.155 + agent 47.88.23.193"
+      placeholder: "0.32.24 (00071b0b)，demo 192.0.2.10 + agent 192.0.2.11"
     validations:
       required: true

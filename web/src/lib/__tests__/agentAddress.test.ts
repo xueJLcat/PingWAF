@@ -15,7 +15,7 @@ describe('isPrivateAddress — IPv4', () => {
     ['127.200.1.1', true],
     ['169.254.10.5', true],
     ['0.0.0.0', true],
-    ['47.88.23.193', false],
+    ['203.0.113.7', false],
     ['8.8.8.8', false],
   ])('%s -> %s', (input, expected) => {
     expect(isPrivateAddress(input)).toBe(expected)
@@ -44,7 +44,7 @@ describe('isPrivateAddress — IPv4-mapped IPv6', () => {
     ['::ffff:10.0.0.5', true],
     ['::ffff:192.168.0.9', true],
     ['::ffff:127.0.0.1', true],
-    ['::ffff:47.88.23.193', false],
+    ['::ffff:203.0.113.7', false],
     ['::ffff:8.8.8.8', false],
   ])('%s -> %s', (input, expected) => {
     expect(isPrivateAddress(input)).toBe(expected)
@@ -77,7 +77,7 @@ describe('isPrivateAddress — invalid input', () => {
 describe('peerAddressHint', () => {
   it("returns 'private' when the self-reported address is a private one", () => {
     expect(
-      peerAddressHint({ ip_address: '172.17.24.30', peer_ip: '47.88.23.193' }),
+      peerAddressHint({ ip_address: '172.17.24.30', peer_ip: '203.0.113.7' }),
     ).toBe('private')
     expect(peerAddressHint({ ip_address: '::ffff:10.0.0.1', peer_ip: '8.8.8.8' })).toBe(
       'private',
@@ -86,7 +86,7 @@ describe('peerAddressHint', () => {
 
   it("returns 'mismatch' when both are present, differ, and the self-reported one is public", () => {
     expect(
-      peerAddressHint({ ip_address: '47.88.23.193', peer_ip: '51.10.0.8' }),
+      peerAddressHint({ ip_address: '203.0.113.7', peer_ip: '51.10.0.8' }),
     ).toBe('mismatch')
   })
 

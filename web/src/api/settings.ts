@@ -9,6 +9,8 @@ import type {
   UpdateGlobalCacheSettingsRequest,
   UpdateLogRetentionRequest,
   UpdateOriginSettingsRequest,
+  ServerHeaderSettings,
+  UpdateServerHeaderSettingsRequest,
 } from './types'
 
 /** The placeholder the server substitutes for `password` / `api_key`. */
@@ -74,6 +76,11 @@ export const settingsApi = {
 
   saveOrigin: (payload: UpdateOriginSettingsRequest) =>
     apiClient.put<OriginSettings>('/settings/origin', payload),
+
+  /** Deployment-wide response Server header policy. */
+  getServerHeader: () => apiClient.get<ServerHeaderSettings>('/settings/server-header'),
+  saveServerHeader: (payload: UpdateServerHeaderSettingsRequest) =>
+    apiClient.put<ServerHeaderSettings>('/settings/server-header', payload),
 }
 
 /** Drops `***` placeholders so a save never overwrites a real secret with a mask. */
@@ -110,6 +117,7 @@ export const settingsKeys = {
   logRetention: () => [...settingsKeys.all, 'log-retention'] as const,
   cache: () => [...settingsKeys.all, 'cache'] as const,
   origin: () => [...settingsKeys.all, 'origin'] as const,
+  serverHeader: () => [...settingsKeys.all, 'server-header'] as const,
 }
 
 export default settingsApi

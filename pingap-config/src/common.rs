@@ -1238,11 +1238,25 @@ impl LocationConf {
     }
 }
 
+/// Value advertised in the HTTP Server response header.
+/// A string replaces the header; false suppresses it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ServerHeader {
+    Value(String),
+    Disabled(bool),
+}
+
 /// Configuration for a server instance that handles incoming HTTP/HTTPS requests
 #[derive(Debug, Default, Deserialize, Clone, Serialize)]
 pub struct ServerConf {
     /// Address to listen on in format "host:port" or multiple addresses separated by commas
     pub addr: String,
+
+    /// HTTP Server response header. A string sets its value; false hides it.
+    /// Unset preserves the default pingwaf value.
+    #[serde(default)]
+    pub server_header: Option<ServerHeader>,
 
     /// Access log format string for request logging
     pub access_log: Option<String>,
@@ -1412,6 +1426,25 @@ impl ServerConf {
     /// 2. Check the locations are exists.
     /// 3. Parse access log layout success.
     fn validate_with_locations(&self, location_names: &[String]) -> Result<()> {
+        match &self.server_header {
+            Some(ServerHeader::Disabled(true)) => {
+                return Err(Error::Invalid {
+                    message: "server_header only accepts false when disabling the header".to_string(),
+                });
+            },
+            Some(ServerHeader::Value(value))
+                if value.bytes().any(|byte| {
+                    (byte < 0x20 && byte != b'\t') || byte == 0x7f
+                }) =>
+            {
+                return Err(Error::Invalid {
+                    message:
+                        "server_header contains an invalid HTTP header value"
+                            .to_string(),
+                });
+            },
+            _ => {},
+        }
         let mut v6_addrs = 0usize;
         let mut total = 0usize;
         // Every entry must parse, including an empty one: an empty `addr` is a
@@ -2322,7 +2355,8 @@ impl PingapConfig {
 #[cfg(test)]
 mod tests {
     use super::{
-        BasicConf, LocationConf, PluginCategory, ServerConf, UpstreamConf,
+        BasicConf, LocationConf, PluginCategory, ServerConf, ServerHeader,
+        UpstreamConf,
     };
     use super::{CATEGORY_BASIC, CATEGORY_UPSTREAM, convert_pingap_config};
     use super::{
@@ -2336,6 +2370,29 @@ mod tests {
     use serde::{Deserialize, Serialize};
     use std::str::FromStr;
     use std::time::Duration;
+
+    #[test]
+    fn server_header_accepts_a_value_and_false_only() {
+        let mut conf = ServerConf {
+            addr: "127.0.0.1:8080".to_string(),
+            ..Default::default()
+        };
+        // Unset keeps the default identity stamp.
+        assert!(conf.validate().is_ok());
+        // A plain value is accepted.
+        conf.server_header = Some(ServerHeader::Value("edge-1".to_string()));
+        assert!(conf.validate().is_ok());
+        // `false` hides the header; `true` is meaningless and rejected.
+        conf.server_header = Some(ServerHeader::Disabled(false));
+        assert!(conf.validate().is_ok());
+        conf.server_header = Some(ServerHeader::Disabled(true));
+        assert!(conf.validate().is_err());
+        // Control characters would be a response-splitting vector.
+        for bad in ["a\r\nb", "a\0b", "a\u{7f}b"] {
+            conf.server_header = Some(ServerHeader::Value(bad.to_string()));
+            assert!(conf.validate().is_err(), "must reject {bad:?}");
+        }
+    }
 
     #[test]
     fn test_plugin_step() {

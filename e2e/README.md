@@ -47,7 +47,7 @@ The native release workflow also runs browser tests against the packaged binary 
 ```bash
 cd e2e
 npm ci
-E2E_ADMIN_PASSWORD='...' E2E_ACME_DOMAIN=mirror.liveflowhub.com npm test
+E2E_ADMIN_PASSWORD='...' E2E_ACME_DOMAIN=mirror.e2e.test npm test
 ```
 
 `E2E_ADMIN_PASSWORD` is required and is never written to a config file. The

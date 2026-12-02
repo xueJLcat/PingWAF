@@ -8153,6 +8153,7 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -8222,6 +8223,7 @@ inspect_body = true"###,
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -8313,6 +8315,7 @@ inspect_body = true"###,
         _agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -8474,6 +8477,7 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -8536,6 +8540,7 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -8825,6 +8830,7 @@ inspect_body = true"###,
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -9124,6 +9130,7 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -9335,6 +9342,7 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -9709,6 +9717,7 @@ inspect_body = true"###,
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -9776,6 +9785,7 @@ inspect_body = true"###,
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -10241,6 +10251,7 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -10561,6 +10572,7 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -10847,6 +10859,7 @@ inspect_body = true"###,
             .1
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -11531,6 +11544,7 @@ inspect_body = true"###,
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
@@ -12966,6 +12980,7 @@ inspect_body = true"###,
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
                     name: "example".to_string(),

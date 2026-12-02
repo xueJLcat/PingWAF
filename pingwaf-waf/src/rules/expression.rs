@@ -778,9 +778,11 @@ impl EvalContext<'_> {
 }
 
 /// Resolved value of a field at evaluation time.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum FieldValue<'a> {
     Str(&'a str),
+    /// A value assembled for this evaluation (the joined `Cookie` jar).
+    StrOwned(String),
     Num(i64),
     Bool(bool),
     Ip(Option<IpAddr>),
@@ -813,7 +815,34 @@ fn resolve_field<'a>(field: &Field, ctx: &'a EvalContext) -> FieldValue<'a> {
         FieldKind::WafScoreXss => FieldValue::Num(ctx.waf_score_xss as i64),
         FieldKind::WafScoreRce => FieldValue::Num(ctx.waf_score_rce as i64),
         FieldKind::RequestHeader => {
-            match field.index.as_deref().and_then(|n| ctx.header(n)) {
+            let Some(name) = field.index.as_deref() else {
+                return FieldValue::Missing;
+            };
+            // Several `Cookie` fields are one jar (RFC 9113 §8.2.3): join them
+            // exactly the way the clearance-cookie reader does, so a rule
+            // written against `http.cookie` sees every field instead of only
+            // the first one. A single-field request stays byte-identical.
+            if name.eq_ignore_ascii_case("cookie") {
+                let mut joined: Option<String> = None;
+                for (_, value) in ctx
+                    .headers
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                {
+                    match joined.as_mut() {
+                        Some(buffer) => {
+                            buffer.push_str("; ");
+                            buffer.push_str(value);
+                        },
+                        None => joined = Some(value.clone()),
+                    }
+                }
+                return match joined {
+                    Some(joined) => FieldValue::StrOwned(joined),
+                    None => FieldValue::Missing,
+                };
+            }
+            match ctx.header(name) {
                 Some(v) => FieldValue::Str(v),
                 None => FieldValue::Missing,
             }
@@ -842,12 +871,12 @@ pub fn evaluate(expr: &Expression, ctx: &EvalContext) -> bool {
             value,
         } => {
             let fv = resolve_field(field, ctx);
-            apply_operator(fv, *operator, value)
+            apply_operator(&fv, *operator, value)
         },
     }
 }
 
-fn apply_operator(fv: FieldValue<'_>, op: Operator, value: &Value) -> bool {
+fn apply_operator(fv: &FieldValue<'_>, op: Operator, value: &Value) -> bool {
     // Missing fields satisfy only negated operators (Cloudflare semantics).
     if matches!(fv, FieldValue::Missing) {
         return op.is_negated();
@@ -855,6 +884,7 @@ fn apply_operator(fv: FieldValue<'_>, op: Operator, value: &Value) -> bool {
 
     // IP fields against CidrSet or single IP literal.
     if let FieldValue::Ip(Some(ip)) = fv {
+        let ip = *ip;
         let positive = match value {
             Value::CidrSet(nets) => nets.iter().any(|n| n.contains(&ip)),
             Value::Str(s) => match IpAddr::from_str(s) {
@@ -879,6 +909,7 @@ fn apply_operator(fv: FieldValue<'_>, op: Operator, value: &Value) -> bool {
 
     // Boolean fields.
     if let FieldValue::Bool(b) = fv {
+        let b = *b;
         let expected = match value {
             Value::Bool(e) => *e,
             Value::Str(s) => s.eq_ignore_ascii_case("true"),
@@ -890,6 +921,7 @@ fn apply_operator(fv: FieldValue<'_>, op: Operator, value: &Value) -> bool {
 
     // Numeric fields.
     if let FieldValue::Num(n) = fv {
+        let n = *n;
         match value {
             Value::Num(m) => {
                 let m = *m;
@@ -907,7 +939,7 @@ fn apply_operator(fv: FieldValue<'_>, op: Operator, value: &Value) -> bool {
             Value::Str(s) => {
                 if let Ok(m) = i64::from_str(s) {
                     return apply_operator(
-                        FieldValue::Num(n),
+                        &FieldValue::Num(n),
                         op,
                         &Value::Num(m),
                     );
@@ -925,7 +957,8 @@ fn apply_operator(fv: FieldValue<'_>, op: Operator, value: &Value) -> bool {
 
     // String fields.
     let raw = match fv {
-        FieldValue::Str(s) => s,
+        FieldValue::Str(s) => *s,
+        FieldValue::StrOwned(s) => s.as_str(),
         _ => return op.is_negated(),
     };
 
@@ -1134,6 +1167,41 @@ mod tests {
         let dense = vec!["http.host eq \"x\""; MAX_EXPRESSION_TOKENS / 3 + 1]
             .join(" or ");
         assert!(parse_expression(&dense).is_err());
+    }
+
+    /// Several `Cookie` fields are one jar: `http.cookie` must see every
+    /// field, not only the first one (issue #114).
+    #[test]
+    fn cookie_alias_reads_every_cookie_field() {
+        let mut split = TestCtx::new();
+        split.headers = vec![
+            ("cookie".into(), "theme=dark".into()),
+            ("cookie".into(), "session=SECRET-VALUE".into()),
+        ];
+        let ctx = split.ctx();
+        // The needle lives in the second field only.
+        let e = parse_expression(r#"http.cookie contains "session=""#).unwrap();
+        assert!(evaluate(&e, &ctx), "second Cookie field must be visible");
+        // The first field still matches.
+        let e = parse_expression(r#"http.cookie contains "theme=""#).unwrap();
+        assert!(evaluate(&e, &ctx), "first Cookie field must still match");
+
+        // A single field stays byte-identical: the join adds no separator.
+        let mut single = TestCtx::new();
+        single.headers = vec![("cookie".into(), "a=b".into())];
+        let ctx = single.ctx();
+        let e = parse_expression(r#"http.cookie eq "a=b""#).unwrap();
+        assert!(evaluate(&e, &ctx));
+        let e = parse_expression(r#"http.cookie eq "a=b; ""#).unwrap();
+        assert!(!evaluate(&e, &ctx), "no trailing separator for one field");
+
+        // The per-cookie path is unchanged.
+        let e =
+            parse_expression(r#"http.request.cookies["session"] eq "abc123""#)
+                .unwrap();
+        let base = TestCtx::new();
+        let ctx = base.ctx();
+        assert!(evaluate(&e, &ctx));
     }
 
     #[test]

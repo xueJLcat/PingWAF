@@ -2714,7 +2714,16 @@
       "apiProtectionTrustLastHop": "Trust the nearest proxy",
       "apiProtectionTrustLastHopHint": "Read the last header entry (nearest proxy) instead of the first, which the client can spoof.",
       "apiProtectionTrustedRanges": "Trusted proxy ranges",
-      "apiProtectionTrustedRangesHint": "One address or CIDR per line. An empty list trusts no peer."
+      "apiProtectionTrustedRangesHint": "One address or CIDR per line. An empty list trusts no peer.",
+      "serverHeader": "Response Server header",
+      "serverHeaderDescription": "Choose the Server response header used by every PingWAF edge listener.",
+      "serverHeaderDefault": "Default (pingwaf)",
+      "serverHeaderCustom": "Custom value",
+      "serverHeaderHidden": "Hide header",
+      "serverHeaderValue": "Server header value",
+      "serverHeaderValueHint": "1–256 characters. Do not include the header name.",
+      "serverHeaderScopeHint": "Applies globally to the HTTP and HTTPS listeners of every connected agent. Saving pushes the policy immediately and it applies to the next request — no agent restart is required.",
+      "serverHeaderSaved": "Server header setting saved"
     },
     "geo": {
       "title": "Geo Restrictions",

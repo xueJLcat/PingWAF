@@ -4325,14 +4325,14 @@ mod tests {
     /// `failed` with the real reason, without touching anything else.
     #[test]
     fn simulated_failure_event_fails_the_pending_certificate() {
-        let event = "acme_failed domain=mirror.liveflowhub.com,www.mirror.liveflowhub.com \
+        let event = "acme_failed domain=acme-test.example.test,www.acme-test.example.test \
                      reason=ACME instant error: API error: Invalid response from \
-                     http://mirror.liveflowhub.com/.well-known/acme-challenge/abc: 404 \
+                     http://acme-test.example.test/.well-known/acme-challenge/abc: 404 \
                      (urn:ietf:params:acme:error:unauthorized)";
         let failure = parse_acme_failure(event).expect("D03 event must parse");
         assert_eq!(
             failure.domains,
-            vec!["mirror.liveflowhub.com", "www.mirror.liveflowhub.com"]
+            vec!["acme-test.example.test", "www.acme-test.example.test"]
         );
         assert!(failure.reason.contains("404"), "{}", failure.reason);
 

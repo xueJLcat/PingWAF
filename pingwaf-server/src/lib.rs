@@ -176,6 +176,13 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
 
     // ── 3b. Pin the JWT secret for the life of the instance ────────────────
     resolve_jwt_secret(&db, &mut config).await?;
+
+    // The tunnel session-token key is derived from the JWT secret, so it must
+    // be initialised *after* `resolve_jwt_secret` replaced a public placeholder
+    // with the persisted random secret. Deriving it before that point pinned
+    // the signing key to the placeholder published in this repository: the
+    // public half travels in every rule bundle, which made the private half
+    // computable by anyone who knew a tunnel id.
     crate::tunnel_token::init(&config.jwt_secret);
 
     // ── 4. Seed default admin ────────────────────────────────────────────────
@@ -978,5 +985,31 @@ async fn serve_http(
         )
         .with_graceful_shutdown(shutdown_wait())
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The tunnel session-token key is derived from the JWT secret, and the
+    /// public half travels in every rule bundle. Deriving it before
+    /// `resolve_jwt_secret` replaced the public placeholder pinned the signing
+    /// key to a value published in this repository — the private half was then
+    /// computable by anyone who knew a tunnel id. This asserts the ordering at
+    /// the source level: `resolve_jwt_secret` must run first.
+    #[test]
+    fn the_tunnel_key_is_derived_from_the_resolved_secret() {
+        let source = include_str!("lib.rs");
+        let resolve = source
+            .find("resolve_jwt_secret(&db, &mut config).await?")
+            .expect("resolve_jwt_secret is called");
+        let init = source
+            .find("crate::tunnel_token::init(&config.jwt_secret)")
+            .expect("the tunnel signer is initialised");
+        assert!(
+            resolve < init,
+            "the tunnel signer must be initialised after the JWT secret is \
+             resolved, or a deployment on the public placeholder signs tokens \
+             with a key anyone can derive"
+        );
     }
 }

@@ -159,7 +159,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
-          node-version: 26.12.1
+          node-version: 26.13.1
           cache: npm
           cache-dependency-path: web/package-lock.json
 
@@ -235,7 +235,7 @@ jobs:
             nasm
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.98.1
+        uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: ${{ matrix.target }}
 
@@ -370,7 +370,7 @@ jobs:
       # consumers can verify with
       # `gh attestation verify pingwaf-linux-amd64.tar.gz --repo <repo>`.
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             pingwaf-${{ matrix.plat }}-${{ matrix.arch }}.tar.xz

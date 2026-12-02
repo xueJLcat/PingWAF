@@ -1440,7 +1440,7 @@ log_compress_time_point_hour = 2
 log_level = "INFO"
 name = "charts"
 upstream_keepalive_pool_size = 16
-webhook = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=6f2aaf3c-6642-49c1-a1c9-616fb60ad0f3"
+webhook = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=00000000-0000-4000-8000-000000000000"
 webhook_notifications = [
     "upstream_status",
     "lets_encrypt",
@@ -1527,7 +1527,7 @@ remark = "通用的响应头"
 set_headers = ["X-Server:$hostname"]
 
 [plugins.customAdmin]
-authorizations = ["dHJlZXhpZTpwd2Q0dHJlZXhpZQ=="]
+authorizations = ["YWRtaW46ZXhhbXBsZS1wYXNzd29yZA=="]
 category = "admin"
 ip_fail_limit = 0
 max_age = "30d"

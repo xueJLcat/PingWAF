@@ -129,6 +129,7 @@ const SETTINGS_NAV = [
   { id: 'api-protection', labelKey: 'pages.settings.apiProtection' },
   { id: 'cache', labelKey: 'pages.settings.cache' },
   { id: 'origin-tls', labelKey: 'pages.settings.originTls' },
+  { id: 'server-header', labelKey: 'pages.settings.serverHeader' },
   { id: 'ai-assistant', labelKey: 'pages.settings.aiAssistant' },
   { id: 'mcp', labelKey: 'pages.settings.mcp' },
   { id: 'asn-data', labelKey: 'nav.asnData' },
@@ -145,6 +146,7 @@ const ADMIN_ONLY_NAV_IDS = new Set([
   'api-protection',
   'cache',
   'origin-tls',
+  'server-header',
   'ai-assistant',
   'asn-data',
   'elasticsearch',
@@ -202,6 +204,9 @@ export function SettingsPage() {
           </section>
           <section id="origin-tls" className="scroll-mt-6">
             {isAdmin && <OriginTlsCard canWrite={canWrite} />}
+          </section>
+          <section id="server-header" className="scroll-mt-6">
+            {isAdmin && <ServerHeaderCard canWrite={canWrite} />}
           </section>
           <section id="ai-assistant" className="scroll-mt-6">
             {isAdmin && <AiAssistantCard canWrite={canWrite} />}
@@ -2240,6 +2245,57 @@ function OriginTlsCard({ canWrite }: { canWrite: boolean }) {
   )
 }
 
+function ServerHeaderCard({ canWrite }: { canWrite: boolean }) {
+  const { t } = useTranslation()
+  const toast = useToast()
+  const queryClient = useQueryClient()
+  const settings = useQuery({ queryKey: settingsKeys.serverHeader(), queryFn: () => settingsApi.getServerHeader() })
+  const [mode, setMode] = useState<'default' | 'custom' | 'hidden'>('default')
+  const [value, setValue] = useState('')
+  const [dirty, setDirty] = useState(false)
+  const [loaded, setLoaded] = useState<typeof settings.data | null>(null)
+  useRegisterUnsaved(dirty)
+  if (settings.data && settings.data !== loaded) {
+    setLoaded(settings.data)
+    setMode(settings.data.mode)
+    setValue(settings.data.value)
+    setDirty(false)
+  }
+  const save = useMutation({
+    mutationFn: () => settingsApi.saveServerHeader({ mode, value }),
+    onSuccess: (row) => {
+      queryClient.setQueryData(settingsKeys.serverHeader(), row)
+      setLoaded(row); setMode(row.mode); setValue(row.value); setDirty(false)
+      toast.success(t('pages.settings.serverHeaderSaved'))
+    },
+    onError: (error) => toast.error(errorMessage(error)),
+  })
+  return (
+    <Card>
+      <CardHeader title={t('pages.settings.serverHeader')} description={t('pages.settings.serverHeaderDescription')} />
+      <CardBody className="flex flex-col gap-4">
+        {settings.isError && !settings.data ? (
+          <ErrorState variant="inline" error={settings.error} onRetry={() => settings.refetch()} retrying={settings.isFetching} />
+        ) : !settings.data ? (
+          <SkeletonRows rows={2} columns={1} />
+        ) : (
+          <>
+            <div className="grid gap-3 sm:grid-cols-3">
+              {([['default', t('pages.settings.serverHeaderDefault')], ['custom', t('pages.settings.serverHeaderCustom')], ['hidden', t('pages.settings.serverHeaderHidden')]] as const).map(([option, label]) => (
+                <button key={option} type="button" disabled={!canWrite || save.isPending} onClick={() => { setMode(option); setDirty(true) }} className={cn('rounded-lg border px-3 py-3 text-sm text-left transition-colors', mode === option ? 'border-brand bg-brand-soft text-fg-brand-strong' : 'border-line text-fg-subtle hover:border-fill')}>
+                  <span className="font-medium">{label}</span>
+                </button>
+              ))}
+            </div>
+            {mode === 'custom' && <Input label={t('pages.settings.serverHeaderValue')} value={value} disabled={!canWrite || save.isPending} maxLength={256} onChange={(e) => { setValue(e.target.value); setDirty(true) }} hint={t('pages.settings.serverHeaderValueHint')} />}
+            <p className="text-xs leading-relaxed text-fg-subtle">{t('pages.settings.serverHeaderScopeHint')}</p>
+            <div className="flex justify-end"><Button onClick={() => save.mutate()} disabled={!canWrite || save.isPending || !dirty || (mode === 'custom' && !value.trim())} loading={save.isPending}>{t('common.save')}</Button></div>
+          </>
+        )}
+      </CardBody>
+    </Card>
+  )
+}
 /* ── API protection (control plane listener) ────────────────────────── */
 
 interface ApiProtectionDraft {

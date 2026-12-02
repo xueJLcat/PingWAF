@@ -1269,6 +1269,7 @@ mod tests {
             issued_at: None,
             payload: Some(Payload::UpdateSite(UpdateSiteCommand {
                 site_config: Some(SiteConfig {
+                    server_header: None,
                     config_hash: hash.to_string(),
                     ..Default::default()
                 }),

@@ -144,6 +144,7 @@ mod m20240101_000109_agent_acme_issuer;
 mod m20240101_000110_certificate_issuer_agent;
 mod m20240101_000111_site_image_optimization;
 mod m20240101_000112_rate_limit_response_counting;
+mod m20240101_000113_rewrite_condition_expr_not_null;
 
 use sea_orm_migration::prelude::*;
 
@@ -286,6 +287,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20240101_000112_directory_versions::Migration),
             Box::new(m20240101_000112_rate_limit_response_counting::Migration),
             Box::new(m20240101_000113_page_integrity::Migration),
+            Box::new(
+                m20240101_000113_rewrite_condition_expr_not_null::Migration,
+            ),
             Box::new(m20240101_000114_protection_reports::Migration),
             Box::new(m20240101_000115_dynamic_pages::Migration),
             Box::new(m20240101_000116_dynamic_review::Migration),
@@ -305,7 +309,7 @@ mod tests {
     #[test]
     fn migrations_are_ordered_and_unique() {
         let migrations = Migrator::migrations();
-        assert_eq!(migrations.len(), 130);
+        assert_eq!(migrations.len(), 131);
         let names: Vec<String> =
             migrations.iter().map(|m| m.name().to_owned()).collect();
         let mut sorted = names.clone();

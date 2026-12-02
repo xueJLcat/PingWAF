@@ -225,12 +225,10 @@ fn create_token_with_type(
 }
 
 fn sign_claims(claims: &Claims, secret: &str) -> Result<String, JwtError> {
-    encode(
-        &Header::new(Algorithm::HS256),
-        claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .map_err(|err| JwtError::Signing(err.to_string()))
+    let key = EncodingKey::from_secret(secret.as_bytes())
+        .map_err(|err| JwtError::Signing(err.to_string()))?;
+    encode(&Header::new(Algorithm::HS256), claims, &key)
+        .map_err(|err| JwtError::Signing(err.to_string()))
 }
 
 /// Verifies the signature, issuer and expiry of `token`.
@@ -240,11 +238,8 @@ pub fn verify_token(token: &str, secret: &str) -> Result<Claims, JwtError> {
     // PingWAF tokens carry no `aud` claim.
     validation.validate_aud = false;
     validation.leeway = 30;
-    let data = decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    )?;
+    let key = DecodingKey::from_secret(secret.as_bytes())?;
+    let data = decode::<Claims>(token, &key, &validation)?;
     Ok(data.claims)
 }
 

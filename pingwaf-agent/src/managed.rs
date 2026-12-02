@@ -43,6 +43,7 @@ pub struct Candidate {
     endpoints: Vec<pingwaf_proto::PanelEndpoint>,
     pub unmatched_pages: Vec<pingwaf_proto::CustomErrorPage>,
     pub policy_revision: i64,
+    server_header: Option<pingwaf_proto::ServerHeaderConfig>,
     sites: HashMap<Uuid, ManagedSite>,
     routes: HashMap<Listener, HashMap<String, Uuid>>,
 }
@@ -97,6 +98,7 @@ impl Candidate {
             bundle.site_policies = policies;
         }
         pingwaf_proto::SiteConfig {
+            server_header: self.server_header.clone(),
             sites: rows.into_iter().map(|(site, _)| site).collect(),
             ..Default::default()
         }
@@ -105,7 +107,7 @@ impl Candidate {
     /// Compare decoded policy, not protobuf bytes or legacy fingerprints.
     #[cfg(target_os = "linux")]
     fn same_policy(&self, other: &Self) -> bool {
-        self.sites == other.sites && self.endpoints == other.endpoints && self.unmatched_pages == other.unmatched_pages && self.policy_revision == other.policy_revision
+        self.server_header == other.server_header && self.sites == other.sites && self.endpoints == other.endpoints && self.unmatched_pages == other.unmatched_pages && self.policy_revision == other.policy_revision
     }
 
     #[cfg(target_os = "linux")]
@@ -186,6 +188,7 @@ impl Candidate {
                                 ))
                             },
                         ),
+                        server_header: cache::server_header_policy(bundle.server_header.as_ref()),
                         origin_verify_cert: bundle.origin_verify_cert,
                         log_settings: bundle.log_settings.as_ref().map(
                             |config| {
@@ -371,6 +374,7 @@ fn index(
         endpoints,
         unmatched_pages: manifest.unmatched_pages,
         policy_revision: manifest.policy_revision,
+        server_header: data.server_header,
         sites: HashMap::new(),
         routes: HashMap::new(),
     };
@@ -554,6 +558,29 @@ mod tests {
         };
         seal(&mut snapshot);
         snapshot
+    }
+
+    #[test]
+    fn empty_managed_snapshot_applies_and_resets_global_server_header() {
+        let session = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let mut receiver = Receiver::default();
+        receiver.set_session(Some(session));
+        let dir = tempfile::tempdir().unwrap();
+        let cache = RuleCache::new(dir.path().to_path_buf(), "test".into()).unwrap();
+        for (index, mode) in ["hidden", "default"].into_iter().enumerate() {
+            let mut snapshot = snapshot(session, epoch, index as i64 + 1, vec![]);
+            let mut config = ManagedSiteConfig::decode(snapshot.config.as_slice()).unwrap();
+            config.server_header = Some(pingwaf_proto::ServerHeaderConfig {
+                mode: mode.to_owned(),
+                value: String::new(),
+            });
+            snapshot.config = config.encode_to_vec();
+            seal(&mut snapshot);
+            let candidate = receiver.receive(snapshot).unwrap().unwrap();
+            cache.update_from_site_config(&candidate.default_config()).unwrap();
+            assert_eq!(cache.server_header(), (mode == "hidden").then_some(cache::ServerHeaderPolicy::Hidden));
+        }
     }
 
     #[test]

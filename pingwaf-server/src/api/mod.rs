@@ -43,6 +43,7 @@ pub mod rate_limiting;
 pub mod rewrite;
 pub mod rules;
 pub mod self_protection;
+pub mod server_header_settings;
 pub mod settings;
 pub mod site_basic_auth;
 pub mod site_failover;
@@ -226,6 +227,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(defense::routes())
         .merge(cache_settings::routes())
         .merge(origin_settings::routes())
+        .merge(server_header_settings::routes())
         .merge(api_protection::routes())
         .merge(ai::routes())
         .merge(mcp::routes())

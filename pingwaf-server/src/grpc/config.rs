@@ -17,9 +17,9 @@ use pingwaf_proto::control_plane::{
     GlobalCacheSettings, HealthCheckConfig, IpAccessRule, LogSettings,
     OidcAccessRule, OidcConfig, OidcHeaderClaim, PathException, PathMatchType,
     RateLimitRule, ResponseReplaceConfig, ResponseReplaceRule,
-    RewriteOperation, RewriteRule, RouteConfig, RuleBundle, RuleOverride, Site,
-    SiteCacheSettings, SiteConfig, SitePolicy, SslConfig, UpstreamConfig,
-    UpstreamPeer, WafConfig, WafRule,
+    RewriteOperation, RewriteRule, RouteConfig, RuleBundle, RuleOverride,
+    ServerHeaderConfig, Site, SiteCacheSettings, SiteConfig, SitePolicy,
+    SslConfig, UpstreamConfig, UpstreamPeer, WafConfig, WafRule,
 };
 use prost::Message;
 use prost_types::Timestamp;
@@ -1722,7 +1722,7 @@ fn rewrite_rule_to_proto(row: &rewrite_rules::Model) -> RewriteRule {
     RewriteRule {
         id: row.id.to_string(),
         name: row.name.clone(),
-        match_expression: row.condition_expr.clone().unwrap_or_default(),
+        match_expression: row.condition_expr.clone(),
         direction: if row.direction == "response" { 1 } else { 0 },
         operations: parse_operations(&row.operations),
         enabled: row.enabled,
@@ -1792,6 +1792,7 @@ pub async fn build_rule_bundle(
     visible_sites: &[Uuid],
 ) -> Result<RuleBundle, sea_orm::DbErr> {
     let settings = BundleSettings {
+        server_header: crate::api::server_header_settings::read_policy(db).await?,
         cache: crate::api::cache_settings::load(db).await.ok(),
         origin: crate::api::origin_settings::load(db).await.ok(),
         log: crate::api::log_retention::load(db).await.ok(),
@@ -1801,6 +1802,7 @@ pub async fn build_rule_bundle(
 }
 
 struct BundleSettings {
+    server_header: ServerHeaderConfig,
     tunnels: (Vec<pingwaf_proto::TunnelConfig>, pingwaf_proto::TunnelSettings),
     cache: Option<crate::models::cache_settings::Model>,
     origin: Option<crate::models::origin_settings::Model>,
@@ -1891,6 +1893,7 @@ async fn build_rule_bundle_with_settings(
     // Deployment-wide access-log filtering. A read failure leaves the field
     // unset, which the agent reads as "never skip logging" (fail-open), the
     // same degradation an old server without the field produces.
+    let server_header = Some(settings.server_header.clone());
     let log_settings = settings.log.as_ref().map(|row| LogSettings {
         skip_static_access_logs: Some(row.skip_static_access_logs),
         static_suffixes: row.static_suffixes.clone(),
@@ -1995,6 +1998,7 @@ async fn build_rule_bundle_with_settings(
         path_exceptions: path_exceptions_to_proto(&path_exceptions),
         tunnels,
         tunnel_settings: Some(tunnel_settings),
+        server_header,
     };
 
     bundle.config_hash = fingerprint(&bundle);
@@ -2233,6 +2237,7 @@ async fn assemble_site_config(
                 sites: Vec::new(),
                 updated_at: to_timestamp(Utc.timestamp_opt(0, 0).unwrap()),
                 config_hash: String::new(),
+                server_header: Some(crate::api::server_header_settings::read_policy(db).await?),
             };
             config.config_hash = fingerprint(&config);
             return Ok(config);
@@ -2258,6 +2263,7 @@ async fn assemble_site_config(
         sites,
         updated_at: to_timestamp(updated_at),
         config_hash: String::new(),
+        server_header: Some(crate::api::server_header_settings::read_policy(db).await?),
     };
     config.config_hash = fingerprint(&config);
     if for_history {
@@ -2339,10 +2345,12 @@ pub(super) async fn assemble_managed_config(
         IngressProtocol, ManagedSite, ManagedSiteConfig, SiteIngress,
     };
 
+    let server_header = crate::api::server_header_settings::read_policy(db).await?;
     if rows.is_empty() {
-        return Ok(ManagedSiteConfig::default());
+        return Ok(ManagedSiteConfig { server_header: Some(server_header), ..Default::default() });
     }
     let settings = BundleSettings {
+        server_header: server_header.clone(),
         cache: Some(crate::api::cache_settings::read_or_default(db).await?),
         origin: Some(crate::api::origin_settings::read_or_default(db).await?),
         log: Some(crate::api::log_retention::read_or_default(db).await?),
@@ -2408,7 +2416,7 @@ pub(super) async fn assemble_managed_config(
         ));
         sites.push(envelope);
     }
-    Ok(ManagedSiteConfig { sites, listeners: None })
+    Ok(ManagedSiteConfig { sites, listeners: None, server_header: Some(server_header) })
 }
 
 #[cfg(test)]

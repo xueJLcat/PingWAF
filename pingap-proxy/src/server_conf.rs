@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use pingap_config::PingapConfig;
+use pingap_config::{PingapConfig, ServerHeader};
 use pingora::protocols::l4::ext::TcpKeepalive;
 use std::fmt;
 use std::time::Duration;
@@ -53,6 +53,10 @@ pub struct ServerConf {
     // Comma-separated list of IP:port combinations where the server will listen
     // Example: "127.0.0.1:3000,127.0.0.1:3001"
     pub addr: String,
+
+    // None preserves the default, Some(Some(value)) sets a value, and
+    // Some(None) hides it.
+    pub server_header: Option<Option<String>>,
 
     // Access log configuration string. Supports formats like "combined", "tiny", etc.
     // None means access logging is disabled
@@ -347,6 +351,12 @@ pub fn parse_from_conf(conf: PingapConfig) -> Vec<ServerConf> {
             tls_min_version: item.tls_min_version.clone(),
             tls_max_version: item.tls_max_version.clone(),
             addr: item.addr,
+            server_header: item.server_header.as_ref().map(|setting| {
+                match setting {
+                    ServerHeader::Value(value) => Some(value.clone()),
+                    ServerHeader::Disabled(_) => None,
+                }
+            }),
             access_log: item.access_log,
             locations: item.locations.unwrap_or_default(),
             threads: item.threads,

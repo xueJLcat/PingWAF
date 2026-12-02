@@ -41,7 +41,7 @@ use crate::upstreams::{new_upstream_provider, try_init_upstreams};
 use pingap_acme::new_lets_encrypt_service;
 use pingap_config::{
     BasicConf, CertificateConf, LocationConf, PingapConfig, PingapTomlConfig,
-    PluginConf, ServerConf as PingapServerConf, UpstreamConf,
+    PluginConf, ServerConf as PingapServerConf, ServerHeader, UpstreamConf,
     normalize_dns_provider,
 };
 use pingap_core::BackgroundTaskService;
@@ -54,7 +54,7 @@ use pingora::server::configuration::Opt;
 use pingora::services::background::background_service;
 use pingwaf_agent::cache::{
     CachedRules, CustomErrorPage, HealthCheckConfig, OidcConfig,
-    ResponseReplaceConfig, RuleCache, SslConfig,
+    ResponseReplaceConfig, RuleCache, ServerHeaderPolicy, SslConfig,
 };
 use pingwaf_agent::config::AgentConfig;
 #[cfg(not(feature = "edge"))]
@@ -1053,7 +1053,9 @@ async fn start_tunnel_listener(
 /// The host name makes `openssl s_client` output explain what the listener is.
 fn tunnel_certificate_names() -> Vec<String> {
     let mut names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
-    if let Some(host) = sysinfo::System::host_name()
+    // sysinfo 0.40 returns a Result here; a host without a readable name just
+    // keeps the two loopback names.
+    if let Ok(host) = sysinfo::System::host_name()
         && !host.trim().is_empty()
     {
         names.push(host);
@@ -1742,10 +1744,18 @@ fn convert_proxy_config_with_handler(
     // Handler identities only. The panel manifest owns the actual bind addresses.
     let public_http_addr = String::from("0.0.0.0:80");
     let public_https_addr = String::from("0.0.0.0:443");
+    let server_header = match &cached.server_header {
+        Some(ServerHeaderPolicy::Custom(value)) => {
+            Some(ServerHeader::Value(value.clone()))
+        },
+        Some(ServerHeaderPolicy::Hidden) => Some(ServerHeader::Disabled(false)),
+        None => None,
+    };
     let mut servers: HashMap<String, PingapServerConf> = HashMap::new();
     servers.insert(
         "pingwaf".to_string(),
         PingapServerConf {
+            server_header: server_header.clone(),
             ipv6_only: all_addrs_ipv6(&public_http_addr).then_some(false),
             addr: public_http_addr,
             locations: Some(location_names.clone()),
@@ -1756,6 +1766,7 @@ fn convert_proxy_config_with_handler(
     servers.insert(
         "pingwaf_tls".to_string(),
         PingapServerConf {
+            server_header,
             ipv6_only: all_addrs_ipv6(&public_https_addr).then_some(false),
             addr: public_https_addr,
             locations: Some(location_names),
@@ -1790,6 +1801,21 @@ fn convert_proxy_config_with_handler(
     )
 }
 
+
+/// The Server header policy as the proxy's runtime provider expects it.
+///
+/// Always authoritative: `default` is spelled out as the identity stamp rather
+/// than "no opinion", because the listener's static value is the one captured
+/// at startup and would otherwise win after switching back to `default`.
+fn server_header_policy_for_provider(
+    policy: Option<ServerHeaderPolicy>,
+) -> Option<String> {
+    match policy {
+        Some(ServerHeaderPolicy::Custom(value)) => Some(value),
+        Some(ServerHeaderPolicy::Hidden) => None,
+        None => Some(pingap_proxy::DEFAULT_SERVER_HEADER.to_string()),
+    }
+}
 
 fn site_certificate_conf(
     ssl: &SslConfig,
@@ -2033,6 +2059,17 @@ async fn start_legacy_data_plane(
     rule_cache: Arc<RuleCache>,
     _host: IngressHost,
 ) -> anyhow::Result<()> {
+    // The deployment-wide Server header is a listener-level setting, but the
+    // control plane can change it at any time. The proxy consults this
+    // provider per response, so a bundle update applies on the next request
+    // instead of waiting for a data-plane restart.
+    let header_cache = Arc::clone(&rule_cache);
+    pingap_proxy::set_server_header_provider(std::sync::Arc::new(move || {
+        Some(server_header_policy_for_provider(
+            header_cache.server_header(),
+        ))
+    }));
+
     let (config, initial_hash, initial_key) = loop {
         // On a warm start the disk snapshot may arrive before the control plane.
         // Initialize from the first accepted projection so its application can
@@ -4838,6 +4875,71 @@ mod tests {
             respect_origin_headers: true,
             stale_while_revalidate_seconds: 0,
             enabled,
+        }
+    }
+
+    /// The global Server header policy reaches both generated listeners, and
+    /// the three modes map onto the config's tri-state.
+    /// The runtime provider must spell `default` out as the identity stamp:
+    /// returning "no opinion" would let the value captured at startup win
+    /// after switching back from custom.
+    #[test]
+    fn server_header_provider_policy_is_authoritative() {
+        assert_eq!(
+            Some(pingap_proxy::DEFAULT_SERVER_HEADER.to_string()),
+            server_header_policy_for_provider(None)
+        );
+        assert_eq!(
+            Some("edge-1".to_string()),
+            server_header_policy_for_provider(Some(
+                ServerHeaderPolicy::Custom("edge-1".to_string())
+            ))
+        );
+        assert_eq!(
+            None,
+            server_header_policy_for_provider(Some(ServerHeaderPolicy::Hidden))
+        );
+    }
+
+    #[test]
+    fn server_header_policy_reaches_both_listeners() {
+        let build = |policy: Option<ServerHeaderPolicy>| {
+            let mut site = site_rules("site1", "a.example.com");
+            let mut default_pool = pool("pool1", vec![peer("10.0.0.1:8080")]);
+            default_pool.is_default = true;
+            site.upstreams = vec![default_pool];
+            let mut cached = one_site_cache(site);
+            cached.server_header = policy;
+            cached_rules_to_pingap_config(&cached, Path::new("/tmp/cache"))
+                .expect("config should build")
+        };
+
+        let config =
+            build(Some(ServerHeaderPolicy::Custom("edge-1".to_string())));
+        for name in ["pingwaf", "pingwaf_tls"] {
+            let server = config.servers.get(name).expect("listener");
+            assert_eq!(
+                Some(ServerHeader::Value("edge-1".to_string())),
+                server.server_header,
+                "listener {name}"
+            );
+        }
+
+        let config = build(Some(ServerHeaderPolicy::Hidden));
+        for name in ["pingwaf", "pingwaf_tls"] {
+            let server = config.servers.get(name).expect("listener");
+            assert_eq!(
+                Some(ServerHeader::Disabled(false)),
+                server.server_header,
+                "listener {name}"
+            );
+        }
+
+        // Unset keeps the historical `server: pingwaf` stamp.
+        let config = build(None);
+        for name in ["pingwaf", "pingwaf_tls"] {
+            let server = config.servers.get(name).expect("listener");
+            assert_eq!(None, server.server_header, "listener {name}");
         }
     }
 

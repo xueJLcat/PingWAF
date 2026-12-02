@@ -29,6 +29,90 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+## [PingWAF 0.33.13] — 2026-12-01
+
+### Fixed
+
+- **The global `Server` header setting now applies without a restart.** It is a
+  listener-level value, and a running data plane used to keep the value it
+  booted with (verified on a 0.33.12 deployment: a custom value appeared only
+  after the data plane restarted). The proxy now consults a runtime provider
+  registered by the data plane, which reads the agent's rule cache per
+  response, so `default` / `custom` / `hidden` apply to the next request on
+  both the HTTP and the HTTPS listener. The plain pingap mode keeps using the
+  per-listener configuration value.
+
+## [PingWAF 0.33.12] — 2026-12-01
+
+### Added
+
+- **Global `Server` response header setting** (PR #129, contributed by
+  @spradeep). A deployment-wide setting under **Settings → Response Server
+  header** chooses what every edge listener advertises: the default `pingwaf`,
+  a custom value, or no header at all. It is stored in `instance_settings` (no
+  migration), shipped in the rule bundle and in the site config (so an agent
+  with zero sites still receives it), and applied after the response plugins on
+  both the HTTP and the HTTPS listener. A custom value is validated (1-256
+  bytes, valid header characters; `true` is rejected, only `false` hides) and
+  the config layer additionally rejects control characters. Unset keeps the
+  historical `Server: pingwaf`.
+
+## [PingWAF 0.33.11] — 2026-12-01
+
+### Fixed
+
+- **`http.cookie` in a rule expression now sees every `Cookie` field.** HTTP
+  allows a client to split its cookie jar over several `Cookie` headers (HTTP/2
+  gateways do it routinely); the evaluator read only the first one, so a rule
+  written against the console's `http.cookie` alias silently under-matched and
+  could be evaded (issue #114). The alias now joins every field with `"; "`,
+  the separator RFC 9113 §8.2.3 tells recipients to assume, leaving a
+  single-field request byte-identical; `http.request.cookies["name"]` is
+  unchanged.
+
+### Changed
+
+- Dependency updates from the cleared Dependabot backlog: jsonwebtoken 12
+  (fallible key constructors), sysinfo 0.40 (fallible `System`/`Disks`
+  constructors), brotli 9, argon2 0.6, maxminddb 0.33, fancy-regex 0.20,
+  tor-geoip 0.48, hcl-rs 0.20, nix 0.31.4, the npm minor/patch group and the
+  GitHub-action bumps. The release toolchain and the Docker images move to
+  Rust 1.100.0 / Node 26.13.1 in lockstep.
+
+## [PingWAF 0.33.10] — 2026-11-30
+
+### Fixed
+
+- **Editing a rewrite rule with no condition crashed the console.** The create
+  handler stored an empty condition as `NULL`, the list API returned
+  `"condition_expr": null`, and the editor seeded its form during render and
+  called `.trim()` on it — `Cannot read properties of null (reading 'trim')`
+  took the whole page down (issue #117). The column is now `NOT NULL` with `''`
+  for "always" (migration 000113 backfills existing rows), the API always
+  returns a string, and the console's expression parser accepts nullish input
+  as defence in depth.
+
+### Security
+
+- **The tunnel session-token signing key was derived from the JWT secret before
+  a public placeholder was replaced.** On a deployment that left
+  `PINGWAF_JWT_SECRET` at the compose default (`change-me-in-production`), the
+  signer was pinned to the placeholder-derived key for the life of the process,
+  while its public half ships in every rule bundle — anyone who knew a tunnel
+  id could compute the private half and mint session tokens. The signer is now
+  initialised after `resolve_jwt_secret`, so it is always derived from the
+  effective secret; a deployment that used the placeholder gets a new key on
+  the next boot (connectors reconnect and receive fresh tokens).
+- The HCL round-trip test fixture embedded a real webhook key and a real admin
+  credential; both are replaced with synthetic values. The two example
+  configurations now carry a neutral self-signed certificate instead of a
+  development certificate that leaked a maintainer e-mail address and host
+  name.
+- `.gitignore` and the pre-commit/CI guards now cover every markdown note under
+  `results/` (except the tracked benchmark `summary.md`) and `.agent-teams/`,
+  so the class of accidental commit that published the previous leak cannot
+  recur from a subdirectory.
+
 ## [PingWAF 0.33.9] — 2026-11-29
 
 ### Added

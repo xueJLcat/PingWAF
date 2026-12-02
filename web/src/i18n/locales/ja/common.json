@@ -2714,7 +2714,16 @@
       "apiProtectionTrustLastHop": "直近のプロキシを信頼",
       "apiProtectionTrustLastHopHint": "最初の値ではなく最後の値（直近プロキシ）を読み取ります。",
       "apiProtectionTrustedRanges": "信頼するプロキシ範囲",
-      "apiProtectionTrustedRangesHint": "1 行に 1 つのアドレスまたは CIDR。空の場合はどのピアも信頼しません。"
+      "apiProtectionTrustedRangesHint": "1 行に 1 つのアドレスまたは CIDR。空の場合はどのピアも信頼しません。",
+      "serverHeader": "レスポンス Server ヘッダー",
+      "serverHeaderDescription": "すべての PingWAF エッジリスナーが返す Server レスポンスヘッダーを選択します。",
+      "serverHeaderDefault": "デフォルト（pingwaf）",
+      "serverHeaderCustom": "カスタム値",
+      "serverHeaderHidden": "ヘッダーを隠す",
+      "serverHeaderValue": "Server ヘッダーの値",
+      "serverHeaderValueHint": "1〜256 文字。ヘッダー名は含めないでください。",
+      "serverHeaderScopeHint": "接続中のすべての agent の HTTP / HTTPS リスナーにグローバルに適用されます。保存するとポリシーは即座に配信され、次のリクエストから反映されます。agent の再起動は不要です。",
+      "serverHeaderSaved": "Server ヘッダー設定を保存しました"
     },
     "geo": {
       "title": "地域制限",

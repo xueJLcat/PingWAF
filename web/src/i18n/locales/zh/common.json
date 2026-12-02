@@ -2714,7 +2714,16 @@
       "apiProtectionTrustLastHop": "信任最近一跳代理",
       "apiProtectionTrustLastHopHint": "读取最后一个头值（最近代理），避免客户端伪造第一个值。",
       "apiProtectionTrustedRanges": "受信代理范围",
-      "apiProtectionTrustedRangesHint": "每行一个地址或 CIDR；留空表示不信任任何对端。"
+      "apiProtectionTrustedRangesHint": "每行一个地址或 CIDR；留空表示不信任任何对端。",
+      "serverHeader": "响应 Server 头",
+      "serverHeaderDescription": "选择所有 PingWAF 边缘监听器返回的 Server 响应头。",
+      "serverHeaderDefault": "默认（pingwaf）",
+      "serverHeaderCustom": "自定义值",
+      "serverHeaderHidden": "隐藏该头",
+      "serverHeaderValue": "Server 头取值",
+      "serverHeaderValueHint": "1–256 个字符，不要包含头名称。",
+      "serverHeaderScopeHint": "全局作用于所有在线 agent 的 HTTP 与 HTTPS 监听器。保存后策略立即推送，并在下一个请求生效——无需重启 agent。",
+      "serverHeaderSaved": "Server 头设置已保存"
     },
     "geo": {
       "title": "地域限制",

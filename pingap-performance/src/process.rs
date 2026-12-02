@@ -193,7 +193,8 @@ fn collect_process_system_info() -> ProcessSystemInfo {
     }
     let kind = MemoryRefreshKind::nothing().with_ram();
     let mut sys =
-        System::new_with_specifics(RefreshKind::nothing().with_memory(kind));
+        System::new_with_specifics(RefreshKind::nothing().with_memory(kind))
+            .expect("sysinfo::System::new cannot fail on Linux");
     sys.refresh_memory();
 
     let constant = constant_system_info();

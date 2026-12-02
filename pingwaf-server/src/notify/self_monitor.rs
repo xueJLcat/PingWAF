@@ -33,7 +33,8 @@ pub struct Sample {
 /// pause between them; the monitor invokes it through `spawn_blocking` so the
 /// pause never occupies a Tokio runtime worker.
 pub fn sample() -> Sample {
-    let mut system = System::new();
+    let mut system =
+        System::new().expect("sysinfo::System::new cannot fail on Linux");
     system.refresh_cpu_usage();
     system.refresh_memory();
     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -57,8 +58,10 @@ pub fn sample() -> Sample {
 
 /// Usage percentage of the filesystem mounted at `/`.
 fn root_disk_percent() -> Option<f32> {
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    for disk in disks.list() {
+    // sysinfo 0.40 made the constructor fallible; a host without a readable
+    // mount table reports no disk usage rather than failing the sample.
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
+    for disk in &disks {
         let mounted = disk.mount_point();
         let is_root = mounted == std::path::Path::new("/")
             || mounted

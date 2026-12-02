@@ -13,7 +13,7 @@
 //! * container — the cgroup accounting, present only under a memory-limited
 //!   cgroup.
 //!
-//! None of the three answers the question the 43.110.22.168 incident asked:
+//! None of the three answers the question the production memory-pressure incident asked:
 //! how many bytes has the kernel *promised*? RSS can sit at 113 MB while
 //! `Committed_AS` runs into the RAM+swap ceiling, and from then on the kernel
 //! has to reclaim page cache, `iowait` saturates and the box stops answering.
@@ -313,7 +313,8 @@ pub fn memory_snapshot() -> MemorySnapshot {
     let kind = sysinfo::MemoryRefreshKind::nothing().with_ram();
     let mut sys = sysinfo::System::new_with_specifics(
         sysinfo::RefreshKind::nothing().with_memory(kind),
-    );
+    )
+    .expect("sysinfo::System::new cannot fail on Linux");
     sys.refresh_memory();
     let container = cgroup::container_memory();
     // The `/proc` extras are parsed from the raw text rather than taken from
