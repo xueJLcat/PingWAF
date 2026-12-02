@@ -29,7 +29,8 @@ use crate::api::state::AppState;
 use crate::auth::AuthUser;
 use crate::grpc::config::now_timestamp;
 use crate::models::{
-    agent, agent_sites, agent_status, api_key, host_sample, permission, site,
+    agent, agent_sites, agent_status, api_key, control_plane_certificate,
+    host_sample, permission, site, tls_source,
 };
 
 /// `pingwaf.CommandType` values, spelled out so the control plane does not depend
@@ -312,6 +313,17 @@ pub struct EnrollRequest {
     /// Name recorded on the minted key, so it can be told apart in the key list.
     #[serde(default)]
     pub name: Option<String>,
+    /// Control-plane address the agent should dial, e.g.
+    /// `https://waf.example.com:9090`.
+    ///
+    /// Optional: the console pre-fills it with the dashboard address, and when
+    /// it is absent the endpoint falls back to the host the operator reached
+    /// the dashboard on. A value is accepted only when it is a bare
+    /// `http(s)://host[:port]` — the string is embedded in a copy-pasted shell
+    /// command, so anything that could change its meaning is rejected instead
+    /// of escaped.
+    #[serde(default)]
+    pub server_url: Option<String>,
 }
 
 /// Everything the operator needs to bring a node online: the key, the endpoint
@@ -325,15 +337,303 @@ pub struct EnrollResponse {
     pub token: String,
     /// gRPC endpoint the agent connects to.
     pub server_url: String,
-    /// Installer one-liner: downloads the script, installs the node and
-    /// starts its service.
+    /// Installer command: downloads the script, installs the node and starts
+    /// its service. When the control plane serves a self-signed certificate
+    /// this is a multi-line block that first writes the trust anchor, so the
+    /// command works on a fresh host without extra flags (issue: the old
+    /// one-liner failed every new node with `unknown issuer` / name mismatch).
     pub install_command: String,
+    /// `self_signed` or `uploaded`; `unknown` when no certificate row exists.
+    pub certificate_source: String,
+    /// Subject alternative names of the served certificate, for display.
+    pub certificate_sans: Vec<String>,
+    /// Trust anchor the agent has to pin (`--server-ca-cert`). Present only for
+    /// a self-signed certificate; an uploaded public chain needs no pinning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_ca_pem: Option<String>,
+    /// Name used for SNI and certificate verification (`--server-tls-name`)
+    /// when the dialled host is not one of the certificate's SANs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_tls_name: Option<String>,
+    /// Operator-facing note when the command could not be made to work as-is
+    /// (for example a certificate that names no DNS host at all).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate_warning: Option<String>,
 }
 
 /// Installer published with the repository root, fetched over HTTPS so a bare
 /// host needs nothing but `curl`.
 const INSTALL_SCRIPT_URL: &str =
     "https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh";
+
+/// Port assumed when the operator's address omits one.
+const DEFAULT_GRPC_PORT: &str = "9090";
+
+/// Where the embedded trust anchor is written before the installer copies it
+/// to its durable location (`/etc/pingwaf/grpc-ca.pem`).
+const CA_TEMP_PATH: &str = "/tmp/pingwaf-cp-ca.pem";
+
+/// Heredoc delimiter for the embedded trust anchor. A PEM body is base64 and
+/// can never contain this token, so the here-document cannot be terminated
+/// early by the certificate itself.
+const CA_HEREDOC_DELIMITER: &str = "PINGWAF_CP_CA_EOF";
+
+/// A validated control-plane address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ControlPlaneEndpoint {
+    /// `scheme://host:port`, ready to be embedded in the command.
+    url: String,
+    /// Host alone (no brackets, no port), lower-cased for SAN comparison.
+    host: String,
+}
+
+/// Validates and normalises the address an agent dials.
+///
+/// The value is embedded in a shell command, so only characters that are inert
+/// in every shell are accepted: an `http(s)` scheme, a hostname or a bracketed
+/// IPv6 literal, and an optional port. Paths, queries, credentials, whitespace,
+/// quotes and metacharacters are rejected rather than escaped — a typo fails
+/// here instead of on the node.
+fn parse_server_url(raw: &str) -> Result<ControlPlaneEndpoint, ApiError> {
+    let invalid = |reason: &str| {
+        ApiError::BadRequest(format!("invalid server_url: {reason}"))
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    let (scheme, rest) = if let Some(rest) = value.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = value.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return Err(invalid("must start with http:// or https://"));
+    };
+
+    let (host, port, ipv6) = if let Some(rest) = rest.strip_prefix('[') {
+        // Bracketed IPv6 literal: `[2001:db8::1]` or `[2001:db8::1]:9090`.
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err(invalid("unterminated IPv6 literal"));
+        };
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit() || ch == ':' || ch == '.')
+        {
+            return Err(invalid("invalid IPv6 literal"));
+        }
+        let port = match tail {
+            "" => DEFAULT_GRPC_PORT.to_string(),
+            tail => {
+                let Some(port) = tail.strip_prefix(':') else {
+                    return Err(invalid(
+                        "unexpected characters after the IPv6 literal",
+                    ));
+                };
+                parse_port(port)?
+            },
+        };
+        (host.to_string(), port, true)
+    } else {
+        let (host, port) = match rest.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (rest, None),
+        };
+        if host.is_empty() {
+            return Err(invalid("missing host"));
+        }
+        if !host.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_'
+        }) {
+            return Err(invalid(
+                "host may only contain letters, digits, '.', '-' and '_'",
+            ));
+        }
+        if host.starts_with('.')
+            || host.ends_with('.')
+            || host.starts_with('-')
+            || host.contains("..")
+        {
+            return Err(invalid("malformed host"));
+        }
+        let port = match port {
+            Some(port) => parse_port(port)?,
+            None => DEFAULT_GRPC_PORT.to_string(),
+        };
+        (host.to_string(), port, false)
+    };
+
+    let host_for_url = if ipv6 {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    Ok(ControlPlaneEndpoint {
+        url: format!("{scheme}://{host_for_url}:{port}"),
+        host: host.to_ascii_lowercase(),
+    })
+}
+
+/// Parses a TCP port, rejecting zero and anything above `u16::MAX`.
+fn parse_port(raw: &str) -> Result<String, ApiError> {
+    let invalid = || {
+        ApiError::BadRequest(
+            "invalid server_url: port must be 1-65535".to_string(),
+        )
+    };
+    if raw.is_empty()
+        || raw.len() > 5
+        || !raw.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let port: u16 = raw.parse().map_err(|_| invalid())?;
+    if port == 0 {
+        return Err(invalid());
+    }
+    Ok(port.to_string())
+}
+
+/// Whether one of the certificate's SANs names `host`.
+///
+/// IP literals are compared after parsing, so `[::1]` in the URL matches
+/// `::1` in the certificate.
+fn san_covers_host(sans: &[String], host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    let host_ip = host.parse::<std::net::IpAddr>().ok();
+    sans.iter().any(|san| {
+        let san = san.trim().to_ascii_lowercase();
+        if san == host {
+            return true;
+        }
+        match (host_ip, san.parse::<std::net::IpAddr>().ok()) {
+            (Some(left), Some(right)) => left == right,
+            _ => false,
+        }
+    })
+}
+
+/// Picks the name to verify the certificate against when the dialled host is
+/// not one of its SANs.
+///
+/// Prefers the certificate's common name (when it is also a SAN, which is what
+/// every generated pair carries), then the first non-`localhost` DNS SAN.
+/// Returns `None` when the certificate names no DNS host at all — an IP-only
+/// certificate cannot be verified under a hostname.
+fn pick_tls_name(sans: &[String], common_name: Option<&str>) -> Option<String> {
+    let is_dns_name = |name: &str| name.parse::<std::net::IpAddr>().is_err();
+    let dns_sans: Vec<&str> = sans
+        .iter()
+        .map(|san| san.trim())
+        .filter(|san| !san.is_empty() && is_dns_name(san))
+        .collect();
+    let common_name = common_name
+        .map(str::trim)
+        .filter(|cn| !cn.is_empty() && is_dns_name(cn));
+    if let Some(common_name) = common_name {
+        if dns_sans
+            .iter()
+            .any(|san| san.eq_ignore_ascii_case(common_name))
+        {
+            return Some(common_name.to_ascii_lowercase());
+        }
+    }
+    dns_sans
+        .iter()
+        .find(|san| !san.eq_ignore_ascii_case("localhost"))
+        .or_else(|| dns_sans.first())
+        .map(|san| san.to_ascii_lowercase())
+}
+
+/// Builds the copy-paste installer command.
+///
+/// `ca_pem` is embedded as a here-document rather than referenced by path: the
+/// operator pastes one block into a fresh host, and the installer copies the
+/// file to `/etc/pingwaf/grpc-ca.pem` so the unit keeps working afterwards.
+fn install_command_for(
+    server_url: &str,
+    token: &str,
+    ca_pem: Option<&str>,
+    tls_name: Option<&str>,
+) -> String {
+    let mut flags = format!("--mode agent --server-url {server_url}");
+    if ca_pem.is_some() {
+        flags.push_str(&format!(" --server-ca-cert {CA_TEMP_PATH}"));
+    }
+    if let Some(name) = tls_name {
+        flags.push_str(&format!(" --server-tls-name {name}"));
+    }
+    flags.push_str(&format!(" --api-key {token}"));
+    let install =
+        format!("curl -fsSL {INSTALL_SCRIPT_URL} | sudo bash -s -- {flags}");
+    match ca_pem {
+        Some(pem) => format!(
+            "cat > {CA_TEMP_PATH} <<'{CA_HEREDOC_DELIMITER}'\n{}\n{CA_HEREDOC_DELIMITER}\n{install}",
+            pem.replace("\r\n", "\n").trim_end()
+        ),
+        None => install,
+    }
+}
+
+/// The TLS facts an enrollment command needs, derived from the served
+/// certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnrollmentTls {
+    certificate_source: String,
+    certificate_sans: Vec<String>,
+    server_ca_pem: Option<String>,
+    server_tls_name: Option<String>,
+    certificate_warning: Option<String>,
+}
+
+/// Derives the trust material for a given dialled host.
+///
+/// A self-signed certificate is its own trust anchor, so it is returned for the
+/// agent to pin. An uploaded chain is treated as publicly trusted: pinning its
+/// leaf would break the node at the next renewal.
+fn enrollment_tls(
+    host: &str,
+    cert: Option<&control_plane_certificate::Model>,
+) -> EnrollmentTls {
+    let Some(cert) = cert else {
+        return EnrollmentTls {
+            certificate_source: "unknown".to_string(),
+            certificate_sans: Vec::new(),
+            server_ca_pem: None,
+            server_tls_name: None,
+            certificate_warning: Some(
+                "the control plane has no stored certificate; the command \
+                 assumes the gRPC endpoint is publicly trusted"
+                    .to_string(),
+            ),
+        };
+    };
+    let sans = serde_json::from_value::<Vec<String>>(cert.sans.clone())
+        .unwrap_or_default();
+    let covered = san_covers_host(&sans, host);
+    let self_signed = cert.source == tls_source::SELF_SIGNED;
+    let tls_name = if covered {
+        None
+    } else {
+        pick_tls_name(&sans, cert.common_name.as_deref())
+    };
+    let warning = if !covered && tls_name.is_none() {
+        Some(format!(
+            "the control plane certificate does not name {host} and carries \
+             no DNS name to verify against; upload a certificate covering \
+             {host}, or dial a name the certificate carries"
+        ))
+    } else {
+        None
+    };
+    EnrollmentTls {
+        certificate_source: cert.source.clone(),
+        certificate_sans: sans,
+        server_ca_pem: self_signed.then(|| cert.cert_pem.clone()),
+        server_tls_name: tls_name,
+        certificate_warning: warning,
+    }
+}
 
 /// Routes contributed to `/api/v1`.
 pub fn routes() -> Router<AppState> {
@@ -501,21 +801,46 @@ async fn enroll(
         mint_key(&state, current.id, name, enroll_key_permissions(), None)
             .await?;
 
-    let server_url = agent_server_url(&state, &headers);
-    let install_command = format!(
-        "curl -fsSL {INSTALL_SCRIPT_URL} | sudo bash -s -- --mode agent \
-         --server-url {server_url} --api-key {token}"
+    // The operator may override the address (a reverse proxy, a different
+    // gRPC port, a name only the agents can resolve); otherwise it is derived
+    // from the dashboard host exactly as before.
+    let endpoint = match payload.server_url.as_deref() {
+        Some(raw) => parse_server_url(raw)?,
+        None => parse_server_url(&agent_server_url(&state, &headers))?,
+    };
+    let certificate = crate::api::system_tls::active_certificate(&state)
+        .await
+        .ok()
+        .flatten();
+    let tls = enrollment_tls(&endpoint.host, certificate.as_ref());
+    let install_command = install_command_for(
+        &endpoint.url,
+        &token,
+        tls.server_ca_pem.as_deref(),
+        tls.server_tls_name.as_deref(),
     );
 
-    tracing::info!(key_id = %model.id, requested_by = %current.id, "agent enrollment created");
+    tracing::info!(
+        key_id = %model.id,
+        requested_by = %current.id,
+        server_url = %endpoint.url,
+        certificate_source = %tls.certificate_source,
+        tls_name = tls.server_tls_name.as_deref().unwrap_or_default(),
+        "agent enrollment created"
+    );
 
     Ok((
         StatusCode::CREATED,
         Json(EnrollResponse {
             key_id: model.id,
             token,
-            server_url,
+            server_url: endpoint.url,
             install_command,
+            certificate_source: tls.certificate_source,
+            certificate_sans: tls.certificate_sans,
+            server_ca_pem: tls.server_ca_pem,
+            server_tls_name: tls.server_tls_name,
+            certificate_warning: tls.certificate_warning,
         }),
     )
         .into_response())
@@ -1802,5 +2127,228 @@ mod tests {
             normalise_display_name(Some("edge\nhk".to_string())),
             Err(ApiError::BadRequest(_))
         ));
+    }
+
+    /* ── Enrollment command: the address, the certificate, the flags ──── */
+
+    fn endpoint(url: &str) -> ControlPlaneEndpoint {
+        parse_server_url(url).expect("valid control-plane address")
+    }
+
+    #[test]
+    fn server_url_accepts_only_a_bare_endpoint() {
+        assert_eq!(
+            endpoint("https://waf.example.com:9090"),
+            ControlPlaneEndpoint {
+                url: "https://waf.example.com:9090".to_string(),
+                host: "waf.example.com".to_string(),
+            }
+        );
+        // A missing port gets the gRPC default; the host is lower-cased for
+        // comparison but the command keeps a usable spelling.
+        assert_eq!(
+            endpoint("https://WAF.Example.com").url,
+            "https://WAF.Example.com:9090"
+        );
+        assert_eq!(endpoint("https://WAF.Example.com").host, "waf.example.com");
+        assert_eq!(
+            endpoint("http://10.0.0.1:9091").url,
+            "http://10.0.0.1:9091"
+        );
+        assert_eq!(
+            endpoint("https://[2001:db8::1]:9090").url,
+            "https://[2001:db8::1]:9090"
+        );
+        assert_eq!(endpoint("https://[2001:db8::1]").host, "2001:db8::1");
+        assert_eq!(endpoint("https://[::1]").url, "https://[::1]:9090");
+    }
+
+    #[test]
+    fn server_url_rejects_anything_that_could_change_the_command() {
+        for raw in [
+            "",
+            "waf.example.com:9090",
+            "ftp://waf.example.com",
+            "https://waf.example.com:9090; rm -rf /",
+            "https://waf.example.com:9090 && id",
+            "https://waf.example.com:9090 | tee /tmp/x",
+            "https://waf.example.com:9090 `id`",
+            "https://waf.example.com:9090 $(id)",
+            "https://waf.example.com:9090\nwhoami",
+            "https://user:pass@waf.example.com:9090",
+            "https://waf.example.com:9090/api",
+            "https://waf.example.com:9090?x=1",
+            "https://waf.example.com:9090#frag",
+            "https://waf.example.com:0",
+            "https://waf.example.com:70000",
+            "https://waf.example.com:abc",
+            "https://waf..example.com",
+            "https://.example.com",
+            "https://-example.com",
+            "https://[::1",
+            "https://[zzzz]",
+        ] {
+            assert!(parse_server_url(raw).is_err(), "must reject {raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_san_matches_a_hostname_or_the_same_ip() {
+        let sans = vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+            "pingwaf".to_string(),
+            "waf.example.com".to_string(),
+        ];
+        assert!(san_covers_host(&sans, "waf.example.com"));
+        assert!(san_covers_host(&sans, "WAF.Example.COM"));
+        assert!(san_covers_host(&sans, "pingwaf"));
+        assert!(san_covers_host(&sans, "::1"));
+        assert!(san_covers_host(&sans, "127.0.0.1"));
+        assert!(!san_covers_host(&sans, "edge.example.com"));
+        assert!(!san_covers_host(&sans, "10.0.0.1"));
+    }
+
+    #[test]
+    fn the_verification_name_prefers_the_common_name_then_a_dns_san() {
+        let sans = vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            "pingwaf".to_string(),
+        ];
+        assert_eq!(
+            pick_tls_name(&sans, Some("pingwaf")).as_deref(),
+            Some("pingwaf")
+        );
+        // The common name only counts when it is also a SAN.
+        assert_eq!(
+            pick_tls_name(&sans, Some("elsewhere.example.com")).as_deref(),
+            Some("pingwaf")
+        );
+        // localhost is skipped while another DNS name exists.
+        assert_eq!(
+            pick_tls_name(&sans[..1], Some("localhost")).as_deref(),
+            Some("localhost")
+        );
+        // An IP-only certificate has no name to verify against.
+        assert_eq!(
+            pick_tls_name(&["127.0.0.1".to_string(), "::1".to_string()], None),
+            None
+        );
+    }
+
+    fn cert_model(
+        source: &str,
+        sans: &[&str],
+        common_name: Option<&str>,
+    ) -> control_plane_certificate::Model {
+        control_plane_certificate::Model {
+            id: Uuid::new_v4(),
+            source: source.to_string(),
+            cert_pem:
+                "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+                    .to_string(),
+            key_pem: String::new(),
+            subject_dn: "CN=PingWAF Control Plane".to_string(),
+            common_name: common_name.map(str::to_string),
+            sans: serde_json::json!(sans),
+            serial: "01".to_string(),
+            fingerprint_sha256: "ab".repeat(32),
+            not_before: Utc::now(),
+            not_after: Utc::now(),
+            is_active: true,
+            created_by: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_self_signed_certificate_is_pinned_and_verified_by_a_san() {
+        // Dialling the dashboard name: the certificate does not name it, so the
+        // command pins the CA and verifies against the SAN the pair carries.
+        let cert = cert_model(
+            tls_source::SELF_SIGNED,
+            &["localhost", "127.0.0.1", "::1", "pingwaf"],
+            Some("PingWAF Control Plane"),
+        );
+        let tls = enrollment_tls("waf.pursearea.cn", Some(&cert));
+        assert_eq!(tls.certificate_source, "self_signed");
+        assert!(
+            tls.server_ca_pem.is_some(),
+            "a self-signed pair must be pinned"
+        );
+        assert_eq!(tls.server_tls_name.as_deref(), Some("pingwaf"));
+        assert_eq!(tls.certificate_warning, None);
+
+        // Dialling a name the certificate carries needs no tls-name override.
+        let tls = enrollment_tls("pingwaf", Some(&cert));
+        assert_eq!(tls.server_tls_name, None);
+        assert!(tls.server_ca_pem.is_some());
+    }
+
+    #[test]
+    fn an_uploaded_certificate_needs_no_pinning() {
+        let cert = cert_model(
+            tls_source::UPLOADED,
+            &["waf.example.com"],
+            Some("waf.example.com"),
+        );
+        let tls = enrollment_tls("waf.example.com", Some(&cert));
+        assert_eq!(tls.certificate_source, "uploaded");
+        assert_eq!(
+            tls.server_ca_pem, None,
+            "a public chain must not be pinned"
+        );
+        assert_eq!(tls.server_tls_name, None);
+        assert_eq!(tls.certificate_warning, None);
+    }
+
+    #[test]
+    fn a_certificate_without_a_usable_name_reports_a_warning() {
+        // IP-only certificate dialled by hostname: nothing to verify against.
+        let cert = cert_model(tls_source::SELF_SIGNED, &["127.0.0.1"], None);
+        let tls = enrollment_tls("waf.example.com", Some(&cert));
+        assert!(tls.server_tls_name.is_none());
+        assert!(tls.server_ca_pem.is_some());
+        assert!(tls.certificate_warning.is_some());
+
+        // No certificate row at all.
+        let tls = enrollment_tls("waf.example.com", None);
+        assert_eq!(tls.certificate_source, "unknown");
+        assert!(tls.certificate_warning.is_some());
+    }
+
+    #[test]
+    fn the_command_embeds_the_ca_only_when_it_is_needed() {
+        let plain = install_command_for(
+            "https://waf.example.com:9090",
+            "pwk_test",
+            None,
+            None,
+        );
+        assert_eq!(
+            plain,
+            "curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh \
+             | sudo bash -s -- --mode agent --server-url https://waf.example.com:9090 --api-key pwk_test"
+        );
+
+        let pinned = install_command_for(
+            "https://waf.example.com:9090",
+            "pwk_test",
+            Some("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"),
+            Some("pingwaf"),
+        );
+        assert!(pinned.starts_with(&format!(
+            "cat > {CA_TEMP_PATH} <<'{CA_HEREDOC_DELIMITER}'\n"
+        )));
+        assert!(pinned.contains("--server-ca-cert /tmp/pingwaf-cp-ca.pem"));
+        assert!(pinned.contains("--server-tls-name pingwaf"));
+        assert!(pinned.contains("--api-key pwk_test"));
+        // The heredoc body ends before the delimiter, then the installer runs.
+        assert!(
+            pinned.contains(&format!("\n{CA_HEREDOC_DELIMITER}\ncurl -fsSL "))
+        );
+        assert!(!pinned.ends_with('\n'));
     }
 }

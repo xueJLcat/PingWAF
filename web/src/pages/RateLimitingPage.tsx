@@ -11,6 +11,7 @@ import {
   Lightning,
 } from '@phosphor-icons/react'
 import { PageHeader } from '@/components/PageHeader'
+import { IpGroupExpressionInserter } from '@/components/IpGroupExpressionInserter'
 import { Card, CardBody, CardHeader } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
@@ -137,6 +138,7 @@ export function RateLimitingPage() {
       ),
     [rulesQuery.data],
   )
+
 
   // Deep link from the log console: /sites/:siteId/security/rate-limiting?rule=<id>
   // opens that rule's dialog once the list has loaded; the param is stripped
@@ -596,6 +598,24 @@ export function RateLimitingPage() {
             onChange={(e) =>
               setForm((f) => ({ ...f, exception_expression: e.target.value }))
             }
+          />
+
+          <IpGroupExpressionInserter
+            siteId={siteId}
+            targets={[
+              {
+                key: 'inclusion',
+                label: t('pages.rateLimiting.insertInclusion'),
+                value: form.expression,
+                onChange: (expression) => setForm((current) => ({ ...current, expression })),
+              },
+              {
+                key: 'exception',
+                label: t('pages.rateLimiting.insertException'),
+                value: form.exception_expression,
+                onChange: (exception_expression) => setForm((current) => ({ ...current, exception_expression })),
+              },
+            ]}
           />
 
           <PillMultiSelect

@@ -315,6 +315,12 @@ async fn create(
     validate_optional_expression(&payload.exception_expression)?;
 
     let timestamp = chrono::Utc::now();
+    super::ip_groups::validate_expression_groups(
+        &tx,
+        id,
+        &[&payload.expression, &payload.exception_expression],
+    )
+    .await?;
     let model = rate_limit_rules::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(id),
@@ -451,7 +457,22 @@ async fn update(
     }
     active.updated_at = Set(chrono::Utc::now());
 
+    let expression = match &active.expression {
+        Set(expression) => expression.as_str(),
+        _ => "",
+    };
+    let exception = match &active.exception_expression {
+        Set(expression) => expression.as_str(),
+        _ => "",
+    };
+    super::ip_groups::validate_expression_groups(
+        &tx,
+        id,
+        &[expression, exception],
+    )
+    .await?;
     let updated = active.update(&tx).await?;
+
     tracing::info!(site_id = %id, rule_id = %target, "rate limit rule updated");
     finish_site_change(&state, tx, id, &current.email).await?;
 

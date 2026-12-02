@@ -288,6 +288,129 @@ warn 日志（见 [CHANGELOG Unreleased](../../CHANGELOG.md) 的 `site_hosts` �
 按 SNI 选择证书且没有默认证书，原先能完成的握手现在会失败——此类源站应改用域名访问。
 详见：[GET /sites/{site_id}/upstream-pools](../api.md#get-sitessite_idupstream-pools)。
 
+## IP Groups（IP 组）
+
+> 英文原文见 [`docs/api.md`](../api.md#ip-groups)。
+
+命名 IP 网段集合，可以是全局（`is_global`，对所有站点生效）或按站点关联。每个组带
+`action`（`block` / `allow`），并可通过 `source_url` + `sync_interval_minutes` 订阅外部
+列表（`null` 表示仅手动同步）。
+
+`subscription_kind` 区分两类订阅：`builtin` 是控制面自带的静态快照（Google、Yandex、
+DuckDuckGo、Cloudflare 的验证器/CDN 网段，首次启动时播种），`url` 通过 HTTP 拉取纯文本
+或 CIDR 列表。两者都由每日后台任务刷新（`subscription_enabled: false` 可关闭），
+`last_synced_at` / `last_sync_error` 报告上次结果；同步时无法解析为 IP/CIDR 的行会被跳过
+而不是写入。组的网段变化会立即推送给把它用于访问规则、路由门控、Bot 验证、代理信任或
+表达式的站点。
+
+`IpGroup.group_key` 是服务端生成的只读标识，**重命名组不会改变它**。迁移 000114 为已有组
+回填 key，并把该列设为必填、加唯一索引。
+
+自定义 WAF 表达式、限速的过滤与例外表达式、缓存规则的匹配表达式都可以引用它：
+
+```text
+ip.src in ip.src.group("trusted_networks-123456781234")
+ip.src not in ip.src.group("blocked_ranges-abcdef123456")
+```
+
+`ip.src.group(...)` 只能出现在 `in` / `not in` 的右侧、左侧必须是 `ip.src`；只有**启用**
+的全局组或已关联到规则所在站点的启用组可用。组成员在 agent 编译规则时解析（没有每请求
+查表）。组自身的 `action` 不决定规则的动作。
+
+规则 API 在保存时拒绝引用缺失、禁用、超出作用域或内容非法的组。要删除、禁用某个组或把它
+从站点解绑，必须先移除所有表达式引用，否则返回 `400`。若无效配置仍到达 agent，agent 会
+记录编译错误并跳过**整条规则**（被跳过的拦截规则不再提供防护）；组未解析时 `not in` 永不
+匹配，因此缺失的组不会放大放行范围。使用该语法前请先把所有受影响的 agent 升级到首个包含
+该特性的版本：0.33.14 及更早的 agent 无法解析，会跳过该规则。
+
+订阅拉取拒绝访问非公网地址（禁止重定向、对初始主机做完整 IP 黑名单校验、每次同步前再次
+校验），详见：[IP Groups](../api.md#ip-groups)。
+
+**权限：**读操作所有角色可用；变更类端点（`POST/PUT/DELETE /ip-groups`、
+`PUT /ip-groups/{group_id}/sites`、`POST /ip-groups/{group_id}/sync`）需要写权限
+（`admin`），viewer / auditor 返回 `403`。
+
+### GET /sites/{site_id}/ip-groups
+
+返回该站点可用的启用组，元素含 `name`、`group_key`、`is_global`。需要对该站点有读权限。
+控制台的「命名 IP 组」插入器用它填充下拉框。
+
+### GET /ip-groups
+
+分页列出 IP 组，每项带 `site_count`。查询参数：`page`、`page_size`、`action`
+（`block` / `allow`）、`is_global`、`enabled`。
+
+```json
+{
+  "items": [
+    {
+      "id": "uuid",
+      "name": "Cloudflare",
+      "group_key": "cloudflare-123456781234",
+      "ip_ranges": ["173.245.48.0/20"],
+      "action": "block",
+      "is_global": true,
+      "subscription_kind": "builtin",
+      "enabled": false,
+      "site_count": 0
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "page_size": 50
+}
+```
+
+### POST /ip-groups
+
+创建组（最多 10000 条网段），需要 `admin`。`ip_ranges` 每项会去空格、去重，且必须是合法
+IP 或 CIDR（如 `203.0.113.7`、`198.51.100.0/24`）；`10.0.0.0/33`、`2001:db8::/129` 等
+返回 `400` 并指明出错的值。`PUT /ip-groups/{group_id}` 使用同一套校验。
+
+```json
+{
+  "name": "Office allowlist",
+  "ip_ranges": ["203.0.113.7", "198.51.100.0/24"],
+  "action": "allow",
+  "is_global": false,
+  "enabled": true
+}
+```
+
+### GET /ip-groups/{group_id}
+
+读取单个组（含 `site_count`）。
+
+### PUT /ip-groups/{group_id}
+
+更新组，字段均可选，需要 `admin`。重命名不会改变 `group_key`。
+
+### DELETE /ip-groups/{group_id}
+
+删除组，需要 `admin`。仍被表达式引用时返回 `400`（需先移除引用）；仍被路由门控引用时同样
+被拒绝。
+
+### GET /ip-groups/{group_id}/sites
+
+列出按站点组的关联站点。
+
+### PUT /ip-groups/{group_id}/sites
+
+替换按站点组的关联站点；全局组返回 `400`；需要 `admin`。
+
+```json
+{ "site_ids": ["uuid"] }
+```
+
+### POST /ip-groups/{group_id}/sync
+
+立即从 `source_url` 同步，需要 `admin`。成功时拉取到的网段替换已存值；失败时保留旧值、把
+错误写入 `last_sync_error`，接口返回 `502`。
+
+```json
+{ "id": "uuid", "synced_at": "2024-01-01T12:00:00Z", "ip_count": 15 }
+```
+
 ## Tunnels（隧道）
 
 > 英文原文见 [`docs/api.md`](../api.md#tunnels)。

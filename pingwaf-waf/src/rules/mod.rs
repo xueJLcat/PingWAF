@@ -82,7 +82,31 @@ impl CompiledRule {
         severity: u8,
         tags: Vec<String>,
     ) -> anyhow::Result<Self> {
-        let parsed = parse_expression(expression)?;
+        Self::compile_with_ip_groups(
+            id,
+            name,
+            expression,
+            action,
+            severity,
+            tags,
+            &std::collections::HashMap::new(),
+        )
+    }
+
+    /// Compile an expression with the named IP groups available to its site.
+    /// Resolution happens once here; request evaluation never consults config
+    /// or performs a group lookup.
+    pub fn compile_with_ip_groups(
+        id: impl Into<Arc<str>>,
+        name: impl Into<Arc<str>>,
+        expression: &str,
+        action: RuleAction,
+        severity: u8,
+        tags: Vec<String>,
+        ip_groups: &std::collections::HashMap<String, Vec<String>>,
+    ) -> anyhow::Result<Self> {
+        let mut parsed = parse_expression(expression)?;
+        parsed.resolve_ip_groups(ip_groups)?;
         Ok(Self {
             id: id.into(),
             name: name.into(),

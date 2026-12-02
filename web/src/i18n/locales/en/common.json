@@ -983,7 +983,14 @@
       "unitHour": "h",
       "exceptionExpression": "Exception expression",
       "exceptionExpressionHint": "Optional exclusion — requests matching this are not counted or mitigated by this rule. The field above remains an inclusion filter.",
-      "exceptionShort": "Except:"
+      "exceptionShort": "Except:",
+      "namedIpGroups": "Named IP groups",
+      "selectIpGroup": "Select an enabled IP group",
+      "insertInclusion": "Insert in filter",
+      "insertException": "Insert in exception",
+      "ipGroupsHint": "Insertion joins an existing expression and the IP group with AND. Upgrade all agents to a version that supports named IP groups before using them.",
+      "noApplicableIpGroups": "No enabled IP groups are available globally or assigned to this site.",
+      "ipGroupsLoadFailed": "Could not load IP groups for this site."
     },
     "bot": {
       "title": "Bot Protection",
@@ -1266,6 +1273,7 @@
       }
     },
     "caching": {
+      "insertIpGroup": "Insert in match expression",
       "title": "Caching",
       "description": "Configure edge caching rules and purge cached content.",
       "purgeAll": "Purge everything",
@@ -2024,6 +2032,16 @@
       "copied": "Copied to clipboard",
       "copyFailed": "Failed to copy — please copy manually",
       "enrollNeverExpires": "The token has no expiry — whoever holds it can register a node. Delete the key to revoke it.",
+      "controlPlaneAddress": "Control-plane address",
+      "controlPlaneAddressHint": "The gRPC endpoint the node dials. Pre-filled from the dashboard address; change it when agents reach the control plane through a different host or port.",
+      "controlPlaneCertificate": "Control-plane certificate",
+      "certSelfSigned": "Self-signed",
+      "certUploaded": "Uploaded",
+      "certUnknown": "Unknown",
+      "certSans": "Certificate SANs: {{sans}}",
+      "certTlsName": "The certificate does not name this address, so the command verifies it as {{name}}.",
+      "certCaHint": "Self-signed certificate: the command embeds the trust anchor and pins it on the node. You can also download it and pass --server-ca-cert yourself.",
+      "downloadCa": "Download CA certificate",
       "done": "Done",
       "probe": {
         "title": "Host probe",

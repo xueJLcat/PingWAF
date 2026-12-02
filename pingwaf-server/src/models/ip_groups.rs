@@ -12,6 +12,8 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
     pub name: String,
+    /// Stable expression-safe identifier; unlike `name`, this never changes on rename.
+    pub group_key: String,
     #[sea_orm(column_type = "Text")]
     pub description: Option<String>,
     pub ip_ranges: Vec<String>,

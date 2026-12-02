@@ -314,6 +314,29 @@ Each rule defines a condition and an action:
 - `log` — Log only, do not block
 - `redirect` — Redirect to a URL
 
+**Named IP groups in a condition.** Instead of pasting ranges, a condition can
+reference an IP group by its stable key — the value shown on the IP Groups page,
+which survives a rename:
+
+```text
+ip.src in ip.src.group("trusted_networks-123456781234")
+ip.src not in ip.src.group("blocked_ranges-abcdef123456")
+```
+
+The reference is only valid on the right-hand side of `in` / `not in` with
+`ip.src` on the left, and the group must be enabled and either global or linked
+to this site. The rule editor's **Named IP groups** inserter fills it in, and
+the same syntax works in rate-limit filters/exceptions and cache match
+expressions. The control plane rejects a reference to a group that is missing,
+disabled or out of scope, and refuses to delete, disable or unlink a group a
+rule still uses. The edge resolves the group when it compiles the rule; a
+reference it cannot resolve skips the whole rule (a skipped block rule protects
+nothing) and `not in` never matches while the group is unresolved, so a missing
+group cannot widen access. Only agents at the first release containing this
+feature can evaluate it — older agents skip such rules, so upgrade them first.
+See the [API docs](api.md#ip-groups) for the group's `group_key` and the
+endpoint reference.
+
 ### Managed Rules
 
 PingWAF includes built-in protection against SQL injection, XSS, remote code execution, path traversal, command injection and protocol violations. The protection page splits this into two cards:
@@ -1266,6 +1289,37 @@ certificate to one agent, set `acme_issuer_agent_id` on the certificate (the
 Leave it empty to keep the agent-level scope (the embedded all-in-one issuer
 and single-agent deployments need no designation). The designated agent must
 already be marked `acme_issuer=true` and serve the certificate's site.
+
+### Adding an edge node
+
+**Agents → Add node.** The dialog mints an agent key and builds the command
+that installs and starts the node:
+
+- **Name** — labels the key in the key list (defaults to a timestamp).
+- **Control-plane address** — the gRPC endpoint the node dials, pre-filled from
+  the dashboard address (`https://<dashboard-host>:9090`). Change it when agents
+  reach the control plane through a different host or port. It must be a bare
+  `http(s)://host[:port]`; anything else is refused before a command is built.
+
+The generated command adapts to the certificate the control plane serves on its
+gRPC port (the same certificate as the console listener):
+
+- **Self-signed** (the default until a certificate is uploaded): the command is
+  a multi-line block that first writes the trust anchor to
+  `/tmp/pingwaf-cp-ca.pem` and then passes `--server-ca-cert`, so it works on a
+  fresh host with no extra flags. The dialog also offers **Download CA
+  certificate** for a manual or scripted install.
+- **Uploaded**: treated as a publicly trusted chain, so the command stays a
+  one-liner and nothing is pinned (pinning an uploaded leaf would break the node
+  at renewal).
+- When the address is not one of the certificate's SANs, the command adds
+  `--server-tls-name <san>` automatically and the dialog says which name is
+  used. If the certificate names no DNS host at all, the dialog shows a warning
+  instead — upload a certificate covering the host, or dial a name it carries.
+
+Replace the control-plane certificate only with re-enrolment in mind: nodes pin
+the self-signed anchor, so a new pair (Settings → Control plane HTTPS) requires
+running the newly generated command on each node.
 
 ### Monitoring Agents
 

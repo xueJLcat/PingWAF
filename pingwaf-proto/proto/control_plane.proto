@@ -562,8 +562,12 @@ message RuleBundle {
   // Deployment-wide tunnel limits. Absent = old server: the edge keeps its
   // built-in defaults.
   optional TunnelSettings tunnel_settings = 35;
+
   // Deployment-wide response Server header policy.
   optional ServerHeaderConfig server_header = 36;
+
+  // Enabled named IP groups available to every expression in this site.
+  repeated IpGroupSnapshot ip_groups = 37;
 }
 
 // One whitelisted request path and the protection layers it skips.
@@ -945,6 +949,14 @@ message RateLimitRule {
   // legacy agents cannot interpret them as request-mode rules.
   // Agents supporting response counting use this flag instead.
   bool response_enabled = 15;
+
+}
+
+// Snapshot of one enabled, site-applicable named IP group. This is carried
+// once per site RuleBundle and shared by every expression consumer.
+message IpGroupSnapshot {
+  string group_key = 1;
+  repeated string ip_ranges = 2;
 }
 
 enum RateLimitCharacteristics {

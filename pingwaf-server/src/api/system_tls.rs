@@ -342,7 +342,7 @@ fn default_sans(state: &AppState, headers: &HeaderMap) -> Vec<String> {
 }
 
 /// The newest active certificate, if any.
-async fn active_certificate(
+pub(crate) async fn active_certificate(
     state: &AppState,
 ) -> Result<Option<control_plane_certificate::Model>, ApiError> {
     Ok(control_plane_certificate::Entity::find()

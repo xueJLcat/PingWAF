@@ -20,6 +20,7 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
+use crate::api::ip_groups::make_group_key;
 use crate::models::{cache_rules, ip_groups, mode, rule, rule_groups};
 
 /// Name of the group that holds the built-in WAF rules.
@@ -52,9 +53,11 @@ pub async fn seed_ip_group_defaults(
     }
 
     let timestamp = Utc::now();
+    let id = Uuid::new_v4();
     ip_groups::ActiveModel {
-        id: Set(Uuid::new_v4()),
+        id: Set(id),
         name: Set(CLOUDFLARE_GROUP_NAME.to_string()),
+        group_key: Set(make_group_key(CLOUDFLARE_GROUP_NAME, id)),
         description: Set(Some(
             "Official Cloudflare IP ranges, refreshed daily from \
              api.cloudflare.com. Disabled by default: enable it once you \

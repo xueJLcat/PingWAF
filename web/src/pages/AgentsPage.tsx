@@ -17,6 +17,7 @@ import {
   PencilSimple,
   Warning,
   Globe,
+  DownloadSimple,
 } from '@phosphor-icons/react'
 import { PageHeader } from '@/components/PageHeader'
 import { Card, CardBody } from '@/components/ui/Card'
@@ -115,6 +116,7 @@ export function AgentsPage() {
   const [enrollOpen, setEnrollOpen] = useState(false)
   const [createTunnelOpen, setCreateTunnelOpen] = useState(false)
   const [enrollName, setEnrollName] = useState('')
+  const [enrollServerUrl, setEnrollServerUrl] = useState('')
   const [enrollResult, setEnrollResult] = useState<AgentEnrollResponse | null>(null)
 
   const { data: sites } = useSitesList()
@@ -166,12 +168,26 @@ export function AgentsPage() {
   })
 
   const submitEnroll = () => {
-    enroll.mutate({ name: enrollName.trim() || undefined })
+    enroll.mutate({
+      name: enrollName.trim() || undefined,
+      // Omitted, the server derives the endpoint from the dashboard host; a
+      // value here is validated server-side before it reaches the command.
+      server_url: enrollServerUrl.trim() || undefined,
+    })
+  }
+
+  /** Best guess for the gRPC endpoint, editable before the command is built. */
+  const defaultServerUrl = () => {
+    const raw = typeof window === 'undefined' ? '' : window.location.hostname
+    // An IPv6 literal has to stay bracketed in the URL the server validates.
+    const host = raw.includes(':') && !raw.startsWith('[') ? `[${raw}]` : raw
+    return `https://${host || 'localhost'}:9090`
   }
 
   const openEnroll = () => {
     enroll.reset()
     setEnrollName('')
+    setEnrollServerUrl(defaultServerUrl())
     setEnrollResult(null)
     setEnrollOpen(true)
   }
@@ -194,6 +210,17 @@ export function AgentsPage() {
     } catch {
       toast.error(t('pages.agents.copyFailed'))
     }
+  }
+
+  /** Saves the control-plane trust anchor the command pins. */
+  const downloadPem = (filename: string, pem: string) => {
+    const blob = new Blob([pem], { type: 'application/x-pem-file' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    link.click()
+    URL.revokeObjectURL(url)
   }
 
   const openRename = (agent: Agent) => {
@@ -1354,6 +1381,65 @@ export function AgentsPage() {
                 {t('pages.agents.enrollIntro')}
               </p>
 
+              <div className="rounded-md border border-line bg-recessed/40 px-3 py-2.5 text-xs leading-relaxed">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-fg-subtle">
+                    {t('pages.agents.controlPlaneCertificate')}
+                  </span>
+                  <Badge
+                    tone={
+                      enrollResult.certificate_source === 'self_signed'
+                        ? 'warning'
+                        : enrollResult.certificate_source === 'uploaded'
+                          ? 'success'
+                          : 'neutral'
+                    }
+                  >
+                    {enrollResult.certificate_source === 'self_signed'
+                      ? t('pages.agents.certSelfSigned')
+                      : enrollResult.certificate_source === 'uploaded'
+                        ? t('pages.agents.certUploaded')
+                        : t('pages.agents.certUnknown')}
+                  </Badge>
+                  <span className="pw-mono break-all text-fg">{enrollResult.server_url}</span>
+                </div>
+                {enrollResult.certificate_sans.length > 0 && (
+                  <p className="mt-1.5 break-all text-fg-subtle">
+                    {t('pages.agents.certSans', {
+                      sans: enrollResult.certificate_sans.join(', '),
+                    })}
+                  </p>
+                )}
+                {enrollResult.server_tls_name && (
+                  <p className="mt-1 text-fg-subtle">
+                    {t('pages.agents.certTlsName', { name: enrollResult.server_tls_name })}
+                  </p>
+                )}
+                {enrollResult.server_ca_pem && (
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-fg-subtle">{t('pages.agents.certCaHint')}</span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon={<DownloadSimple weight="duotone" className="h-3.5 w-3.5" />}
+                      onClick={() =>
+                        enrollResult.server_ca_pem &&
+                        downloadPem('pingwaf-control-plane.crt', enrollResult.server_ca_pem)
+                      }
+                    >
+                      {t('pages.agents.downloadCa')}
+                    </Button>
+                  </div>
+                )}
+              </div>
+
+              {enrollResult.certificate_warning && (
+                <p className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs leading-relaxed text-fg">
+                  <Warning weight="duotone" className="mt-0.5 h-4 w-4 shrink-0 text-fg-warning" />
+                  <span>{enrollResult.certificate_warning}</span>
+                </p>
+              )}
+
               <CommandBlock
                 caption={t('pages.agents.installDeploy')}
                 command={enrollResult.install_command}
@@ -1375,6 +1461,14 @@ export function AgentsPage() {
                 placeholder={t('pages.agents.nodeNamePlaceholder')}
                 hint={t('pages.agents.nodeNameHint')}
                 onChange={(e) => setEnrollName(e.target.value)}
+              />
+              <Input
+                label={t('pages.agents.controlPlaneAddress')}
+                value={enrollServerUrl}
+                disabled={enroll.isPending}
+                placeholder="https://waf.example.com:9090"
+                hint={t('pages.agents.controlPlaneAddressHint')}
+                onChange={(e) => setEnrollServerUrl(e.target.value)}
               />
             </>
           )}

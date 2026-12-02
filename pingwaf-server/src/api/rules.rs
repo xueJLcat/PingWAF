@@ -515,6 +515,12 @@ async fn create_rule(
     };
 
     let timestamp = chrono::Utc::now();
+    super::ip_groups::validate_expression_groups(
+        &tx,
+        id,
+        &[&payload.expression],
+    )
+    .await?;
     let model = rule::ActiveModel {
         id: Set(Uuid::new_v4()),
         group_id: Set(group_id),
@@ -653,7 +659,12 @@ async fn update_rule(
     }
     active.updated_at = Set(chrono::Utc::now());
 
+    if let Set(expression) = &active.expression {
+        super::ip_groups::validate_expression_groups(&tx, id, &[expression])
+            .await?;
+    }
     let updated = active.update(&tx).await?;
+
     tracing::info!(site_id = %id, rule_id = %target, "rule updated");
     finish_site_change(&state, tx, id, &current.email).await?;
 

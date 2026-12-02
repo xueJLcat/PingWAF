@@ -100,7 +100,7 @@ PINGWAF_CACHE_DIR="/var/lib/pingwaf/cache" \
 pingwaf agent
 ```
 
-纳管密钥在控制台创建（`POST /api/v1/agents/enroll` 会返回安装命令）。空的 `PINGWAF_API_KEY` 只在 all-in-one 模式的回环自动注册中有效。
+纳管密钥在控制台创建（`POST /api/v1/agents/enroll` 返回的安装命令会在控制面使用自签证书时内嵌 CA 并自动补 `--server-tls-name`，粘贴即可连上）。空的 `PINGWAF_API_KEY` 只在 all-in-one 模式的回环自动注册中有效。
 
 当前 agent **未绑定站点**：会收到 API key 属主的全部站点，而不是单个站点；控制面自身的控制台站点（通常上游 `127.0.0.1:9080`）也会下发，在边缘节点上该回环地址没有控制台，站点会 502。尚无按节点绑定站点的 API，部署边缘时应使用专用控制面，或删除边缘不应运行的站点。
 

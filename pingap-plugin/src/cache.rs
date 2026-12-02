@@ -233,9 +233,16 @@ fn collect_request_cookies(
     }
 }
 
-fn compile_cache_rule(rule: &AgentCacheRule) -> Option<CompiledCacheRule> {
-    let expression = parse_expression(&rule.match_expression).ok()?;
-    Some(CompiledCacheRule {
+fn compile_cache_rule(
+    rule: &AgentCacheRule,
+    ip_groups: &HashMap<String, Vec<String>>,
+) -> std::result::Result<CompiledCacheRule, String> {
+    let mut expression = parse_expression(&rule.match_expression)
+        .map_err(|err| err.to_string())?;
+    expression
+        .resolve_ip_groups(ip_groups)
+        .map_err(|err| err.to_string())?;
+    Ok(CompiledCacheRule {
         expression,
         max_ttl: if rule.edge_ttl_seconds > 0 {
             Some(Duration::from_secs(u64::from(rule.edge_ttl_seconds)))
@@ -258,19 +265,26 @@ fn compile_cache_rule(rule: &AgentCacheRule) -> Option<CompiledCacheRule> {
 /// dropped with an error log — one bad rule must not take the site's whole
 /// cache policy down.
 fn build_site_cache_rules(site: &AgentSiteRules) -> SiteCacheRules {
+    // Build the site-scoped lookup once and share it across every cache rule.
+    let ip_groups: HashMap<String, Vec<String>> = site
+        .ip_groups
+        .iter()
+        .map(|group| (group.group_key.clone(), group.ip_ranges.clone()))
+        .collect();
     let mut requirements = Requirements::default();
     let mut rules = Vec::new();
     for rule in site.cache_rules.iter().filter(|r| r.enabled) {
-        match compile_cache_rule(rule) {
-            Some(compiled) => {
+        match compile_cache_rule(rule, &ip_groups) {
+            Ok(compiled) => {
                 requirements = requirements
                     .union(expression_requirements(&compiled.expression));
                 rules.push(compiled);
             },
-            None => error!(
+            Err(err) => error!(
                 rule = %rule.id,
                 expression = %rule.match_expression,
-                "invalid cache rule expression, rule ignored"
+                error = %err,
+                "invalid cache rule expression or IP group, rule ignored"
             ),
         }
     }
@@ -1740,6 +1754,7 @@ purge_ip_list = ["192.168.1.1"]
             downstream_timeout_secs: 60,
             waf_config: None,
             rate_limit_rules: vec![],
+            ip_groups: vec![],
             ip_access_rules: vec![],
             geo_config: None,
             cache_rules,
@@ -1809,6 +1824,42 @@ purge_ip_list = ["192.168.1.1"]
         assert_eq!(None, site.rules[0].max_ttl);
         assert_eq!(None, site.rules[0].browser_ttl);
         assert!(!site.rules[0].cache_eligible);
+    }
+
+    #[test]
+    fn cache_rule_expression_matches_named_ip_group() {
+        let mut site = agent_site_rules(vec![cache_rule(
+            r#"ip.src in ip.src.group("trusted_networks")"#,
+            true,
+        )]);
+        site.ip_groups.push(pingwaf_agent::cache::SiteIpGroup {
+            group_key: "trusted_networks".to_string(),
+            ip_ranges: vec!["203.0.113.0/24".to_string()],
+        });
+        let compiled = build_site_cache_rules(&site);
+        assert_eq!(1, compiled.rules.len());
+
+        let headers = Vec::new();
+        let cookies = Vec::new();
+        let mut member = eval_ctx("/", &headers, &cookies);
+        member.client_ip = "203.0.113.9";
+        member.parsed_ip = Some("203.0.113.9".parse().unwrap());
+        assert!(evaluate(&compiled.rules[0].expression, &member));
+
+        let mut non_member = eval_ctx("/", &headers, &cookies);
+        non_member.client_ip = "198.51.100.7";
+        non_member.parsed_ip = Some("198.51.100.7".parse().unwrap());
+        assert!(!evaluate(&compiled.rules[0].expression, &non_member));
+    }
+
+    #[test]
+    fn cache_rule_with_unknown_ip_group_is_ignored() {
+        let site = agent_site_rules(vec![cache_rule(
+            r#"ip.src in ip.src.group("missing_group")"#,
+            true,
+        )]);
+        let compiled = build_site_cache_rules(&site);
+        assert!(compiled.rules.is_empty());
     }
 
     #[test]

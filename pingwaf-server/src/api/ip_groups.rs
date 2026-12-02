@@ -6,16 +6,18 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use pingwaf_waf::rules::expression::parse_expression;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
-    TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    QueryTrait, Set, TransactionTrait,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::common::{
-    Page, Pagination, load_site_write, non_empty, parse_uuid, require_write,
+    load_site_read, load_site_write, non_empty, parse_uuid, require_write,
+    Page, Pagination,
 };
 use crate::api::error::ApiError;
 use crate::api::sites::touch_site;
@@ -23,8 +25,8 @@ use crate::api::state::AppState;
 use crate::auth::AuthUser;
 use crate::grpc::notify_config_changed;
 use crate::models::{
-    bot_protection, ip_access_rules, ip_group_sites, ip_groups, site,
-    site_routes,
+    bot_protection, cache_rules, ip_access_rules, ip_group_sites, ip_groups,
+    rate_limit_rules, rule, site, site_routes,
 };
 
 /// Valid IP group actions.
@@ -140,6 +142,188 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/ip-groups/{group_id}/sync", post(sync_now))
         .route("/ip-groups/{group_id}/ranges", post(append_range))
+        .route("/sites/{site_id}/ip-groups", get(list_for_site))
+}
+
+/// Enabled groups that are available to expressions for this site.
+pub(crate) fn available_to_site(
+    site_id: Uuid,
+) -> sea_orm::Select<ip_groups::Entity> {
+    let linked_ids = ip_group_sites::Entity::find()
+        .filter(ip_group_sites::Column::SiteId.eq(site_id))
+        .select_only()
+        .column(ip_group_sites::Column::IpGroupId)
+        .into_query();
+
+    ip_groups::Entity::find()
+        .filter(ip_groups::Column::Enabled.eq(true))
+        .filter(
+            ip_groups::Column::IsGlobal
+                .eq(true)
+                .or(ip_groups::Column::Id.in_subquery(linked_ids)),
+        )
+        .order_by_asc(ip_groups::Column::Name)
+}
+
+/// Check group references before accepting an expression from a rule editor.
+pub(crate) async fn validate_expression_groups(
+    txn: &DatabaseTransaction,
+    site_id: Uuid,
+    expressions: &[&str],
+) -> Result<(), ApiError> {
+    let invalid = |err: anyhow::Error| {
+        ApiError::BadRequest(format!("expression is not valid: {err}"))
+            .with_code(crate::api::validation::EXPRESSION_INVALID_CODE)
+    };
+    let mut parsed = expressions
+        .iter()
+        .filter(|expression| !expression.trim().is_empty())
+        .map(|expression| parse_expression(expression).map_err(invalid))
+        .collect::<Result<Vec<_>, _>>()?;
+    let keys: std::collections::HashSet<_> = parsed
+        .iter()
+        .flat_map(|expr| expr.ip_group_keys())
+        .collect();
+    if keys.is_empty() {
+        return Ok(());
+    }
+
+    // Lock the referenced groups until the rule is saved. Lock by key before
+    // reading membership so a concurrent unlink is visible after we wait.
+    let locked = ip_groups::Entity::find()
+        .filter(ip_groups::Column::GroupKey.is_in(keys))
+        .order_by_asc(ip_groups::Column::GroupKey)
+        .select_only()
+        .column(ip_groups::Column::GroupKey)
+        .lock_shared()
+        .into_tuple::<String>()
+        .all(txn)
+        .await?;
+    let groups = available_to_site(site_id)
+        .filter(ip_groups::Column::GroupKey.is_in(locked))
+        .all(txn)
+        .await?
+        .into_iter()
+        .map(|group| (group.group_key, group.ip_ranges))
+        .collect();
+    for expression in &mut parsed {
+        expression.resolve_ip_groups(&groups).map_err(invalid)?;
+    }
+    Ok(())
+}
+
+/// Find sites using a key in any of the supported expression types. The
+/// substring filter narrows the query; only parsed references count.
+async fn expression_sites(
+    db: &impl ConnectionTrait,
+    key: &str,
+) -> Result<Vec<Uuid>, DbErr> {
+    let waf: Vec<(Uuid, String)> = rule::Entity::find()
+        .filter(rule::Column::ManagedRuleId.is_null())
+        .filter(rule::Column::Expression.contains(key))
+        .select_only()
+        .column(rule::Column::SiteId)
+        .column(rule::Column::Expression)
+        .into_tuple()
+        .all(db)
+        .await?;
+    let cache: Vec<(Uuid, String)> = cache_rules::Entity::find()
+        .filter(cache_rules::Column::MatchExpression.contains(key))
+        .select_only()
+        .column(cache_rules::Column::SiteId)
+        .column(cache_rules::Column::MatchExpression)
+        .into_tuple()
+        .all(db)
+        .await?;
+    let rate: Vec<(Uuid, String, String)> =
+        rate_limit_rules::Entity::find()
+            .filter(rate_limit_rules::Column::Expression.contains(key).or(
+                rate_limit_rules::Column::ExceptionExpression.contains(key),
+            ))
+            .select_only()
+            .column(rate_limit_rules::Column::SiteId)
+            .column(rate_limit_rules::Column::Expression)
+            .column(rate_limit_rules::Column::ExceptionExpression)
+            .into_tuple()
+            .all(db)
+            .await?;
+    let references = |expression: &str| {
+        parse_expression(expression)
+            .is_ok_and(|parsed| parsed.ip_group_keys().contains(&key))
+    };
+    let mut ids: Vec<_> = waf
+        .into_iter()
+        .chain(cache)
+        .filter(|(_, expression)| references(expression))
+        .map(|(id, _)| id)
+        .chain(
+            rate.into_iter()
+                .filter(|(_, expression, exception)| {
+                    references(expression) || references(exception)
+                })
+                .map(|(id, _, _)| id),
+        )
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+async fn ensure_expression_scope(
+    db: &impl ConnectionTrait,
+    group: &ip_groups::Model,
+    retained_sites: &[Uuid],
+) -> Result<(), ApiError> {
+    if expression_sites(db, &group.group_key)
+        .await?
+        .iter()
+        .any(|id| !retained_sites.contains(id))
+    {
+        return Err(ApiError::BadRequest(
+            "IP group is used by a WAF, rate-limit or cache expression; remove those references first".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn linked_sites(
+    db: &impl ConnectionTrait,
+    group_id: Uuid,
+) -> Result<Vec<Uuid>, DbErr> {
+    ip_group_sites::Entity::find()
+        .filter(ip_group_sites::Column::IpGroupId.eq(group_id))
+        .select_only()
+        .column(ip_group_sites::Column::SiteId)
+        .into_tuple()
+        .all(db)
+        .await
+}
+
+#[derive(Debug, sea_orm::FromQueryResult, Serialize)]
+struct ExpressionIpGroup {
+    name: String,
+    group_key: String,
+    is_global: bool,
+}
+
+/// `GET /api/v1/sites/{site_id}/ip-groups`
+async fn list_for_site(
+    State(state): State<AppState>,
+    current: AuthUser,
+    Path(site_id): Path<String>,
+) -> Result<Json<Vec<ExpressionIpGroup>>, ApiError> {
+    let id = parse_uuid(&site_id, "site id")?;
+    load_site_read(&state.db, id, &current).await?;
+    let groups = available_to_site(id)
+        .order_by_asc(ip_groups::Column::GroupKey)
+        .select_only()
+        .column(ip_groups::Column::Name)
+        .column(ip_groups::Column::GroupKey)
+        .column(ip_groups::Column::IsGlobal)
+        .into_model()
+        .all(&state.db)
+        .await?;
+    Ok(Json(groups))
 }
 
 const MAX_IP_RANGES: usize = 10_000;
@@ -173,6 +357,30 @@ fn validate_ip_ranges(ranges: &[String]) -> Result<Vec<String>, ApiError> {
         }
     }
     Ok(out)
+}
+
+/// Builds a stable, readable key with a 48-bit UUID suffix.
+/// Keep the slug and suffix rules in sync with migration 000114.
+pub(crate) fn make_group_key(name: &str, id: Uuid) -> String {
+    let mut slug = String::new();
+    let mut separator = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if separator && !slug.is_empty() {
+                slug.push('_');
+            }
+            slug.push(ch.to_ascii_lowercase());
+            separator = false;
+        } else {
+            separator = true;
+        }
+    }
+    if slug.is_empty() {
+        slug.push_str("ip_group");
+    }
+    slug.truncate(100);
+    let suffix = id.simple().to_string();
+    format!("{slug}-{}", &suffix[..12])
 }
 
 fn validate_name(name: &str) -> Result<(), ApiError> {
@@ -303,6 +511,7 @@ async fn create(
     }
 
     let timestamp = chrono::Utc::now();
+    let id = Uuid::new_v4();
     // Groups created through the API are manual or URL subscriptions; the
     // `builtin` kind is reserved for the seeder's snapshot-backed groups.
     let subscription_kind = if source_url.is_some() {
@@ -312,8 +521,9 @@ async fn create(
     };
     let txn = state.db.begin().await?;
     let model = ip_groups::ActiveModel {
-        id: Set(Uuid::new_v4()),
+        id: Set(id),
         name: Set(payload.name.trim().to_string()),
+        group_key: Set(make_group_key(&payload.name, id)),
         description: Set(non_empty(&payload.description)),
         ip_ranges: Set(ip_ranges),
         action: Set(payload.action),
@@ -379,6 +589,12 @@ async fn update(
         ));
     }
     let was_global = row.is_global;
+    if row.enabled && payload.enabled == Some(false) {
+        ensure_expression_scope(&txn, &row, &[]).await?;
+    } else if row.is_global && payload.is_global == Some(false) {
+        let retained = linked_sites(&txn, target).await?;
+        ensure_expression_scope(&txn, &row, &retained).await?;
+    }
     let mut active: ip_groups::ActiveModel = row.into();
 
     if let Some(name) = non_empty(&payload.name) {
@@ -455,6 +671,7 @@ async fn remove(
     let target = parse_uuid(&group_id, "IP group id")?;
     let txn = state.db.begin().await?;
     let group = lock_group(&txn, target).await?;
+    ensure_expression_scope(&txn, &group, &[]).await?;
 
     // The foreign key would reject the delete as well; checking first turns
     // the raw constraint error into something the operator can act on.
@@ -491,9 +708,8 @@ async fn remove(
 
 /// Sites whose agent configuration embeds this group: explicitly associated
 /// sites, sites whose access rules reference it, sites whose routes are
-/// gated on it, sites trusting it for their proxy scope, and sites using it
-/// as their verified-bot source. Used to push config updates after a group
-/// mutation.
+/// gated on it, and sites using it for proxy trust, bot verification or
+/// expressions. Used to push config updates after a group mutation.
 async fn affected_sites(
     db: &impl sea_orm::ConnectionTrait,
     group_id: Uuid,
@@ -559,6 +775,13 @@ async fn affected_sites(
             .map(|(site_id, _)| site_id),
     );
 
+    if let Some(group) = ip_groups::Entity::find_by_id(group_id).one(db).await?
+    {
+        ids.extend(expression_sites(db, &group.group_key).await?);
+    }
+
+    ids.sort();
+    ids.dedup();
     Ok(ids)
 }
 
@@ -664,6 +887,9 @@ async fn replace_group_sites(
         .all(txn)
         .await?;
 
+    if old_site_ids.iter().any(|id| !site_ids.contains(id)) {
+        ensure_expression_scope(txn, group, &site_ids).await?;
+    }
     let previous: std::collections::BTreeSet<_> = old_site_ids.iter().copied().collect();
     let requested: std::collections::BTreeSet<_> = site_ids.into_iter().collect();
     let changed: Vec<_> = previous.symmetric_difference(&requested).copied().collect();
@@ -999,6 +1225,7 @@ pub async fn seed_builtin_groups(
         ip_groups::ActiveModel {
             id: Set(snapshot.group_id),
             name: Set(snapshot.name.to_string()),
+            group_key: Set(make_group_key(snapshot.name, snapshot.group_id)),
             description: Set(Some(snapshot.description.to_string())),
             ip_ranges: Set(snapshot
                 .ranges
@@ -1070,5 +1297,24 @@ mod tests {
         }
         // Valid entries still pass.
         assert!(validate_ip_ranges(&["10.0.0.0/32".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn group_keys_are_readable_stable_and_unique() {
+        let first_id =
+            Uuid::parse_str("12345678-1234-5678-9abc-def012345678").unwrap();
+        let second_id =
+            Uuid::parse_str("87654321-4321-8765-cba9-876543210fed").unwrap();
+
+        assert_eq!(
+            make_group_key("Trusted Networks", first_id),
+            "trusted_networks-123456781234"
+        );
+        assert_ne!(
+            make_group_key("Trusted Networks", first_id),
+            make_group_key("Trusted Networks", second_id)
+        );
+        assert!(make_group_key(&"A".repeat(200), first_id).len() <= 113);
+        assert_eq!(make_group_key("東京", first_id), "ip_group-123456781234");
     }
 }

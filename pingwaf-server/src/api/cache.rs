@@ -205,6 +205,12 @@ async fn create(
         payload.browser_ttl_seconds,
     )?;
 
+    super::ip_groups::validate_expression_groups(
+        &tx,
+        id,
+        &[&payload.match_expression],
+    )
+    .await?;
     let model = cache_rules::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(id),
@@ -290,7 +296,14 @@ async fn update(
         active.enabled = Set(enabled);
     }
 
+    super::ip_groups::validate_expression_groups(
+        &tx,
+        id,
+        &[&effective_expression],
+    )
+    .await?;
     let updated = active.update(&tx).await?;
+
     tracing::info!(site_id = %id, rule_id = %target, "cache rule updated");
     finish_site_change(&state, tx, id, &current.email).await?;
 

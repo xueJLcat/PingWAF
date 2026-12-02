@@ -983,7 +983,14 @@
       "unitHour": "小时",
       "exceptionExpression": "例外表达式",
       "exceptionExpressionHint": "可选排除条件 — 匹配的请求不计入本规则，也不会被本规则限速或质询。上方表达式仍是包含过滤条件。",
-      "exceptionShort": "例外："
+      "exceptionShort": "例外：",
+      "namedIpGroups": "命名 IP 组",
+      "selectIpGroup": "选择已启用的 IP 组",
+      "insertInclusion": "插入到筛选条件",
+      "insertException": "插入到例外条件",
+      "ipGroupsHint": "插入时会使用 AND 连接现有表达式和 IP 组条件。使用前请将所有代理升级到支持命名 IP 组的版本。",
+      "noApplicableIpGroups": "没有可全局使用或分配给此站点的已启用 IP 组。",
+      "ipGroupsLoadFailed": "无法加载此站点的 IP 组。"
     },
     "bot": {
       "title": "Bot 防护",
@@ -1266,6 +1273,7 @@
       }
     },
     "caching": {
+      "insertIpGroup": "插入到匹配表达式",
       "title": "缓存",
       "description": "配置边缘缓存规则并清除缓存内容。",
       "purgeAll": "全部清除",
@@ -2024,6 +2032,16 @@
       "copied": "已复制到剪贴板",
       "copyFailed": "复制失败，请手动复制",
       "enrollNeverExpires": "令牌长期有效：持有者即可注册节点，请妥善保管；删除对应密钥即可吊销。",
+      "controlPlaneAddress": "控制面地址",
+      "controlPlaneAddressHint": "节点连接的 gRPC 地址。默认由当前控制台地址推导；如果 agent 通过其他主机或端口访问控制面，请修改。",
+      "controlPlaneCertificate": "控制面证书",
+      "certSelfSigned": "自签",
+      "certUploaded": "已上传",
+      "certUnknown": "未知",
+      "certSans": "证书 SAN：{{sans}}",
+      "certTlsName": "证书不包含该地址，命令将按 {{name}} 校验。",
+      "certCaHint": "自签证书：命令会内嵌信任锚并在节点上固定；也可以下载后自行传入 --server-ca-cert。",
+      "downloadCa": "下载 CA 证书",
       "done": "完成",
       "probe": {
         "title": "主机探针",

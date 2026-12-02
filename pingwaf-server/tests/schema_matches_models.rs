@@ -55,6 +55,7 @@ async fn every_model_matches_the_migrated_schema() {
     let db = connected().await;
 
     verify_response_rate_migration(&db).await;
+    verify_ip_group_key_migration(&db).await;
 
     probe!(
         &db,
@@ -87,6 +88,7 @@ async fn every_model_matches_the_migrated_schema() {
         pingwaf_server::models::passkey_state::Entity,
         pingwaf_server::models::refresh_token::Entity,
         pingwaf_server::models::cache_rules::Entity,
+        pingwaf_server::models::ip_groups::Entity,
         pingwaf_server::models::rate_limit_rules::Entity,
         pingwaf_server::models::rule_groups::Entity,
         pingwaf_server::models::rule::Entity,
@@ -275,6 +277,75 @@ async fn verify_response_rate_migration(db: &sea_orm::DatabaseConnection) {
     }
 
     println!("Migration 112 reapplies without reactivating response rules");
+
+    txn.rollback().await.unwrap();
+}
+
+/// Exercise backfill and the constraints on a pre-migration IP groups table.
+async fn verify_ip_group_key_migration(db: &sea_orm::DatabaseConnection) {
+    use sea_orm::{
+        ConnectionTrait, DatabaseBackend, Statement, TransactionTrait,
+    };
+    use sea_orm_migration::SchemaManager;
+
+    let migrations = Migrator::migrations();
+    let migration = migrations
+        .iter()
+        .find(|m| m.name().ends_with("000114_ip_group_key"))
+        .expect("IP group key migration is registered");
+    let txn = db.begin().await.unwrap();
+    // Keep the migration's real index name isolated from the migrated schema.
+    txn.execute_unprepared(
+        "CREATE TEMP TABLE ip_groups (id uuid PRIMARY KEY, name text NOT NULL) ON COMMIT DROP;
+         INSERT INTO ip_groups VALUES
+           ('12345678-1111-4000-8000-000000000001', '  Trusted --- Networks  '),
+           ('12345678-2222-4000-8000-000000000002', 'Trusted Networks'),
+           ('12345678-3333-4000-8000-000000000003', '東京')",
+    )
+    .await
+    .unwrap();
+    migration.up(&SchemaManager::new(&txn)).await.unwrap();
+
+    let keys = txn
+        .query_all(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT group_key FROM ip_groups ORDER BY id".to_string(),
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.try_get::<String>("", "group_key").unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        keys,
+        [
+            "trusted_networks-123456781111",
+            "trusted_networks-123456782222",
+            "ip_group-123456783333",
+        ]
+    );
+
+    // A savepoint lets each failing statement be checked independently.
+    let savepoint = txn.begin().await.unwrap();
+    let err = savepoint.execute_unprepared(
+        "UPDATE ip_groups SET group_key = NULL WHERE name = 'Trusted Networks'",
+    ).await.unwrap_err();
+    assert!(err.to_string().contains("null value"));
+    savepoint.rollback().await.unwrap();
+
+    let savepoint = txn.begin().await.unwrap();
+    let err = savepoint
+        .execute_unprepared(
+            "UPDATE ip_groups SET group_key = 'trusted_networks-123456781111'
+         WHERE name = 'Trusted Networks'",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.sql_err(),
+        Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+    ));
+    savepoint.rollback().await.unwrap();
 
     txn.rollback().await.unwrap();
 }

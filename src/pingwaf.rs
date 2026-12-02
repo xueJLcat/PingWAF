@@ -3347,6 +3347,7 @@ mod tests {
             status: pingwaf_agent::cache::SiteStatus::Active,
             downstream_timeout_secs: 60,
             waf_config: None,
+            ip_groups: Vec::new(),
             rate_limit_rules: vec![],
             ip_access_rules: vec![],
             geo_config: None,

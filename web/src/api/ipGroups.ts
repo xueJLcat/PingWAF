@@ -26,6 +26,11 @@ export const ipGroupsApi = {
   inventory: (query: Pick<IpGroupListQuery, 'enabled'> = {}) =>
     readInventory(page => ipGroupsApi.list({ ...query, page, page_size: 200 })),
 
+  listForSite: (siteId: string) =>
+    apiClient.get<Pick<IpGroup, 'name' | 'group_key' | 'is_global'>[]>(
+      `/sites/${siteId}/ip-groups`,
+    ),
+
   create: (data: CreateIpGroupRequest) =>
     apiClient.post<IpGroup>('/ip-groups', data),
 

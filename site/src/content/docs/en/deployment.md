@@ -100,7 +100,7 @@ PINGWAF_CACHE_DIR="/var/lib/pingwaf/cache" \
 pingwaf agent
 ```
 
-Enrollment keys are created from the console (`POST /api/v1/agents/enroll` returns an install command). An empty `PINGWAF_API_KEY` is only valid for loopback auto-registration in all-in-one mode.
+Enrollment keys are created from the console (`POST /api/v1/agents/enroll` returns an install command that embeds the control plane's CA and a `--server-tls-name` when its self-signed certificate requires them, so the pasted block connects without extra flags). An empty `PINGWAF_API_KEY` is only valid for loopback auto-registration in all-in-one mode.
 
 Agents are currently **unbound**: an agent receives every site owned by the API key's owner, not one site. The control plane's own dashboard site (typically `waf.<domain>` with upstream `127.0.0.1:9080`) is included; on an edge that loopback has no dashboard and the site returns 502. There is no per-node site binding yet — use a dedicated control plane or remove sites an edge must not run.
 
