@@ -81,12 +81,6 @@ fn site_domain_conflict(err: ApiError) -> ApiError {
 pub(crate) fn map_site_domain_conflict(err: DbErr) -> ApiError {
     if let Some(db) = crate::api::error::database_error(&err)
     {
-        if matches!(db.code().as_deref(), Some("40001" | "40P01")) {
-            return ApiError::Conflict(
-                "site configuration changed concurrently; retry the request"
-                    .into(),
-            );
-        }
         match db.constraint() {
             Some("sites_custom_ingress_disabled") => return ApiError::BadRequest("custom ingress writes are disabled by the installed database migration".into()).with_code("site.ingress_unavailable"),
             Some("sites_ingress_protocol_conflict") => return ApiError::BadRequest("this port already uses a different protocol".into()).with_code(INGRESS_PROTOCOL_CONFLICT),
@@ -368,7 +362,7 @@ pub struct ListQuery {
 }
 
 /// Missing keys preserve the current ingress; a pair of nulls clears it.
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct IngressFields {
     additional_ingresses: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_present_nullable")]
@@ -479,7 +473,7 @@ pub struct CreateSiteRequest {
     pub downstream_timeout_secs: u32,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct UpdateSiteRequest {
     pub static_draft_id: Option<Uuid>,
     pub site_handler: Option<crate::models::site_handler::SiteHandler>,
@@ -2818,11 +2812,32 @@ async fn update(
     AppJson(payload): AppJson<UpdateSiteRequest>,
 ) -> Result<Json<SiteResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
+    let mut retries = 2;
+    let updated = loop {
+        match update_site_once(&state, &current, id, &headers, payload.clone()).await {
+            // An agent ACK can update a pending publication after this snapshot was
+            // taken. A new transaction rechecks the original user precondition.
+            Err(ApiError::TransactionConflict) if retries > 0 => retries -= 1,
+            result => break result?,
+        }
+    };
+    tracing::info!(%id, "site updated");
+    notify_config_changed(&state, id, Some(&current.email)).await;
+    Ok(Json(updated.into()))
+}
+
+async fn update_site_once(
+    state: &AppState,
+    current: &AuthUser,
+    id: Uuid,
+    headers: &axum::http::HeaderMap,
+    payload: UpdateSiteRequest,
+) -> Result<site::Model, ApiError> {
     let txn = state
         .db
         .begin_with_config(Some(sea_orm::IsolationLevel::RepeatableRead), None)
         .await?;
-    let previous = load_site_read(&txn, id, &current).await?;
+    let previous = load_site_read(&txn, id, current).await?;
     super::static_operations::lock_scope(&txn, previous.user_id).await?;
     crate::config_history::lock_site_change(&txn, id).await.map_err(map_site_domain_conflict)?;
     if let Some(header) = headers.get(axum::http::header::IF_MATCH) {
@@ -2832,16 +2847,14 @@ async fn update(
     let pausing = previous.status == site_status::ACTIVE && payload.status.as_deref().map(str::trim) == Some(site_status::PAUSED)
         && super::static_operations::is_static(&previous);
     let prior_targets = if pausing { Some(super::static_operations::targets(&txn, id).await?) } else { None };
-    let updated = update_in_transaction(&state, &current, &txn, id, payload).await?;
+    let updated = update_in_transaction(state, current, &txn, id, payload).await?;
     if let Some(nodes) = prior_targets {
         super::static_operations::record_pause(&txn, &updated, current.id, nodes).await?;
     } else if super::static_operations::is_static(&updated) {
         super::static_operations::record_publication(&txn,id,current.id).await?;
     }
     txn.commit().await.map_err(map_site_domain_conflict)?;
-    tracing::info!(%id, "site updated");
-    notify_config_changed(&state, id, Some(&current.email)).await;
-    Ok(Json(updated.into()))
+    Ok(updated)
 }
 
 pub(super) async fn update_in_transaction(
@@ -4956,6 +4969,85 @@ pub(crate) async fn check_ingress_writes(state: &AppState, owner: Uuid) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PostgreSQL database"]
+    async fn site_update_retries_concurrent_receipt_postgres() {
+        use sea_orm::{Database, DbBackend, Statement};
+        use sea_orm_migration::MigratorTrait;
+        use std::time::Duration;
+
+        let db = Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let owner = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        db.execute_unprepared(&format!(
+            r#"INSERT INTO users(id,email,password_hash,created_at,updated_at)
+               VALUES ('{owner}','receipt@example.test','unused',now(),now());
+               INSERT INTO sites(id,user_id,name,domain,status,site_handler,ingress_port,ingress_protocol,created_at,updated_at)
+               VALUES ('{id}','{owner}','before','receipt.example.test','paused',
+                        jsonb_build_object('kind','zip','digest',repeat('a',64)),18861,'http',now(),now());
+               INSERT INTO static_site_operations(id,site_id,actor_id,domain,kind)
+               VALUES ('{operation}','{id}','{owner}','receipt.example.test','publish');
+               INSERT INTO static_operation_targets(operation_id,node_id,name,entries,state)
+               VALUES ('{operation}',gen_random_uuid(),'node','[]','pending');"#
+        )).await.unwrap();
+        let sql = |query| Statement::from_string(DbBackend::Postgres, query);
+        let state = AppState::new(db.clone(), Default::default(), crate::grpc::AgentRegistry::new());
+        let admin = AuthUser::new(owner, "receipt@example.test", "admin");
+        let mut headers = axum::http::HeaderMap::new();
+        let token = crate::api::static_operations::site_token(&db, id).await.unwrap();
+        headers.insert("if-match", token.parse().unwrap());
+        let edit = |name: &str| AppJson(UpdateSiteRequest { name: Some(name.into()), ..Default::default() });
+
+        // Hold an uncommitted ACK until the PUT has taken its repeatable-read snapshot
+        // and is waiting on exactly this receipt row.
+        let ack = db.begin().await.unwrap();
+        ack.execute_unprepared(&format!("UPDATE static_operation_targets SET state='applied' WHERE operation_id='{operation}'")).await.unwrap();
+        let pid: i32 = ack.query_one_raw(sql("SELECT pg_backend_pid() AS pid".into())).await.unwrap().unwrap().try_get("", "pid").unwrap();
+        let writer = tokio::spawn(update(State(state.clone()), admin.clone(), Path(id.to_string()), headers.clone(), edit("after")));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiting = db.query_one_raw(sql(format!(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE {pid}=ANY(pg_blocking_pids(pid))
+                     AND query LIKE 'UPDATE static_operation_targets t SET state=%') AS waiting"
+                ))).await.unwrap().unwrap();
+                if waiting.try_get::<bool>("", "waiting").unwrap() { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("site update did not reach the pending ACK");
+        ack.commit().await.unwrap();
+        assert_eq!(writer.await.unwrap().unwrap().0.name, "after");
+
+        let stale = update(State(state.clone()), admin.clone(), Path(id.to_string()), headers.clone(), edit("stale"))
+            .await.unwrap_err();
+        assert!(matches!(stale, ApiError::Conflict(_)));
+
+        // A transaction that keeps aborting must stop. A sequence counts retries
+        // across rollbacks, while the rejected edits must leave no history or operation.
+        db.execute_unprepared("CREATE SEQUENCE receipt_retry_attempts;
+            CREATE FUNCTION reject_receipt_edit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval('receipt_retry_attempts'); RAISE EXCEPTION 'concurrent write' USING ERRCODE='40001'; END $$;
+            CREATE TRIGGER retry_site_edit BEFORE UPDATE ON sites FOR EACH ROW EXECUTE FUNCTION reject_receipt_edit();").await.unwrap();
+        let token = crate::api::static_operations::site_token(&db, id).await.unwrap();
+        headers.insert("if-match", token.parse().unwrap());
+        let exhausted = update(State(state), admin, Path(id.to_string()), headers, edit("aborted")).await.unwrap_err();
+        assert!(matches!(exhausted, ApiError::TransactionConflict));
+        assert_eq!(exhausted.status(), StatusCode::CONFLICT);
+        let row = db.query_one_raw(sql(format!(
+            "SELECT (SELECT last_value FROM receipt_retry_attempts) AS attempts,
+                    (SELECT state FROM static_operation_targets WHERE operation_id='{operation}') AS receipt,
+                    (SELECT count(*) FROM static_site_operations WHERE site_id='{id}') AS operations,
+                    (SELECT count(*) FROM config_versions WHERE site_id='{id}') AS versions,
+                    (SELECT name FROM sites WHERE id='{id}') AS name"
+        ))).await.unwrap().unwrap();
+        assert_eq!(row.try_get::<i64>("", "attempts").unwrap(), 3);
+        assert_eq!(row.try_get::<String>("", "receipt").unwrap(), "applied");
+        assert_eq!(row.try_get::<i64>("", "operations").unwrap(), 2);
+        assert_eq!(row.try_get::<i64>("", "versions").unwrap(), 1);
+        assert_eq!(row.try_get::<String>("", "name").unwrap(), "after");
+    }
 
     #[tokio::test]
     #[ignore = "requires an empty disposable PostgreSQL database"]

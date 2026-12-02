@@ -48,6 +48,8 @@ pub enum ApiError {
     NotFound(String),
     /// Uniqueness violation, e.g. a domain that is already registered.
     Conflict(String),
+    /// PostgreSQL rolled back the transaction after a serialization failure or deadlock.
+    TransactionConflict,
     PreconditionFailed(String),
     /// A budget shared by all callers was exhausted.
     TooManyRequests(String),
@@ -86,7 +88,7 @@ impl ApiError {
             ApiError::Unauthorized(_) => "unauthorized",
             ApiError::Forbidden(_) => "forbidden",
             ApiError::NotFound(_) => "not_found",
-            ApiError::Conflict(_) => "conflict",
+            ApiError::Conflict(_) | ApiError::TransactionConflict => "conflict",
             ApiError::PreconditionFailed(_) => "precondition_failed",
             ApiError::TooManyRequests(_) => "too_many_requests",
             ApiError::Unprocessable(_) => "unprocessable_entity",
@@ -105,7 +107,7 @@ impl ApiError {
             ApiError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
-            ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::Conflict(_) | ApiError::TransactionConflict => StatusCode::CONFLICT,
             ApiError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
             ApiError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             ApiError::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -163,6 +165,7 @@ impl ApiError {
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ApiError::TransactionConflict => f.write_str("configuration changed concurrently; retry the request"),
             ApiError::BadRequest(msg)
             | ApiError::Unauthorized(msg)
             | ApiError::Forbidden(msg)
@@ -216,6 +219,9 @@ impl From<DbErr> for ApiError {
     fn from(err: DbErr) -> Self {
         if let Some(db) = database_error(&err)
         {
+            if matches!(db.code().as_deref(), Some("40001" | "40P01")) {
+                return Self::TransactionConflict;
+            }
             if matches!(db.constraint(), Some("fk_site_ssl_selected_certificate" | "fk_site_certificate_grant")) {
                 return Self::Conflict("Certificate selections or usage grants changed. Reload certificate usage and retry.".into());
             }
