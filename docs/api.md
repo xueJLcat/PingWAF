@@ -3437,6 +3437,18 @@ visible in the event counts and analytics, not only in `access_logs`.
 }
 ```
 
+### GET /logs/security/{id}/capture
+
+Find the retained access log belonging to a security event. The lookup uses
+the event's request ID, site and reporting agent across the retention period,
+including responses that finished after the event list's time window.
+
+The response is `{"status":"found","access_log_id":42}` for a single
+matching request. Read `GET /logs/access/42` for its captured headers and
+bodies. A missing or inconsistent match returns `{"status":"missing"}`.
+Multiple candidates return `{"status":"ambiguous"}`. An unavailable event
+returns HTTP 404. Only administrators can look up events without a site.
+
 ### GET /logs/access
 
 List access-log metadata, newest first. Retrieve the identified row to read

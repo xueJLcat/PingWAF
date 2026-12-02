@@ -140,6 +140,7 @@ pub struct PurgeResult {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/logs/security", get(list_security))
+        .route("/logs/security/{id}/capture", get(event_capture))
         .route("/logs/access", get(list_access))
         .route("/logs/access/{id}", get(get_access))
         .route("/logs/purge", axum::routing::delete(purge))
@@ -603,6 +604,47 @@ async fn list_access(
     )))
 }
 
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum EventCapture {
+    Missing,
+    Ambiguous,
+    Found { access_log_id: i64 },
+}
+
+/// A response can finish outside the event listing's window. Search the
+/// retained request-ID index in the event's exact site and agent scope.
+async fn event_capture(
+    State(state): State<AppState>,
+    current: AuthUser,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Result<Json<EventCapture>, ApiError> {
+    let rows = query_all(&state.db, "
+        SELECT a.id, COALESCE(a.client_ip=e.client_ip AND a.method=e.method
+               AND (NULLIF(e.host,'') IS NULL OR a.host=e.host)
+               AND (NULLIF(e.path,'') IS NULL OR a.path=e.path),false) AS matches
+        FROM security_events e
+        LEFT JOIN LATERAL (
+            SELECT id,client_ip,method,host,path FROM access_logs
+            WHERE request_id=e.request_id AND NULLIF(btrim(e.request_id),'') IS NOT NULL
+              AND site_id IS NOT DISTINCT FROM e.site_id
+              AND agent_id IS NOT DISTINCT FROM e.agent_id
+            LIMIT 2
+        ) a ON true
+        WHERE e.id=$1 AND ($2 OR EXISTS (
+            SELECT FROM sites s WHERE s.id=e.site_id AND s.user_id=$3
+        ))", vec![id.into(), current.is_admin().into(), current.id.into()]).await?;
+    let result = match rows.as_slice() {
+        [] => return Err(ApiError::NotFound("security event not found".into())),
+        [row] => match row.try_get::<Option<i64>>("", "id")? {
+            Some(access_log_id) if row.try_get::<bool>("", "matches")? => EventCapture::Found { access_log_id },
+            _ => EventCapture::Missing,
+        },
+        _ => EventCapture::Ambiguous,
+    };
+    Ok(Json(result))
+}
+
 /// `GET /api/v1/logs/access/{id}` — one full access-log record.
 ///
 /// The list endpoint returns [`AccessLogSummary`] rows; the detail view
@@ -861,6 +903,48 @@ async fn run_retention_sweep(state: &AppState) -> Result<(), ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn event_capture_across_list_window_postgres() {
+        use axum::extract::Path;
+        use sea_orm::{ConnectionTrait, Database};
+        use sea_orm_migration::MigratorTrait;
+
+        let db = Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let owner = AuthUser::new(Uuid::new_v4(), "capture@example.test", "user");
+        let outsider = AuthUser::new(Uuid::new_v4(), "other@example.test", "user");
+        let admin = AuthUser::new(Uuid::new_v4(), "admin@example.test", "admin");
+        let site = Uuid::new_v4();
+        db.execute_unprepared(&format!("
+            INSERT INTO users(id,email,password_hash,created_at,updated_at)
+            VALUES ('{}','capture@example.test','unused',now(),now());
+            INSERT INTO sites(id,user_id,name,domain,created_at,updated_at)
+            VALUES ('{site}','{}','capture','capture.example.test',now(),now());
+            INSERT INTO security_events(id,site_id,timestamp,client_ip,method,action,created_at,request_id)
+            VALUES (1,'{site}','2026-01-01 10:59:59+00','192.0.2.1','GET','log',now(),'same'),
+                   (2,NULL,'2026-01-01 10:59:59+00','192.0.2.1','GET','log',now(),'same');
+            INSERT INTO access_logs(id,site_id,timestamp,client_ip,method,request_id)
+            VALUES (21,'{site}','2026-01-01 11:00:01+00','192.0.2.1','GET','same'),
+                   (22,NULL,'2026-01-01 11:00:01+00','192.0.2.1','GET','same')",
+            owner.id, owner.id)).await.unwrap();
+        let state = State(AppState::new(db.clone(), Default::default(), crate::grpc::AgentRegistry::new()));
+        let window = serde_json::json!({"site_id":site,"from":"2026-01-01T10:00:00Z","to":"2026-01-01T11:00:00Z"});
+        let events = list_security(state.clone(), owner.clone(), Query(serde_json::from_value(window.clone()).unwrap())).await.unwrap();
+        assert_eq!(events.items.len(), 1);
+        let access = list_access(state.clone(), owner.clone(), Query(serde_json::from_value(window).unwrap())).await.unwrap();
+        assert!(access.items.is_empty());
+        let find = |user, id| event_capture(state.clone(), user, Path(id));
+        assert_eq!(find(owner.clone(), 1).await.unwrap().0, EventCapture::Found { access_log_id: 21 });
+        assert_eq!(find(admin, 2).await.unwrap().0, EventCapture::Found { access_log_id: 22 });
+        for (viewer, id) in [(owner.clone(), 2), (outsider, 1)] {
+            assert_eq!(find(viewer, id).await.unwrap_err().status(), axum::http::StatusCode::NOT_FOUND);
+        }
+        db.execute_unprepared(&format!("INSERT INTO access_logs(id,site_id,timestamp,client_ip,method,request_id)
+            VALUES (23,'{site}','2025-12-10 00:00:00+00','192.0.2.1','GET','same')")).await.unwrap();
+        assert_eq!(find(owner, 1).await.unwrap().0, EventCapture::Ambiguous);
+    }
 
     #[test]
     fn default_window_is_the_last_day() {

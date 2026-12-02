@@ -8,6 +8,8 @@ import type {
   SecurityEvent,
 } from './types'
 
+type EventCapture = { status: 'missing' } | { status: 'ambiguous' } | { status: 'found'; access_log_id: number }
+
 /**
  * Logs — `/api/v1/logs/*`.
  *
@@ -21,6 +23,7 @@ import type {
 export const logsApi = {
   securityEvents: (params: LogQueryParams = {}) =>
     apiClient.get<Page<SecurityEvent>>('/logs/security', { query: params }),
+  eventCapture: (id: number) => apiClient.get<EventCapture>(`/logs/security/${id}/capture`),
 
   accessLogs: (params: LogQueryParams = {}) =>
     apiClient.get<Page<AccessLogSummary>>('/logs/access', { query: params }),
@@ -41,22 +44,11 @@ export async function readAccessLogPage(ids: readonly number[]): Promise<AccessL
   return items
 }
 
-export async function readEventCapture(event: SecurityEvent, from?: string, to?: string) {
+export async function readEventCapture(event: SecurityEvent) {
   if (!event.request_id) return { status: 'missing' } as const
-  const result = await logsApi.accessLogs({
-    request_id: event.request_id,
-    ...(event.site_id ? { site_id: event.site_id } : { unassigned: true }),
-    agent_id: event.agent_id ?? undefined,
-    from, to, page_size: 2,
-  })
-  if (result.total > 1 || result.items.length > 1) return { status: 'ambiguous' } as const
-  const row = result.items[0]
-  if (!row || row.request_id !== event.request_id || row.site_id !== event.site_id ||
-      row.agent_id !== event.agent_id || row.client_ip !== event.client_ip || row.method !== event.method ||
-      (event.host && row.host !== event.host) || (event.path && row.path !== event.path)) {
-    return { status: 'missing' } as const
-  }
-  return { status: 'found', log: await logsApi.accessLogDetail(row.id) } as const
+  const capture = await logsApi.eventCapture(event.id)
+  if (capture.status !== 'found') return capture
+  return { status: 'found', log: await logsApi.accessLogDetail(capture.access_log_id) } as const
 }
 
 /**

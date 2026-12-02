@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { logsApi, readAccessLogPage, readEventCapture } from './logs'
-import type { AccessLogSummary, Page, SecurityEvent } from './types'
+import type { AccessLogSummary, SecurityEvent } from './types'
 
 const event: SecurityEvent = {
   request_id: 'request', site_id: 'site-a', agent_id: 'agent-a', method: 'POST',
@@ -16,32 +16,25 @@ const summary: AccessLogSummary = {
   request_body_truncated: null, scheme: null, protocol: null, response_body_size: null,
   response_body_truncated: null,
 }
-const page = (items: AccessLogSummary[]): Page<AccessLogSummary> => ({
-  items, total: items.length, page: 1, page_size: 2,
-})
 afterEach(() => vi.restoreAllMocks())
 
 describe('security event capture', () => {
   it('resolves a unique site and node match to the full row ID', async () => {
-    const list = vi.spyOn(logsApi, 'accessLogs').mockResolvedValue(page([summary]))
+    const lookup = vi.spyOn(logsApi, 'eventCapture').mockResolvedValue({ status: 'found', access_log_id: summary.id })
     const log = { ...summary, request_body: 'captured', response_body: null }
     vi.spyOn(logsApi, 'accessLogDetail').mockResolvedValue(log)
-    expect(await readEventCapture(event, 'begin', 'end')).toEqual({ status: 'found', log })
-    expect(list).toHaveBeenCalledWith({
-      site_id: 'site-a', agent_id: 'agent-a', request_id: 'request', page_size: 2, from: 'begin', to: 'end',
-    })
+    expect(await readEventCapture(event)).toEqual({ status: 'found', log })
+    expect(lookup).toHaveBeenCalledWith(event.id)
   })
   it('never opens another capture for a duplicate, missing or inconsistent match', async () => {
-    const list = vi.spyOn(logsApi, 'accessLogs')
+    const lookup = vi.spyOn(logsApi, 'eventCapture')
     const detail = vi.spyOn(logsApi, 'accessLogDetail')
-    list.mockResolvedValueOnce(page([summary, { ...summary, id: 16 }]))
+    lookup.mockResolvedValueOnce({ status: 'ambiguous' })
     expect(await readEventCapture(event)).toEqual({ status: 'ambiguous' })
-    list.mockResolvedValueOnce(page([{ ...summary, agent_id: 'different' }]))
+    lookup.mockResolvedValueOnce({ status: 'missing' })
     expect(await readEventCapture(event)).toEqual({ status: 'missing' })
-    list.mockResolvedValueOnce(page([]))
-    expect(await readEventCapture({ ...event, site_id: null })).toEqual({ status: 'missing' })
-    expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ unassigned: true }))
     expect(await readEventCapture({ ...event, request_id: null })).toEqual({ status: 'missing' })
+    expect(lookup).toHaveBeenCalledTimes(2)
     expect(detail).not.toHaveBeenCalled()
   })
 })

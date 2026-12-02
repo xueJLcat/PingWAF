@@ -1021,10 +1021,11 @@ rule are described under [Challenges](#challenges-cc-protection).
 ### Viewing Logs
 
 Open an access row to fetch its captured headers and bodies by row ID. From a
-security event, the console searches for its request ID within the selected
-site (or unassigned traffic), reporting agent and time window. It checks the
-request metadata before showing the capture. Missing or ambiguous matches
-are identified in the detail panel.
+security event, the console locates the capture using the event's request ID,
+site (or unassigned traffic), reporting node and request metadata. You can
+inspect a matching access record even when its timestamp falls outside the
+current list filter. Missing or ambiguous matches are identified in the
+detail panel.
 
 **Export JSON** saves the rows visible on the current page in their displayed
 order. Access-log exports fetch the full capture for each row ID. If a row

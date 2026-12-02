@@ -758,8 +758,8 @@ export function LogsPage() {
   // The security dialog replays the raw request captured by the matching
   // access row, so one capture (headers, cookies, body) serves both views.
   const rawRequestQuery = useQuery({
-    queryKey: ['logs', 'event-capture', selectedEvent?.id, params.from, params.to],
-    queryFn: () => readEventCapture(selectedEvent!, params.from, params.to),
+    queryKey: ['logs', 'event-capture', selectedEvent?.id],
+    queryFn: () => readEventCapture(selectedEvent!),
     enabled: Boolean(selectedEvent?.request_id),
   })
   const capture = rawRequestQuery.data
