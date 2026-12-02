@@ -11,9 +11,10 @@ use sea_orm::{ConnectionTrait, DbErr, Statement, Value as DbValue};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-pub const SNAPSHOT_SCHEMA: i64 = 4;
-pub const INSTANCE_SETTING_KEYS: [&str; 3] =
-    ["notification_settings", "login_security", "passkey_enabled"];
+pub const SNAPSHOT_SCHEMA: i64 = 5;
+const LEGACY_KEYS: &[&str] = &["notification_settings", "login_security", "passkey_enabled"];
+const HEADER_KEY: &str = crate::api::server_header_settings::SETTINGS_KEY;
+const DEPLOYMENT_KEYS: &[&str] = &["notification_settings", "login_security", "passkey_enabled", HEADER_KEY];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VersionScope {
@@ -60,7 +61,7 @@ pub enum Filter {
     SiteId,
     All,
     Singleton,
-    InstanceKeys,
+    InstanceKeys(&'static [&'static str]),
 }
 
 #[derive(Debug)]
@@ -247,6 +248,16 @@ pub static GLOBAL_TABLES: &[TableSpec] = &[
     global("error_pages", "status_code"),
 ];
 
+const fn instance_settings(keys: &'static [&'static str], scopes: &'static [ScopeKind]) -> TableSpec {
+    TableSpec {
+        name: "instance_settings", scopes, filter: Filter::InstanceKeys(keys),
+        layer: 1, key: Some("key"), order: "key", secrets: &[],
+    }
+}
+
+static GLOBAL_INSTANCE_SETTINGS: TableSpec = instance_settings(&[HEADER_KEY], GD);
+static LEGACY_INSTANCE_SETTINGS: TableSpec = instance_settings(LEGACY_KEYS, D);
+
 pub static DEPLOYMENT_ONLY_TABLES: &[TableSpec] = &[
     deployment("node_listener_policies", 3, "id"),
     deployment("node_listener_overrides", 4, "id"),
@@ -289,15 +300,7 @@ pub static DEPLOYMENT_ONLY_TABLES: &[TableSpec] = &[
         secrets: &["key_pem"],
         ..deployment("control_plane_certificates", 1, "id")
     },
-    TableSpec {
-        name: "instance_settings",
-        scopes: D,
-        filter: Filter::InstanceKeys,
-        layer: 1,
-        key: Some("key"),
-        order: "key",
-        secrets: &[],
-    },
+    instance_settings(DEPLOYMENT_KEYS, D),
     // The credential and the pairing token are only ever stored as digests,
     // but they are still credential material: a restore brings the connector
     // back without a re-pair, and a backup dump must not carry them in clear
@@ -309,6 +312,10 @@ pub static DEPLOYMENT_ONLY_TABLES: &[TableSpec] = &[
 ];
 
 pub fn tables_for(scope: VersionScope) -> Vec<&'static TableSpec> {
+    tables_for_schema(scope, SNAPSHOT_SCHEMA)
+}
+
+pub(crate) fn tables_for_schema(scope: VersionScope, schema: i64) -> Vec<&'static TableSpec> {
     let mut tables: Vec<_> = match scope {
         VersionScope::Site(_) => SITE_TABLES.iter().collect(),
         VersionScope::Global => GLOBAL_TABLES.iter().collect(),
@@ -318,6 +325,13 @@ pub fn tables_for(scope: VersionScope) -> Vec<&'static TableSpec> {
             .chain(DEPLOYMENT_ONLY_TABLES)
             .collect(),
     };
+    if scope == VersionScope::Global && schema >= 5 {
+        tables.push(&GLOBAL_INSTANCE_SETTINGS);
+    } else if scope == VersionScope::Deployment && schema < 5 {
+        if let Some(spec) = tables.iter_mut().find(|spec| spec.name == "instance_settings") {
+            *spec = &LEGACY_INSTANCE_SETTINGS;
+        }
+    }
     tables.sort_by_key(|table| table.layer);
     tables
 }
@@ -381,13 +395,9 @@ pub(crate) async fn query_rows<C: ConnectionTrait>(
             values.push(id.into());
         },
         (Filter::Singleton, _) => sql.push_str(" WHERE t.id = 1"),
-        (Filter::InstanceKeys, _) => {
-            let keys = INSTANCE_SETTING_KEYS
-                .iter()
-                .map(|key| format!("'{key}'"))
-                .collect::<Vec<_>>()
-                .join(",");
-            sql.push_str(&format!(" WHERE t.key IN ({keys})"));
+        (Filter::InstanceKeys(keys), _) => {
+            sql.push_str(" WHERE t.key = ANY($1::text[])");
+            values.push(keys.iter().map(|key| key.to_string()).collect::<Vec<_>>().into());
         },
         _ => {},
     }
@@ -517,7 +527,7 @@ pub fn normalise_tables(
                 .or_insert_with(|| Value::Array(vec![site.clone()]));
         }
     }
-    let allowed: BTreeSet<_> = tables_for(scope)
+    let allowed: BTreeSet<_> = tables_for_schema(scope, schema)
         .into_iter()
         .map(|table| table.name)
         .collect();
@@ -624,6 +634,8 @@ mod tests {
 
     #[test]
     fn jwt_secret_is_not_an_instance_configuration_key() {
-        assert!(!INSTANCE_SETTING_KEYS.contains(&"jwt_secret"));
+        assert!(!DEPLOYMENT_KEYS.contains(&"jwt_secret"));
+        assert!(!LEGACY_KEYS.contains(&HEADER_KEY));
+        assert_eq!(GLOBAL_INSTANCE_SETTINGS.filter, Filter::InstanceKeys(&[HEADER_KEY]));
     }
 }

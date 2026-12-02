@@ -30,7 +30,7 @@ use crate::api::{defense, self_protection, sites};
 use crate::grpc::{notify_all_config_changed, notify_config_changed};
 use crate::models::{
     access_log, agent, agent_status, control_plane_access_log,
-    defense_settings, ip_groups, security_event, site, site_certificates,
+    ip_groups, security_event, site, site_certificates,
     site_status,
 };
 
@@ -943,13 +943,13 @@ async fn set_observation_mode(
         .and_then(Value::as_bool)
         .ok_or_else(|| "'enabled' (boolean) is required".to_string())?;
 
-    let row = defense::load(&ctx.state.db).await.map_err(api_error)?;
-    let previous = row.observation_mode;
+    let (_, previous) = defense::save_settings(
+        &ctx.state.db,
+        defense::UpdateDefenseRequest { observation_mode: Some(enabled), default_fail_open: None },
+        ctx.actor,
+        crate::models::config_version::source::API,
+    ).await.map_err(api_error)?;
     if previous != enabled {
-        let mut active: defense_settings::ActiveModel = row.into();
-        active.observation_mode = Set(enabled);
-        active.updated_at = Set(Utc::now());
-        active.update(&ctx.state.db).await.map_err(db_error)?;
         notify_all_config_changed(ctx.state, Some(ctx.actor)).await;
         tracing::info!(
             actor = %ctx.actor,

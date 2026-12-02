@@ -8,6 +8,7 @@ use axum::{Json, Router};
 use sea_orm::TransactionTrait;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::api::error::ApiError;
@@ -278,6 +279,20 @@ async fn prepare_preview(
     Ok(plan)
 }
 
+fn preview_token(plan: &config_restore::RestorePlan, backup_id: Uuid, actor_id: Uuid) -> String {
+    let mut hash = Sha256::new();
+    hash.update(backup_id.as_bytes());
+    hash.update(actor_id.as_bytes());
+    hash.update(plan.state_digest.as_bytes());
+    hex::encode(hash.finalize())
+}
+
+fn confirmed_preview(plan: &config_restore::RestorePlan, backup_id: Uuid, actor_id: Uuid) -> Value {
+    let mut view = config_restore::preview(plan);
+    view["preview_token"] = json!(preview_token(plan, backup_id, actor_id));
+    view
+}
+
 async fn upload_backup_file(
     State(state): State<AppState>,
     current: AuthUser,
@@ -355,13 +370,19 @@ async fn upload_backup_file(
     .map_err(backup_error)?;
     Ok(Json(json!({
         "backup": backup,
-        "preview": config_restore::preview(&plan),
+        "preview": confirmed_preview(&plan, backup.id, current.id),
     })))
 }
 
 #[derive(Debug, Deserialize)]
 struct RestorePasswordRequest {
     password: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfirmRestoreRequest {
+    password: String,
+    preview_token: Option<String>,
 }
 
 async fn preview_restore(
@@ -380,16 +401,19 @@ async fn preview_restore(
             .await
             .map_err(backup_error)?;
     let plan = prepare_preview(&state, &current, scope, &snapshot).await?;
-    Ok(Json(config_restore::preview(&plan)))
+    Ok(Json(confirmed_preview(&plan, backup_id, current.id)))
 }
 
 async fn restore_backup(
     State(state): State<AppState>,
     current: AuthUser,
     Path(backup_id): Path<Uuid>,
-    Json(payload): Json<RestorePasswordRequest>,
+    Json(payload): Json<ConfirmRestoreRequest>,
 ) -> Result<Json<Value>, ApiError> {
     current.require_admin().map_err(ApiError::from)?;
+    let confirmation = payload.preview_token.as_deref().ok_or_else(|| {
+        ApiError::Conflict("Preview the backup and confirm the current changes before restoring".into())
+    })?;
     let backup = config_backup::load_backup(&state.db, backup_id)
         .await
         .map_err(backup_error)?;
@@ -406,14 +430,9 @@ async fn restore_backup(
         .db
         .begin_with_config(Some(sea_orm::IsolationLevel::Serializable), None)
         .await?;
-    let pre_restore = config_backup::create_pre_restore_record_in_transaction(
-        &txn,
-        scope,
-        &payload.password,
-        Some(&format!("pre-restore:{backup_id}")),
-    )
-    .await
-    .map_err(backup_error)?;
+    if scope.column_value().is_none() {
+        config_history::lock_global_changes(&txn).await?;
+    }
     let plan = config_restore::prepare_restore_with_agents(
         &txn,
         &state.agents,
@@ -422,7 +441,23 @@ async fn restore_backup(
         restore_options(&current, scope),
     )
     .await?;
+    if preview_token(&plan, backup_id, current.id) != confirmation {
+        return Err(ApiError::Conflict("Configuration changed since preview. Review the current changes and confirm again".into()));
+    }
+    let pre_restore = config_backup::create_pre_restore_record_in_transaction(
+        &txn,
+        scope,
+        &payload.password,
+        Some(&format!("pre-restore:{backup_id}")),
+    )
+    .await
+    .map_err(backup_error)?;
     config_restore::apply_restore(&txn, plan).await?;
+    let global_version = if scope.column_value().is_none() {
+        config_history::record_global_change(&txn, "restore", Some(&current.email)).await?
+    } else {
+        None
+    };
     txn.commit()
         .await
         .map_err(crate::api::sites::map_site_domain_conflict)?;
@@ -460,18 +495,16 @@ async fn restore_backup(
             post_warnings.push(format!("TLS reload failed: {error}"));
         }
     }
-    let new_version = config_history::record_version(
-        &state.db,
-        scope,
-        "restore",
-        Some(&current.email),
-        "",
-    )
-    .await
-    .unwrap_or_else(|error| {
-        tracing::warn!(error = %error, "restore succeeded but its history row failed");
-        None
-    });
+    let new_version = if scope == VersionScope::Global {
+        global_version
+    } else {
+        config_history::record_version(&state.db, scope, "restore", Some(&current.email), "")
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(error = %error, "restore succeeded but its history row failed");
+                None
+            })
+    };
 
     Ok(Json(json!({
         "restored": true,
@@ -479,4 +512,56 @@ async fn restore_backup(
         "new_version": new_version,
         "warnings": post_warnings,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::server_header_settings;
+    use crate::config_catalog;
+    use sea_orm::{ConnectionTrait, Database};
+    use sea_orm_migration::MigratorTrait;
+
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PostgreSQL database"]
+    async fn restore_confirmation_and_legacy_header_postgres() {
+        let db = Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let state = State(AppState::new(db.clone(), Default::default(), crate::grpc::AgentRegistry::new()));
+        let admin = AuthUser::new(Uuid::new_v4(), "admin@example.test", "admin");
+        let password = Uuid::new_v4().to_string();
+        db.execute_unprepared(r#"INSERT INTO instance_settings(key,value,updated_at)
+            VALUES ('response.server_header','{"mode":"custom","value":"Original"}',now())"#).await.unwrap();
+        let mut legacy = config_catalog::capture(&db, VersionScope::Deployment, true).await.unwrap();
+        legacy["schema"] = json!(4);
+        legacy["tables"]["instance_settings"].as_array_mut().unwrap()
+            .retain(|row| row["key"] != server_header_settings::SETTINGS_KEY);
+        let backup = config_backup::create_backup_record(&db, VersionScope::Deployment, &password, None, None)
+            .await.unwrap();
+        let preview = || preview_restore(state.clone(), admin.clone(), Path(backup.id),
+            Json(RestorePasswordRequest { password: password.clone() }));
+        let restore = |token: Option<String>| restore_backup(state.clone(), admin.clone(), Path(backup.id),
+            Json(ConfirmRestoreRequest { password: password.clone(), preview_token: token }));
+        let first = preview().await.unwrap().0;
+        db.execute_unprepared(r#"UPDATE instance_settings SET value='{"mode":"hidden","value":""}'
+            WHERE key='response.server_header'"#).await.unwrap();
+        assert!(matches!(restore(None).await, Err(ApiError::Conflict(_))));
+        assert!(matches!(restore(first["preview_token"].as_str().map(str::to_owned)).await, Err(ApiError::Conflict(_))));
+        assert_eq!(config_backup::list_backups(&db).await.unwrap().len(), 1);
+        assert_eq!(server_header_settings::load(&db).await.unwrap().mode, "hidden");
+        let second = preview().await.unwrap().0;
+        assert_ne!(first["preview_token"], second["preview_token"]);
+        db.execute_unprepared("UPDATE instance_settings SET updated_at=now() WHERE key='response.server_header'")
+            .await.unwrap();
+        let result = restore(second["preview_token"].as_str().map(str::to_owned)).await.unwrap();
+        assert_eq!(result.0["restored"], true);
+        assert_eq!(server_header_settings::load(&db).await.unwrap().value, "Original");
+
+        let tx = db.begin().await.unwrap();
+        let plan = config_restore::prepare_restore(&tx, VersionScope::Deployment, &legacy,
+            RestoreOptions::default()).await.unwrap();
+        config_restore::apply_restore(&tx, plan).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(server_header_settings::load(&db).await.unwrap().value, "Original");
+    }
 }

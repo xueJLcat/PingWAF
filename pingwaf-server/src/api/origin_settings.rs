@@ -63,12 +63,14 @@ async fn update(
         return Err(ApiError::BadRequest("provide verify_cert".to_string()));
     };
 
-    let row = load(&state.db).await?;
+    let tx = crate::config_history::begin_global_change(&state.db).await?;
+    let row = load(&tx).await?;
     let mut active: origin_settings::ActiveModel = row.into();
     active.verify_cert = Set(verify_cert);
     active.updated_at = Set(Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
+    crate::config_history::commit_global_change(tx, &current.email).await?;
     tracing::info!(
         actor = %current.id,
         verify_cert = updated.verify_cert,
@@ -93,7 +95,7 @@ async fn update(
 /// failing it closed would 502 every HTTPS origin over a transient database
 /// problem.
 pub async fn load(
-    db: &sea_orm::DatabaseConnection,
+    db: &impl sea_orm::ConnectionTrait,
 ) -> Result<origin_settings::Model, ApiError> {
     if let Some(row) = origin_settings::Entity::find_by_id(SETTINGS_ID)
         .one(db)

@@ -13,7 +13,7 @@ use axum::Json;
 use axum::Router;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -207,7 +207,8 @@ async fn create(
             "name must be 1-200 characters".to_string(),
         ));
     }
-    if scope_status_taken(&state.db, &payload.scope, payload.status_code, None)
+    let tx = crate::config_history::begin_global_change(&state.db).await?;
+    if scope_status_taken(&tx, &payload.scope, payload.status_code, None)
         .await?
     {
         return Err(ApiError::Conflict(format!(
@@ -228,9 +229,10 @@ async fn create(
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
+    crate::config_history::commit_global_change(tx, &current.email).await?;
     tracing::info!(page_id = %model.id, status_code = model.status_code, "error page created");
     notify_all_config_changed(&state, Some(&current.email)).await;
 
@@ -247,7 +249,7 @@ async fn update(
     current.require_admin().map_err(ApiError::from)?;
     let target = parse_uuid(&page_id, "error page id")?;
 
-    let tx = state.db.begin().await?;
+    let tx = crate::config_history::begin_global_change(&state.db).await?;
     let row = error_pages::Entity::find_by_id(target)
         .lock_exclusive()
         .one(&tx).await?
@@ -312,7 +314,7 @@ async fn update(
     active.updated_at = Set(chrono::Utc::now());
 
     let updated = active.update(&tx).await?;
-    tx.commit().await?;
+    crate::config_history::commit_global_change(tx, &current.email).await?;
     tracing::info!(page_id = %target, "error page updated");
     notify_all_config_changed(&state, Some(&current.email)).await;
 
@@ -327,28 +329,17 @@ async fn remove(
 ) -> Result<Response, ApiError> {
     current.require_admin().map_err(ApiError::from)?;
     let target = parse_uuid(&page_id, "error page id")?;
-    find(&state, target).await?;
-
-    error_pages::Entity::delete_by_id(target)
-        .exec(&state.db)
-        .await?;
+    let tx = crate::config_history::begin_global_change(&state.db).await?;
+    let deleted = error_pages::Entity::delete_by_id(target).exec(&tx).await?;
+    if deleted.rows_affected == 0 {
+        return Err(ApiError::NotFound(format!("error page {target} not found")));
+    }
+    crate::config_history::commit_global_change(tx, &current.email).await?;
 
     tracing::info!(page_id = %target, "error page deleted");
     notify_all_config_changed(&state, Some(&current.email)).await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
-}
-
-async fn find(
-    state: &AppState,
-    page_id: Uuid,
-) -> Result<error_pages::Model, ApiError> {
-    error_pages::Entity::find_by_id(page_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| {
-            ApiError::NotFound(format!("error page {page_id} not found"))
-        })
 }
 
 #[cfg(test)]

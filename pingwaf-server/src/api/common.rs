@@ -945,6 +945,7 @@ mod tests {
             plan: "free".to_string(),
             cache_quota_mb: 1024,
             cache_max_file_size_mb: None,
+            cache_enabled: None,
             cache_type_limits_mb: None,
             cache_type_policy: None,
             image_optimization: None,

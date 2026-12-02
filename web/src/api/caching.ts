@@ -1,4 +1,5 @@
 import { apiClient } from './client'
+import { readInventory } from './pagination'
 import type {
   CacheRule,
   CacheSettings,
@@ -26,6 +27,8 @@ export interface SeedCacheDefaultsResult {
  * and every hostname of the site shares it.
  */
 export const cachingApi = {
+  ruleInventory: (siteId: string) =>
+    readInventory(page => cachingApi.listRules(siteId, { page })),
   listRules: (siteId: string, query: PaginationQuery = {}) =>
     apiClient.get<Page<CacheRule>>(`/sites/${siteId}/cache-rules`, {
       query: { page_size: 200, ...query },

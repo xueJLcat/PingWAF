@@ -10,6 +10,7 @@ use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbErr, Statement, Value as DbValue,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::api::capabilities::{
@@ -22,7 +23,7 @@ use crate::api::validation::{
 };
 use crate::config_catalog::{
     merge_shallow, normalise_tables, query_rows, rows_for, spec_for,
-    tables_for, Filter, TableSpec, VersionScope, INSTANCE_SETTING_KEYS,
+    tables_for_schema, Filter, TableSpec, VersionScope,
 };
 
 /// Errors [`prepare_restore`] can produce.
@@ -113,6 +114,7 @@ pub struct PreparedTable {
 #[derive(Debug)]
 pub struct RestorePlan {
     pub scope: VersionScope,
+    pub(crate) state_digest: String,
     pub tables: Vec<PreparedTable>,
     pub prune_site_ids: Vec<Uuid>,
     pub owner_changes: Vec<Value>,
@@ -334,6 +336,14 @@ async fn merge_row<C: ConnectionTrait>(
         }
         if columns.contains_key("additional_ingresses") && row.get("additional_ingresses").is_none() {
             object.insert("additional_ingresses".into(), json!([]));
+        }
+        // An older backup carries the effective policy in its rules and category
+        // settings. Do not inherit a subsequently saved live override.
+        if columns.contains_key("cache_enabled") && row.get("cache_enabled").is_none() {
+            object.insert("cache_enabled".into(), Value::Null);
+            if row.get("cache_type_policy").is_none() {
+                object.insert("cache_type_policy".into(), Value::Null);
+            }
         }
     }
     for (field, info) in columns {
@@ -1063,7 +1073,7 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
 ) -> Result<RestorePlan, DbErr> {
     let (schema, tables) = normalise_tables(snapshot, scope)?;
     if scope == VersionScope::Deployment && schema >= 2 {
-        let missing: Vec<_> = tables_for(scope)
+        let missing: Vec<_> = tables_for_schema(scope, schema)
             .into_iter()
             .filter(|spec| match spec.name {
                 "node_listener_policies" | "node_listener_overrides" => schema >= 3,
@@ -1103,6 +1113,7 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
             .collect()
     };
     let mut prepared = Vec::new();
+    let mut state_digest = Sha256::new();
     let mut owner_changes = Vec::new();
     let mut columns = HashMap::new();
     let mut warnings = Vec::new();
@@ -1111,7 +1122,7 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
         warnings.push("This snapshot predates panel-managed listeners. Existing node address policies are retained.".into());
     }
 
-    for spec in tables_for(scope) {
+    for spec in tables_for_schema(scope, schema) {
         let Some(rows) = rows_for(schema, &tables, spec.name)? else {
             continue;
         };
@@ -1162,10 +1173,10 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                     _ => {},
                 }
             }
-            if spec.filter == Filter::InstanceKeys {
+            if let Filter::InstanceKeys(keys) = spec.filter {
                 let key =
                     row.get("key").and_then(Value::as_str).unwrap_or_default();
-                if !INSTANCE_SETTING_KEYS.contains(&key) {
+                if !keys.contains(&key) {
                     return Err(DbErr::Custom(format!(
                         "instance_settings key {key} is not restorable configuration"
                     )));
@@ -1285,6 +1296,11 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
             );
         }
         let change = compute_change(spec, &live_rows, &merged);
+        state_digest.update(spec.name.as_bytes());
+        hash_restore_rows(&mut state_digest, spec.name, &live_rows, &[]);
+        // The immutable backup and live rows bind secret values. Newly sealed
+        // target credentials get a fresh nonce each time a backup is decrypted.
+        hash_restore_rows(&mut state_digest, spec.name, &merged, spec.secrets);
         prepared.push(PreparedTable {
             spec,
             rows: merged,
@@ -1315,12 +1331,42 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
 
     Ok(RestorePlan {
         scope,
+        state_digest: hex::encode(state_digest.finalize()),
         tables: prepared,
         prune_site_ids,
         owner_changes,
         warnings,
         skipped_rows,
     })
+}
+
+// Compound-key tables can have ties in their catalogue ordering. Bind row
+// contents independently of query order, while retaining duplicate counts.
+fn hash_restore_rows(hash: &mut Sha256, table: &str, rows: &[Value], omit: &[&str]) {
+    // Restoring keeps these operational fields live. A routine health probe
+    // or unchanged subscription refresh must not invalidate a user's review.
+    let runtime_fields: &[&str] = match table {
+        "ip_groups" => &["last_synced_at", "last_sync_error"],
+        "site_upstreams" => &["health_status"],
+        _ => &[],
+    };
+    let mut digests = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut row = row.clone();
+        if let Some(fields) = row.as_object_mut() {
+            for key in ["created_at", "updated_at"].into_iter()
+                .chain(runtime_fields.iter().copied()).chain(omit.iter().copied()) {
+                fields.remove(key);
+            }
+        }
+        row.sort_all_objects();
+        digests.push(Sha256::digest(row.to_string().as_bytes()));
+    }
+    digests.sort_unstable();
+    hash.update((digests.len() as u64).to_be_bytes());
+    for digest in digests {
+        hash.update(digest);
+    }
 }
 
 async fn delete_rows(
@@ -1347,13 +1393,9 @@ async fn delete_rows(
             " WHERE site_id = $1"
         },
         (Filter::Singleton, _) => " WHERE id = 1",
-        (Filter::InstanceKeys, _) => {
-            let keys = INSTANCE_SETTING_KEYS
-                .iter()
-                .map(|key| format!("'{key}'"))
-                .collect::<Vec<_>>()
-                .join(",");
-            &format!(" WHERE key IN ({keys})")
+        (Filter::InstanceKeys(keys), _) => {
+            values.push(keys.iter().map(|key| key.to_string()).collect::<Vec<_>>().into());
+            " WHERE key = ANY($1::text[])"
         },
         _ => "",
     };
@@ -1584,6 +1626,22 @@ pub fn preview(plan: &RestorePlan) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmation_tracks_subscription_contents_across_background_refreshes() {
+        let fingerprint = |row| {
+            let mut hash = Sha256::new();
+            hash_restore_rows(&mut hash, "ip_groups", &[row], &[]);
+            hash.finalize()
+        };
+        let mut group = json!({"id":"a", "ip_ranges":["192.0.2.1"], "last_synced_at":"first", "updated_at":"first"});
+        let before = fingerprint(group.clone());
+        group["last_synced_at"] = json!("second");
+        group["updated_at"] = json!("second");
+        assert_eq!(before, fingerprint(group.clone()));
+        group["ip_ranges"] = json!(["192.0.2.2"]);
+        assert_ne!(before, fingerprint(group));
+    }
 
     #[test]
     fn required_secrets_fail_closed_for_new_rows() {

@@ -51,7 +51,7 @@ pub fn digest_hex(secret: &str) -> String {
 
 /// Loads the global tunnel settings, creating the default row on first use.
 pub async fn load_settings(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
 ) -> Result<tunnel_settings::Model, DbErr> {
     if let Some(row) = tunnel_settings::Entity::find_by_id(SETTINGS_ID)
         .one(db)

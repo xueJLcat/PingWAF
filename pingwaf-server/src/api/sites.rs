@@ -1807,6 +1807,7 @@ async fn create(
         plan: Set(plan),
         cache_quota_mb: Set(crate::defaults::DEFAULT_CACHE_QUOTA_MB),
         cache_max_file_size_mb: Set(None),
+        cache_enabled: Set(None),
         cache_type_limits_mb: Set(None),
         cache_type_policy: Set(None),
         image_optimization: Set(None),
@@ -2926,19 +2927,22 @@ async fn create_upstream(
     Json(payload): Json<CreateUpstreamRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    if load_site_write(&state.db, id, &current).await?.site_handler.is_some() {
+    let tx = state.db.begin().await?;
+    let site = load_site_write(&tx, id, &current).await?;
+    if site.site_handler.is_some() {
         return Err(ApiError::BadRequest("terminal sites cannot use origin pools or routes".into()));
     }
+    touch_site_in(&tx, id).await?;
 
     let address = normalize_origin_address(&payload.address)?;
     validate_upstream(&address, payload.weight)?;
-    let pool_id = resolve_pool(&state, id, payload.pool_id.as_ref()).await?;
+    let pool_id = resolve_pool(&tx, id, payload.pool_id.as_ref()).await?;
 
     // The same origin twice in one pool balances every request onto it twice
     // and doubles its health-check load; the same address in another pool is a
     // legitimate setup, so the check is scoped to this pool only.
     let siblings =
-        load_address_collisions(&state, id, pool_id, &address, None).await?;
+        load_address_collisions(&tx, id, pool_id, &address, None).await?;
     ensure_address_available(&address, &siblings)?;
 
     let model = site_upstreams::ActiveModel {
@@ -2954,7 +2958,7 @@ async fn create_upstream(
         health_status: Set("unknown".to_string()),
         created_at: Set(Utc::now()),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await
     // The check above is a read-then-write, so two concurrent creates can both
     // pass it; `idx_site_upstreams_pool_address` (migration 000062) rejects the
@@ -2963,7 +2967,7 @@ async fn create_upstream(
     .map_err(|err| map_upstream_conflict(err, &address))?;
 
     tracing::info!(site_id = %id, upstream = %model.id, pool = %pool_id, "upstream added");
-    touch_site(&state, id).await?;
+    tx.commit().await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok((StatusCode::CREATED, Json(model)).into_response())
@@ -2978,11 +2982,13 @@ async fn update_upstream(
 ) -> Result<Json<site_upstreams::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&upstream_id, "upstream id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = state.db.begin().await?;
+    load_site_write(&tx, id, &current).await?;
+    touch_site_in(&tx, id).await?;
 
     let row = site_upstreams::Entity::find_by_id(target)
         .filter(site_upstreams::Column::SiteId.eq(id))
-        .one(&state.db)
+        .one(&tx)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("upstream {target} not found"))
@@ -3005,9 +3011,12 @@ async fn update_upstream(
     // sibling there. The row itself is excluded, so re-sending the stored
     // address — which the console does on every unrelated edit — stays a no-op.
     let next_pool = payload.pool_id.unwrap_or(row.pool_id);
+    if next_pool != row.pool_id {
+        check_peer_removal(&tx, row.pool_id, target).await?;
+    }
     if next_address != row.address || next_pool != row.pool_id {
         let siblings = load_address_collisions(
-            &state,
+            &tx,
             id,
             next_pool,
             &next_address,
@@ -3032,7 +3041,7 @@ async fn update_upstream(
         active.tls = Set(tls);
     }
     if let Some(pool_id) = payload.pool_id {
-        ensure_pool_belongs_to_site(&state, id, pool_id).await?;
+        ensure_pool_belongs_to_site(&tx, id, pool_id).await?;
         active.pool_id = Set(pool_id);
     }
     if let Some(health) = non_empty(&payload.health_status) {
@@ -3045,14 +3054,14 @@ async fn update_upstream(
     }
 
     let updated = active
-        .update(&state.db)
+        .update(&tx)
         .await
         // Same backstop as create: a racing update that lands on an address a
         // concurrent write already claimed is a 400, not a 500.
         .map_err(|err| map_upstream_conflict(err, &next_address))?;
 
     tracing::info!(site_id = %id, upstream = %target, "upstream updated");
-    touch_site(&state, id).await?;
+    tx.commit().await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok(Json(updated))
@@ -3066,18 +3075,20 @@ async fn delete_upstream(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&upstream_id, "upstream id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = state.db.begin().await?;
+    load_site_write(&tx, id, &current).await?;
+    touch_site_in(&tx, id).await?;
 
-    let deleted = site_upstreams::Entity::delete_by_id(target)
+    let peer = site_upstreams::Entity::find_by_id(target)
         .filter(site_upstreams::Column::SiteId.eq(id))
-        .exec(&state.db)
-        .await?;
-    if deleted.rows_affected == 0 {
-        return Err(ApiError::NotFound(format!("upstream {target} not found")));
-    }
+        .one(&tx)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("upstream {target} not found")))?;
+    check_peer_removal(&tx, peer.pool_id, target).await?;
+    site_upstreams::Entity::delete_by_id(target).exec(&tx).await?;
 
     tracing::info!(site_id = %id, upstream = %target, "upstream removed");
-    touch_site(&state, id).await?;
+    tx.commit().await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -3316,11 +3327,13 @@ async fn delete_pool(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&pool_id, "pool id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = state.db.begin().await?;
+    load_site_write(&tx, id, &current).await?;
+    touch_site_in(&tx, id).await?;
 
     let row = site_upstream_pools::Entity::find_by_id(target)
         .filter(site_upstream_pools::Column::SiteId.eq(id))
-        .one(&state.db)
+        .one(&tx)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("pool {target} not found"))
@@ -3333,7 +3346,7 @@ async fn delete_pool(
 
     let referencing = site_routes::Entity::find()
         .filter(site_routes::Column::PoolId.eq(target))
-        .count(&state.db)
+        .count(&tx)
         .await?;
     if referencing > 0 {
         return Err(ApiError::Conflict(
@@ -3343,7 +3356,7 @@ async fn delete_pool(
 
     let nodes = site_upstreams::Entity::find()
         .filter(site_upstreams::Column::PoolId.eq(target))
-        .count(&state.db)
+        .count(&tx)
         .await?;
     if nodes > 0 {
         return Err(ApiError::Conflict(
@@ -3352,11 +3365,11 @@ async fn delete_pool(
     }
 
     site_upstream_pools::Entity::delete_by_id(target)
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
 
     tracing::info!(site_id = %id, pool = %target, "origin pool removed");
-    touch_site(&state, id).await?;
+    tx.commit().await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -3388,9 +3401,12 @@ async fn create_route(
     Json(payload): Json<CreateRouteRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    if load_site_write(&state.db, id, &current).await?.site_handler.is_some() {
+    let tx = state.db.begin().await?;
+    let site = load_site_write(&tx, id, &current).await?;
+    if site.site_handler.is_some() {
         return Err(ApiError::BadRequest("terminal sites cannot use origin pools or routes".into()));
     }
+    touch_site_in(&tx, id).await?;
 
     let name = payload.name.trim().to_string();
     let match_type = payload.match_type.trim().to_string();
@@ -3406,9 +3422,9 @@ async fn create_route(
         rewrite_path.as_deref(),
         upstream_host.as_deref(),
     )?;
-    ensure_pool_can_serve(&state, id, payload.pool_id).await?;
+    ensure_pool_can_serve(&tx, id, payload.pool_id).await?;
     if let Some(group_id) = payload.ip_group_id {
-        ensure_route_ip_group(&state, group_id).await?;
+        ensure_route_ip_group(&tx, group_id).await?;
     }
 
     let model = site_routes::ActiveModel {
@@ -3426,11 +3442,11 @@ async fn create_route(
         upstream_host: Set(upstream_host),
         created_at: Set(Utc::now()),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
 
     tracing::info!(site_id = %id, route = %model.id, "route added");
-    touch_site(&state, id).await?;
+    tx.commit().await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok((StatusCode::CREATED, Json(model)).into_response())
@@ -3445,21 +3461,25 @@ async fn update_route(
 ) -> Result<Json<site_routes::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&route_id, "route id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = state.db.begin().await?;
+    load_site_write(&tx, id, &current).await?;
+    touch_site_in(&tx, id).await?;
 
     let row = site_routes::Entity::find_by_id(target)
         .filter(site_routes::Column::SiteId.eq(id))
-        .one(&state.db)
+        .one(&tx)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("route {target} not found"))
         })?;
 
-    if let Some(pool_id) = payload.pool_id {
-        ensure_pool_can_serve(&state, id, pool_id).await?;
+    if payload.enabled.unwrap_or(row.enabled) && (payload.pool_id.is_some() || payload.enabled == Some(true)) {
+        ensure_pool_can_serve(&tx, id, payload.pool_id.unwrap_or(row.pool_id)).await?;
+    } else if let Some(pool_id) = payload.pool_id {
+        ensure_pool_belongs_to_site(&tx, id, pool_id).await?;
     }
     if let Some(Some(group_id)) = payload.ip_group_id {
-        ensure_route_ip_group(&state, group_id).await?;
+        ensure_route_ip_group(&tx, group_id).await?;
     }
 
     // Merged over the stored row first, validated, and only then written: the
@@ -3529,10 +3549,10 @@ async fn update_route(
         active.upstream_host = Set(upstream_host);
     }
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
 
     tracing::info!(site_id = %id, route = %target, "route updated");
-    touch_site(&state, id).await?;
+    tx.commit().await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok(Json(updated))
@@ -3546,18 +3566,20 @@ async fn delete_route(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&route_id, "route id")?;
-    load_site_write(&state.db, id, &current).await?;
+    let tx = state.db.begin().await?;
+    load_site_write(&tx, id, &current).await?;
+    touch_site_in(&tx, id).await?;
 
     let deleted = site_routes::Entity::delete_by_id(target)
         .filter(site_routes::Column::SiteId.eq(id))
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
     if deleted.rows_affected == 0 {
         return Err(ApiError::NotFound(format!("route {target} not found")));
     }
 
     tracing::info!(site_id = %id, route = %target, "route removed");
-    touch_site(&state, id).await?;
+    tx.commit().await?;
     notify_config_changed(&state, id, Some(&current.email)).await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -4359,7 +4381,7 @@ fn map_upstream_conflict(err: DbErr, address: &str) -> ApiError {
 /// rewriting, so it cannot collide with itself. Only the addresses are read;
 /// the duplicate check needs nothing else from the row.
 async fn load_address_collisions(
-    state: &AppState,
+    db: &impl ConnectionTrait,
     site_id: Uuid,
     pool_id: Uuid,
     address: &str,
@@ -4378,7 +4400,7 @@ async fn load_address_collisions(
         query = query.filter(site_upstreams::Column::Id.ne(exclude));
     }
     Ok(query
-        .all(&state.db)
+        .all(db)
         .await?
         .into_iter()
         .map(|row| row.address)
@@ -4388,20 +4410,20 @@ async fn load_address_collisions(
 /// Resolves the pool a new origin node belongs to: the given pool when
 /// specified, otherwise the site's default pool.
 async fn resolve_pool(
-    state: &AppState,
+    db: &impl ConnectionTrait,
     site_id: Uuid,
     pool_id: Option<&Uuid>,
 ) -> Result<Uuid, ApiError> {
     match pool_id {
         Some(pool_id) => {
-            ensure_pool_belongs_to_site(state, site_id, *pool_id).await?;
+            ensure_pool_belongs_to_site(db, site_id, *pool_id).await?;
             Ok(*pool_id)
         },
         None => {
             let row = site_upstream_pools::Entity::find()
                 .filter(site_upstream_pools::Column::SiteId.eq(site_id))
                 .filter(site_upstream_pools::Column::IsDefault.eq(true))
-                .one(&state.db)
+                .one(db)
                 .await?
                 .ok_or_else(|| {
                     ApiError::BadRequest(
@@ -4415,13 +4437,13 @@ async fn resolve_pool(
 
 /// Fails unless the pool exists and belongs to the site.
 async fn ensure_pool_belongs_to_site(
-    state: &AppState,
+    db: &impl ConnectionTrait,
     site_id: Uuid,
     pool_id: Uuid,
 ) -> Result<(), ApiError> {
     let owned = site_upstream_pools::Entity::find_by_id(pool_id)
         .filter(site_upstream_pools::Column::SiteId.eq(site_id))
-        .one(&state.db)
+        .one(db)
         .await?
         .is_some();
     if !owned {
@@ -4432,17 +4454,49 @@ async fn ensure_pool_belongs_to_site(
     Ok(())
 }
 
+/// The caller already holds the site's write lock. A route with no serving
+/// peer would disappear from the configuration sent to the node.
+async fn check_peer_removal(
+    db: &impl ConnectionTrait,
+    pool_id: Uuid,
+    peer_id: Uuid,
+) -> Result<(), ApiError> {
+    let another_peer = site_upstreams::Entity::find()
+        .filter(site_upstreams::Column::PoolId.eq(pool_id))
+        .filter(site_upstreams::Column::Id.ne(peer_id))
+        .one(db)
+        .await?;
+    if another_peer.is_some() {
+        return Ok(());
+    }
+    let routes = site_routes::Entity::find()
+        .filter(site_routes::Column::PoolId.eq(pool_id))
+        .filter(site_routes::Column::Enabled.eq(true))
+        .order_by_asc(site_routes::Column::Name)
+        .all(db)
+        .await?;
+    if !routes.is_empty() {
+        let labels: Vec<String> = routes.iter()
+            .map(|route| format!("{} ({})", route.name, route.id))
+            .collect();
+        return Err(ApiError::Conflict(format!(
+            "the last origin in this pool serves enabled routes: {}", labels.join(", ")
+        )).with_code("site.origin_in_use"));
+    }
+    Ok(())
+}
+
 /// Routes must target a pool that can actually receive traffic: a pool
 /// without origin nodes would make the route vanish from the data plane.
 async fn ensure_pool_can_serve(
-    state: &AppState,
+    db: &impl ConnectionTrait,
     site_id: Uuid,
     pool_id: Uuid,
 ) -> Result<(), ApiError> {
-    ensure_pool_belongs_to_site(state, site_id, pool_id).await?;
+    ensure_pool_belongs_to_site(db, site_id, pool_id).await?;
     let peer_count = site_upstreams::Entity::find()
         .filter(site_upstreams::Column::PoolId.eq(pool_id))
-        .count(&state.db)
+        .count(db)
         .await?;
     if peer_count == 0 {
         return Err(ApiError::BadRequest(format!(
@@ -4455,11 +4509,11 @@ async fn ensure_pool_can_serve(
 /// A route gated on an IP group only serves when the data plane can expand the
 /// group: a missing, disabled or empty group would drop the gate entirely.
 async fn ensure_route_ip_group(
-    state: &AppState,
+    db: &impl ConnectionTrait,
     group_id: Uuid,
 ) -> Result<(), ApiError> {
     let group = ip_groups::Entity::find_by_id(group_id)
-        .one(&state.db)
+        .one(db)
         .await?
         .ok_or_else(|| {
             ApiError::BadRequest(format!("IP group {group_id} not found"))
@@ -4514,13 +4568,19 @@ pub async fn touch_site(
     state: &AppState,
     site_id: Uuid,
 ) -> Result<(), ApiError> {
+    touch_site_in(&state.db, site_id).await
+}
+
+/// Taking the existing site revision write first serializes route and peer
+/// changes, including moves between pools, until the transaction commits.
+async fn touch_site_in(db: &impl ConnectionTrait, site_id: Uuid) -> Result<(), ApiError> {
     site::Entity::update_many()
         .col_expr(
             site::Column::UpdatedAt,
             sea_orm::sea_query::Expr::value(Utc::now()),
         )
         .filter(site::Column::Id.eq(site_id))
-        .exec(&state.db)
+        .exec(db)
         .await?;
     Ok(())
 }
@@ -4734,6 +4794,50 @@ mod tests {
             assert_eq!(matched, names, "search {term}");
         }
     }
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PostgreSQL database"]
+    async fn route_last_origin_postgres() {
+        use sea_orm_migration::MigratorTrait;
+        let db = sea_orm::Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let [owner, site, pool, dest, peer_a, peer_b, route] = std::array::from_fn(|_| Uuid::new_v4());
+        db.execute_unprepared(&format!(
+            "INSERT INTO users(id,email,password_hash,created_at,updated_at)
+                 VALUES ('{owner}','owner@example.test','unused',now(),now());
+             INSERT INTO sites(id,user_id,name,domain,created_at,updated_at)
+                 VALUES ('{site}','{owner}','route','route.test',now(),now());
+             INSERT INTO site_upstream_pools(id,site_id,name,created_at)
+                 VALUES ('{pool}','{site}','source',now()),('{dest}','{site}','destination',now());
+             INSERT INTO site_upstreams(id,site_id,pool_id,name,address,created_at)
+                 VALUES ('{peer_a}','{site}','{pool}','a','127.0.0.1:10001',now()),
+                        ('{peer_b}','{site}','{pool}','b','127.0.0.1:10002',now());
+             INSERT INTO site_routes(id,site_id,pool_id,name,path,created_at)
+                 VALUES ('{route}','{site}','{pool}','service-path','/service',now())"
+        )).await.unwrap();
+        let state = State(AppState::new(db, Default::default(), crate::grpc::AgentRegistry::new()));
+        let admin = AuthUser::new(owner, "owner@example.test", "admin");
+        let path = |id: Uuid| Path((site.to_string(), id.to_string()));
+        let remove = |id| delete_upstream(state.clone(), admin.clone(), path(id));
+        let (a, b) = tokio::join!(remove(peer_a), remove(peer_b));
+        assert_ne!(a.is_ok(), b.is_ok());
+        let (remaining, error) = match (a, b) {
+            (Err(error), Ok(_)) => (peer_a, error),
+            (Ok(_), Err(error)) => (peer_b, error),
+            _ => unreachable!(),
+        };
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+        assert!(error.to_string().contains("service-path"));
+        let move_peer = || update_upstream(state.clone(), admin.clone(), path(remaining),
+            Json(serde_json::from_value(serde_json::json!({"pool_id": dest})).unwrap()));
+        assert_eq!(move_peer().await.unwrap_err().code(), "site.origin_in_use");
+        let set_enabled = |enabled| update_route(state.clone(), admin.clone(), path(route),
+            Json(UpdateRouteRequest { enabled: Some(enabled), ..Default::default() }));
+        assert!(!set_enabled(false).await.unwrap().enabled);
+        assert_eq!(move_peer().await.unwrap().0.pool_id, dest);
+        assert!(set_enabled(true).await.is_err());
+        assert!(!site_routes::Entity::find_by_id(route).one(&state.db).await.unwrap().unwrap().enabled);
+    }
+
     // Tests convert `ActiveModel`s back into `Model`s to assert field parity.
     use sea_orm::TryIntoModel;
 
@@ -6287,6 +6391,7 @@ mod tests {
             plan: "free".to_string(),
             cache_quota_mb: 1024,
             cache_max_file_size_mb: Some(64),
+            cache_enabled: None,
             cache_type_limits_mb: None,
             cache_type_policy: None,
             image_optimization: None,

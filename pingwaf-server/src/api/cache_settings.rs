@@ -120,13 +120,14 @@ async fn update(
     // it: the write-time validation keeps stored values inside the current
     // limits, so tightening the global row requires checking the sites that
     // pinned an explicit value.
+    let tx = crate::config_history::begin_global_change(&state.db).await?;
     if let Some(new_file_cap) = payload.max_file_size_mb {
         let violating = crate::models::site::Entity::find()
             .filter(
                 crate::models::site::Column::CacheMaxFileSizeMb
                     .gt(new_file_cap),
             )
-            .one(&state.db)
+            .one(&tx)
             .await?;
         if violating.is_some() {
             return Err(ApiError::BadRequest(format!(
@@ -137,7 +138,7 @@ async fn update(
         }
     }
 
-    let row = load(&state.db).await?;
+    let row = load(&tx).await?;
     let mut active: cache_settings::ActiveModel = row.into();
     if let Some(value) = payload.max_file_size_mb {
         active.max_file_size_mb = Set(value);
@@ -153,7 +154,8 @@ async fn update(
     }
     active.updated_at = Set(Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
+    crate::config_history::commit_global_change(tx, &current.email).await?;
     tracing::info!(
         actor = %current.id,
         max_file_size_mb = updated.max_file_size_mb,
@@ -176,7 +178,7 @@ async fn update(
 /// Shared with the gRPC layer, which stamps the ceiling onto every rule
 /// bundle it builds, and with the site cache-settings validation.
 pub async fn load(
-    db: &sea_orm::DatabaseConnection,
+    db: &impl sea_orm::ConnectionTrait,
 ) -> Result<cache_settings::Model, ApiError> {
     if let Some(row) = cache_settings::Entity::find_by_id(SETTINGS_ID)
         .one(db)
@@ -242,6 +244,51 @@ mod tests {
             master_enabled: None,
             default_edge_ttl_seconds,
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PostgreSQL database"]
+    async fn zero_site_global_history_postgres() {
+        use crate::config_history::{self, VersionScope};
+        use crate::models::config_version;
+        use sea_orm::{ConnectionTrait, QueryOrder};
+        use sea_orm_migration::MigratorTrait;
+
+        let db = sea_orm::Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let state = State(AppState::new(db.clone(), Default::default(), crate::grpc::AgentRegistry::new()));
+        let admin = AuthUser::new(uuid::Uuid::new_v4(), "review@example.test", "admin");
+        let write = |ttl| update(state.clone(), admin.clone(), Json(request(None, None, Some(ttl))));
+
+        assert_eq!(write(121).await.unwrap().default_edge_ttl_seconds, 121);
+        let (a, b) = tokio::join!(write(122), write(123));
+        assert_eq!(a.unwrap().default_edge_ttl_seconds, 122);
+        assert_eq!(b.unwrap().default_edge_ttl_seconds, 123);
+        let rows = config_version::Entity::find().order_by_asc(config_version::Column::Id)
+            .all(&db).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        let ttl = |row: &config_version::Model| {
+            row.snapshot["tables"]["cache_settings"][0]["default_edge_ttl_seconds"].as_i64().unwrap()
+        };
+        let mut values: Vec<_> = rows.iter().map(ttl).collect();
+        values.sort();
+        assert_eq!(values, vec![121, 122, 123]);
+        assert!(rows.iter().all(|row| row.scope == "global" && row.actor.as_deref() == Some("review@example.test")));
+
+        let last = rows.last().unwrap();
+        let saved_ttl = ttl(last) as i32;
+        assert_eq!(write(saved_ttl).await.unwrap().default_edge_ttl_seconds, saved_ttl);
+        assert_eq!(config_history::latest_version(&db, VersionScope::Global).await.unwrap().unwrap().id, last.id);
+        config_history::rollback(&db, rows[0].id, Some("test")).await.unwrap();
+        assert_eq!(load(&db).await.unwrap().default_edge_ttl_seconds, 121);
+
+        // A failed audit insert must also roll back the setting mutation.
+        db.execute_unprepared("CREATE FUNCTION reject_config_history() RETURNS trigger AS $$ BEGIN
+            RAISE EXCEPTION 'history failure'; END; $$ LANGUAGE plpgsql;
+            CREATE TRIGGER fail_history BEFORE INSERT ON config_versions
+            FOR EACH ROW EXECUTE FUNCTION reject_config_history()").await.unwrap();
+        assert!(write(456).await.is_err());
+        assert_eq!(load(&db).await.unwrap().default_edge_ttl_seconds, 121);
     }
 
     #[test]

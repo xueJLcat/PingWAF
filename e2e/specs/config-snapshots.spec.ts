@@ -37,7 +37,7 @@ test('backup forms can select a later site and discard a cancelled upload previe
   await page.route(uploadPath, async route => {
     await gate
     await route.fulfill({ json: { backup: { id: 'old' }, preview: {
-      tables: [], warnings: [], owner_changes: [], sites_to_remove: [],
+      preview_token: 'fixture-token', tables: [], warnings: [], owner_changes: [], sites_to_remove: [],
     } } })
   })
   const request = page.waitForRequest(uploadPath)
@@ -54,6 +54,39 @@ test('backup forms can select a later site and discard a cancelled upload previe
   } finally {
     release()
   }
+})
+
+test('stale restore confirmation shows a new preview before a second submission', async ({ app }) => {
+  const { page } = app
+  const backup = { id: 'review-backup', file_name: 'fixture.pwb.json', scope: 'global',
+    status: 'created', size_bytes: 128, created_at: '2026-12-02T00:00:00Z' }
+  await page.route('**/api/v1/config-backups', route => route.fulfill({ json: [backup] }))
+  let previews = 0
+  await page.route('**/api/v1/config-backups/review-backup/preview', route => {
+    previews++
+    return route.fulfill({ json: { scope: 'global', preview_token: String(previews),
+      tables: [], sites_to_remove: [], owner_changes: [], warnings: [`Review ${previews}`] } })
+  })
+  const confirmations: string[] = []
+  await page.route('**/api/v1/config-backups/review-backup/restore', route => {
+    confirmations.push(route.request().postDataJSON().preview_token)
+    return confirmations.length === 1
+      ? route.fulfill({ status: 409, json: { error: { code: 'conflict', message: 'Preview expired' } } })
+      : route.fulfill({ json: { restored: true, warnings: [] } })
+  })
+  await page.goto(app.adminUrl('/config-versions'))
+  await page.getByRole('button', { name: 'Restore', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Backup password').fill('fixture-only-passphrase')
+  await dialog.getByRole('button', { name: 'Validate and preview' }).click()
+  await expect(dialog.getByText('Review 1')).toBeVisible()
+  const confirm = dialog.getByRole('button', { name: 'Confirm full replacement' })
+  await confirm.click()
+  await expect(dialog.getByText('Review 2')).toBeVisible()
+  expect(confirmations).toEqual(['1'])
+  await confirm.click()
+  await expect(dialog).toHaveCount(0)
+  expect(confirmations).toEqual(['1', '2'])
 })
 
 test('older snapshot batches use the last displayed ID and retain the list on failure', async ({ app }) => {

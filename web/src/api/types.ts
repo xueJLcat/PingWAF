@@ -2167,7 +2167,7 @@ export interface CacheSettings {
   global_max_file_size_mb: number
   /** Resolved cap: min(global, max_file_size_mb?). */
   effective_max_file_size_mb: number
-  /** True while at least one cache rule of the site is enabled. */
+  /** Site-wide gate for explicit rules and category presets. */
   cache_enabled: boolean
   rule_count: number
   enabled_rule_count: number
@@ -2208,6 +2208,7 @@ export interface ImageOptimization {
 }
 
 export interface UpdateCacheSettingsRequest {
+  cache_enabled?: boolean
   quota_mb?: number
   /** Absent = unchanged; null = follow the global ceiling again. */
   max_file_size_mb?: number | null

@@ -16,6 +16,7 @@ describe('configuration backup API contract', () => {
 
   it('keeps restore previews to counts and warnings, never secret values', () => {
       const preview: BackupPreview = {
+        preview_token: 'fixture-token',
         scope: 'deployment',
         tables: [{ table: 'sites', before: 1, after: 2, added: 1, removed: 0, changed: 1 }],
         sites_to_remove: [],

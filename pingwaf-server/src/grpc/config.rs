@@ -618,6 +618,7 @@ fn rate_limit_to_proto(row: &rate_limit_rules::Model) -> RateLimitRule {
 fn cache_rule_to_proto(
     row: &cache_rules::Model,
     site_quota_mb: i32,
+    site_cache_enabled: bool,
 ) -> CacheRule {
     CacheRule {
         id: row.id.to_string(),
@@ -630,7 +631,7 @@ fn cache_rule_to_proto(
         cache_key_headers: Vec::new(),
         respect_origin_headers: row.respect_origin,
         stale_while_revalidate_seconds: 0,
-        enabled: row.enabled,
+        enabled: site_cache_enabled && row.enabled,
     }
 }
 
@@ -653,6 +654,7 @@ fn site_cache_settings_to_proto(
     let type_policy: Option<CacheTypePolicy> = site
         .cache_type_policy
         .as_ref()
+        .filter(|_| site.cache_enabled != Some(false))
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .map(cache_type_policy_to_proto);
     // The image policy rides on the same bundle message: it is a per-site
@@ -1956,7 +1958,13 @@ async fn build_rule_bundle_with_settings(
         geo: Some(geo_to_proto(geo.as_ref())),
         cache_rules: caches
             .iter()
-            .map(|row| cache_rule_to_proto(row, site_row.cache_quota_mb))
+            .map(|row| {
+                cache_rule_to_proto(
+                    row,
+                    site_row.cache_quota_mb,
+                    site_row.cache_enabled != Some(false),
+                )
+            })
             .collect(),
         challenge: Some(challenge_to_proto(challenge.as_ref())),
         rewrite_rules: rewrites.iter().map(rewrite_rule_to_proto).collect(),

@@ -964,7 +964,7 @@ Update an upstream.
 
 ### DELETE /sites/{site_id}/upstreams/{upstream_id}
 
-Remove an upstream.
+Remove an upstream. Removing or moving the last node out of a pool referenced by an enabled route returns `409` with the affected routes. Add a replacement node, rebind the routes or disable them first. Concurrent route and upstream changes on the same site are serialized.
 
 ### GET /sites/{site_id}/upstream-pools
 
@@ -3183,7 +3183,8 @@ permission.
 | `image_optimization` | Per-site image optimization policy: `enabled`, `formats` (`webp`/`avif`), `png_quality`, `jpeg_quality`, `avif_quality`, `webp_quality` (100 = lossless), `avif_speed`. `null` = never configured; `enabled: false` is a deliberate off. |
 | `global_max_file_size_mb` | The global single-file ceiling every site-level value is clamped against. |
 | `effective_max_file_size_mb` | The resolved cap this site actually enforces: `min(global, max_file_size_mb?)`. |
-| `cache_enabled` / `rule_count` / `enabled_rule_count` | Whether any cache rule of the site is enabled, and how many rules exist / are enabled. |
+| `cache_enabled` | Site-wide cache switch for explicit rules and extension presets. Until the first explicit selection, the value follows the enabled rules and categories. The deployment-wide cache switch also applies. |
+| `rule_count` / `enabled_rule_count` | Number of configured and individually enabled explicit rules. Switching site caching off preserves both counts and all presets. |
 
 ### PUT /sites/{site_id}/cache-settings
 
@@ -3196,6 +3197,7 @@ override.
 | Field | Rules |
 |-------|-------|
 | `quota_mb` | 0-1048576 MiB. |
+| `cache_enabled` | Boolean. Updates the site switch atomically. First activation can initialize the built-in defaults for an unconfigured site. Subsequent toggles preserve rule choices, including bypass rules. |
 | `max_file_size_mb` | 1 MiB up to `global_max_file_size_mb`. |
 | `type_limits` | Every key must be one of `html`, `css`, `js`, `image`, `font`, `media`, `other`; every value between 1 MiB and the site cap (the new value when both change in one request). |
 | `cache_type_policy` | The five fixed families `web_assets`, `image`, `media`, `other`, `html`. |
@@ -4444,6 +4446,12 @@ Get an IP group with its `site_count`.
 ### PUT /ip-groups/{group_id}
 
 Update an IP group (all fields optional). Requires write access (`admin`).
+
+Both creation and update accept `site_ids` for a per-site group. Group settings and submitted associations commit together. Omitting the field on update preserves the associations. An explicit empty list removes them.
+
+### POST /ip-groups/{group_id}/ranges
+
+Append one address or CIDR using `{ "range": "192.0.2.1" }`. Requires write access and uses the same range validation as the group editor. Concurrent additions are merged. Repeating an addition returns the group with the address present once.
 
 ### DELETE /ip-groups/{group_id}
 
@@ -5718,7 +5726,7 @@ only.
 
 ### GET /config-versions
 
-List versions, newest first, without their snapshot payloads.
+List versions, newest first, without their snapshot payloads. Global settings are versioned from their restorable content, including when no sites are assigned. Repeating an identical settings change does not add another global version.
 
 | Query | Meaning |
 | --- | --- |
@@ -5807,7 +5815,7 @@ Immediately applies retention to every scope: versions older than 30 days are de
 
 Administrators only. A backup is a self-contained JSON envelope whose manifest and payload contain a complete deployment, global or site snapshot. Secrets are protected by an operator-supplied password (minimum 12 characters) using Argon2id and AES-256-GCM, compressed with zstd and verified with SHA-256 checksums. Remote targets receive only this encrypted envelope; passwords are never stored or logged.
 
-The restorable catalogue covers 38 tables: site policy, shared resources, OIDC providers and visitors, visitor grants and passkeys, notifications, AI, cache, certificates and approved instance settings. Console users, console API keys and passkeys, agent state, logs, temporary authentication state, environment variables and local GeoIP files are excluded. `instance_settings.jwt_secret` is always excluded. Instance-sealed AI and notification credentials are opened before encryption and re-sealed with the current instance key on restore.
+The restorable catalogue covers site policy, shared resources, OIDC providers and visitors, visitor grants and passkeys, notifications, AI, cache, certificates and approved instance settings. Global and deployment snapshots from schema 5 include the response Server header policy. Restoring an earlier snapshot preserves the current header policy. Console users, console API keys and passkeys, agent state, logs, temporary authentication state, environment variables and local GeoIP files are excluded. `instance_settings.jwt_secret` is always excluded. Instance-sealed AI and notification credentials are opened before encryption and re-sealed with the current instance key on restore.
 
 ### GET /config-backup-targets
 
@@ -5952,16 +5960,11 @@ full queue answers `400`, as do a missing or disabled target. Success returns
 
 ### POST /config-backups/{backup_id}/preview
 
-`{ "password": "…" }`; decrypts the stored envelope and repeats the dry-run
-against the current state. Failures (unknown backup, wrong password) are
-`400`.
+Send `{ "password": "…" }` to preview changes against the current state. A successful preview includes an opaque `preview_token` bound to the backup, operator and affected configuration. Upload previews include the same field.
 
 ### POST /config-backups/{backup_id}/restore
 
-`{ "password": "…" }`; creates a pre-restore encrypted backup and applies the
-replacement in the same serializable transaction. Any failure — including a
-concurrent edit, which surfaces as a serialization failure and a clean
-rollback — leaves no restored rows and no pre-restore record.
+Send `{ "password": "…", "preview_token": "…" }` after confirming the preview. Older clients must first obtain and submit this token. A missing or stale confirmation returns `409` and requires a fresh preview. The server verifies the confirmation, saves the pre-restore backup and applies the replacement in one serializable transaction. A failed transaction leaves both the live configuration and backup list intact.
 
 **Response (200):**
 ```json

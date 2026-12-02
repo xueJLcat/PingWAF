@@ -9,7 +9,7 @@ import { Select } from '@/components/ui/Select'
 import type { BackupScope } from '@/api/configBackups'
 import { useToast } from '@/components/ui/Toast'
 import { configBackupsApi, type BackupPreview, type BackupSummary } from '@/api/configBackups'
-import { errorMessage } from '@/api/errors'
+import { classifyError, errorMessage } from '@/api/errors'
 
 export function BackupRestoreDialog({
   backup,
@@ -44,11 +44,12 @@ export function BackupRestoreDialog({
   const previewMutation = useMutation({
     mutationFn: async () => {
       const requestId = ++previewGeneration.current
-      if (backup) {
+      const stored = backup ?? uploaded
+      if (stored) {
         return {
           requestId,
-          preview: await configBackupsApi.preview(backup.id, password),
-          uploaded: null,
+          preview: await configBackupsApi.preview(stored.id, password),
+          uploaded,
         }
       }
       if (!file) throw new Error(t('pages.backups.fileRequired'))
@@ -70,7 +71,8 @@ export function BackupRestoreDialog({
   })
 
   const restoreMutation = useMutation({
-    mutationFn: (id: string) => configBackupsApi.restore(id, password),
+    mutationFn: ({ id, token }: { id: string; token: string }) =>
+      configBackupsApi.restore(id, password, token),
     onSuccess: (result) => {
       const warnings = result.warnings ?? []
       if (warnings.length > 0) {
@@ -85,7 +87,13 @@ export function BackupRestoreDialog({
       onRestored()
       close()
     },
-    onError: (error) => toast.error(errorMessage(error)),
+    onError: (error) => {
+      toast.error(errorMessage(error))
+      if (classifyError(error) === 'conflict') {
+        setPreview(null)
+        previewMutation.mutate()
+      }
+    },
   })
 
   const restoreId = backup?.id ?? uploaded?.id
@@ -113,9 +121,9 @@ export function BackupRestoreDialog({
             </Button>
           ) : (
             <Button
-              disabled={!restoreId}
+              disabled={!restoreId || !preview.preview_token}
               loading={restoreMutation.isPending}
-              onClick={() => restoreId && restoreMutation.mutate(restoreId)}
+              onClick={() => restoreId && restoreMutation.mutate({ id: restoreId, token: preview.preview_token })}
             >
               {t('pages.backups.confirmRestore')}
             </Button>
@@ -123,7 +131,7 @@ export function BackupRestoreDialog({
         </>
       }
     >
-      <div className="flex flex-col gap-4">
+      <fieldset disabled={restoreMutation.isPending} className="flex min-w-0 flex-col gap-4">
         {!backup && (
           <div className="grid gap-3 md:grid-cols-2">
             <Select
@@ -230,7 +238,7 @@ export function BackupRestoreDialog({
             )}
           </div>
         )}
-      </div>
+      </fieldset>
     </Dialog>
   )
 }

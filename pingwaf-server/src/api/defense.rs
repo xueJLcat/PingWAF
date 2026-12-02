@@ -62,24 +62,7 @@ async fn update(
 ) -> Result<Json<defense_settings::Model>, ApiError> {
     current.require_admin().map_err(ApiError::from)?;
 
-    if payload.observation_mode.is_none() && payload.default_fail_open.is_none()
-    {
-        return Err(ApiError::BadRequest(
-            "provide observation_mode or default_fail_open".to_string(),
-        ));
-    }
-
-    let row = load(&state.db).await?;
-    let mut active: defense_settings::ActiveModel = row.into();
-    if let Some(observation_mode) = payload.observation_mode {
-        active.observation_mode = Set(observation_mode);
-    }
-    if let Some(default_fail_open) = payload.default_fail_open {
-        active.default_fail_open = Set(default_fail_open);
-    }
-    active.updated_at = Set(Utc::now());
-
-    let updated = active.update(&state.db).await?;
+    let (updated, _) = save_settings(&state.db, payload, &current.email, crate::models::config_version::source::API).await?;
     tracing::info!(
         actor = %current.id,
         observation_mode = updated.observation_mode,
@@ -93,6 +76,44 @@ async fn update(
     notify_all_config_changed(&state, None).await;
 
     Ok(Json(updated))
+}
+
+/// Both the console and the CLI commit their history entry with the change.
+pub async fn save_settings(
+    db: &DatabaseConnection,
+    payload: UpdateDefenseRequest,
+    actor: &str,
+    source: &str,
+) -> Result<(defense_settings::Model, bool), ApiError> {
+    if payload.observation_mode.is_none() && payload.default_fail_open.is_none()
+    {
+        return Err(ApiError::BadRequest(
+            "provide observation_mode or default_fail_open".to_string(),
+        ));
+    }
+
+    let tx = crate::config_history::begin_global_change(db).await?;
+    let row = load(&tx).await?;
+    let previous = row.observation_mode;
+    if payload.observation_mode.unwrap_or(previous) == previous
+        && payload.default_fail_open.unwrap_or(row.default_fail_open) == row.default_fail_open
+    {
+        tx.commit().await?;
+        return Ok((row, previous));
+    }
+    let mut active: defense_settings::ActiveModel = row.into();
+    if let Some(observation_mode) = payload.observation_mode {
+        active.observation_mode = Set(observation_mode);
+    }
+    if let Some(default_fail_open) = payload.default_fail_open {
+        active.default_fail_open = Set(default_fail_open);
+    }
+    active.updated_at = Set(Utc::now());
+
+    let updated = active.update(&tx).await?;
+    crate::config_history::record_global_change(&tx, source, Some(actor)).await?;
+    tx.commit().await?;
+    Ok((updated, previous))
 }
 
 /// Background task: pushes the observation mode to the agents when another
@@ -130,7 +151,7 @@ pub async fn start_watch_task(state: AppState) -> tokio::task::JoinHandle<()> {
 /// Shared with the gRPC layer, which stamps the observation flag onto every
 /// rule bundle it builds.
 pub async fn load(
-    db: &DatabaseConnection,
+    db: &impl sea_orm::ConnectionTrait,
 ) -> Result<defense_settings::Model, ApiError> {
     if let Some(row) = defense_settings::Entity::find_by_id(SETTINGS_ID)
         .one(db)

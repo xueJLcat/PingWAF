@@ -46,6 +46,7 @@ export interface BackupTableChange {
 }
 
 export interface BackupPreview {
+  preview_token: string
   scope: BackupScope
   tables: BackupTableChange[]
   sites_to_remove: string[]
@@ -92,13 +93,13 @@ export const configBackupsApi = {
     }),
   preview: (id: string, password: string) =>
     apiClient.post<BackupPreview>(`/config-backups/${id}/preview`, { password }),
-  restore: (id: string, password: string) =>
+  restore: (id: string, password: string, previewToken: string) =>
     apiClient.post<{
       restored: boolean
       pre_restore_backup_id: string
       new_version: number | null
       warnings: string[]
-    }>(`/config-backups/${id}/restore`, { password }),
+    }>(`/config-backups/${id}/restore`, { password, preview_token: previewToken }),
   uploadFile: (data: {
     file: File
     password: string

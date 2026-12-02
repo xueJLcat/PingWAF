@@ -8,7 +8,7 @@ use axum::routing::get;
 use axum::Json;
 use axum::Router;
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use sea_orm::{EntityTrait, Set};
 use serde::{Deserialize, Serialize};
 
 use crate::api::error::ApiError;
@@ -17,7 +17,7 @@ use crate::auth::AuthUser;
 use crate::grpc::notify_all_config_changed;
 use crate::models::instance_setting;
 
-const SETTINGS_KEY: &str = "response.server_header";
+pub(crate) const SETTINGS_KEY: &str = "response.server_header";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerHeaderSetting {
@@ -89,12 +89,19 @@ async fn update(
         },
     };
 
-    let row = load_row(&state.db).await?;
-    let mut active: instance_setting::ActiveModel = row.into();
-    active.value = Set(serde_json::to_string(&setting)
-        .map_err(|error| ApiError::Internal(error.to_string()))?);
-    active.updated_at = Set(Utc::now());
-    active.update(&state.db).await?;
+    use sea_orm::sea_query::OnConflict;
+    let tx = crate::config_history::begin_global_change(&state.db).await?;
+    let row = instance_setting::ActiveModel {
+        key: Set(SETTINGS_KEY.to_string()),
+        value: Set(serde_json::to_string(&setting).map_err(ApiError::internal)?),
+        updated_at: Set(Utc::now()),
+    };
+    instance_setting::Entity::insert(row)
+        .on_conflict(OnConflict::column(instance_setting::Column::Key)
+            .update_columns([instance_setting::Column::Value, instance_setting::Column::UpdatedAt])
+            .to_owned())
+        .exec_without_returning(&tx).await?;
+    crate::config_history::commit_global_change(tx, &current.email).await?;
 
     tracing::info!(
         actor = %current.id,
@@ -105,48 +112,11 @@ async fn update(
     Ok(Json(setting))
 }
 
-async fn load_row(
-    db: &sea_orm::DatabaseConnection,
-) -> Result<instance_setting::Model, ApiError> {
-    if let Some(row) = instance_setting::Entity::find_by_id(SETTINGS_KEY)
-        .one(db)
-        .await?
-    {
-        return Ok(row);
-    }
-
-    use sea_orm::sea_query::OnConflict;
-    let insert = instance_setting::ActiveModel {
-        key: Set(SETTINGS_KEY.to_string()),
-        value: Set(serde_json::to_string(&ServerHeaderSetting::default())
-            .map_err(|error| ApiError::Internal(error.to_string()))?),
-        updated_at: Set(Utc::now()),
-    };
-    let conflict = OnConflict::column(instance_setting::Column::Key)
-        .do_nothing()
-        .to_owned();
-    match instance_setting::Entity::insert(insert)
-        .on_conflict(conflict)
-        .exec(db)
-        .await
-    {
-        Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {},
-        Err(error) => return Err(error.into()),
-    }
-
-    instance_setting::Entity::find_by_id(SETTINGS_KEY)
-        .one(db)
-        .await?
-        .ok_or_else(|| {
-            ApiError::Internal("Server header setting row vanished".to_string())
-        })
-}
-
 pub async fn load(
     db: &sea_orm::DatabaseConnection,
 ) -> Result<ServerHeaderSetting, ApiError> {
-    let row = load_row(db).await?;
-    Ok(serde_json::from_str(&row.value).unwrap_or_default())
+    let policy = read_policy(db).await?;
+    Ok(ServerHeaderSetting { mode: policy.mode, value: policy.value })
 }
 
 /// Read from the caller's snapshot without inserting defaults during sync.

@@ -550,7 +550,8 @@ async fn update_settings(
     Json(payload): Json<UpdateSettingsRequest>,
 ) -> Result<Json<tunnel_setting::Model>, ApiError> {
     current.require_admin().map_err(ApiError::from)?;
-    let row = tunnel_policy::load_settings(&state.db).await?;
+    let tx = crate::config_history::begin_global_change(&state.db).await?;
+    let row = tunnel_policy::load_settings(&tx).await?;
     let mut active: tunnel_setting::ActiveModel = row.into();
     if let Some(value) = payload.enabled {
         active.enabled = Set(value);
@@ -574,7 +575,8 @@ async fn update_settings(
         active.session_token_ttl_seconds = Set(value);
     }
     active.updated_at = Set(Utc::now());
-    let row = active.update(&state.db).await?.sanitized();
+    let row = active.update(&tx).await?.sanitized();
+    crate::config_history::commit_global_change(tx, &current.email).await?;
     tracing::info!(
         actor = %current.id,
         enabled = row.enabled,

@@ -13,7 +13,7 @@ use pingwaf_proto::control_plane::server_command::Payload as CommandPayload;
 use pingwaf_proto::control_plane::{PurgeCacheCommand, ServerCommand};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -179,6 +179,7 @@ async fn list(
     let paginator = cache_rules::Entity::find()
         .filter(cache_rules::Column::SiteId.eq(id))
         .order_by_asc(cache_rules::Column::Name)
+        .order_by_asc(cache_rules::Column::Id)
         .paginate(&state.db, pagination.limit());
 
     let total = paginator.num_items().await?;
@@ -490,7 +491,7 @@ pub struct CacheSettingsResponse {
     /// Resolved single-file cap this site actually enforces:
     /// `min(global, max_file_size_mb?)`.
     pub effective_max_file_size_mb: i32,
-    /// Whether any cache rule of the site is enabled.
+    /// Site-wide gate for explicit rules and category presets.
     pub cache_enabled: bool,
     pub rule_count: usize,
     pub enabled_rule_count: usize,
@@ -498,6 +499,7 @@ pub struct CacheSettingsResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateCacheSettingsRequest {
+    pub cache_enabled: Option<bool>,
     #[serde(default)]
     pub quota_mb: Option<i32>,
     /// Site-level single-file cap. Absent = unchanged; explicit `null` =
@@ -799,6 +801,14 @@ async fn settings_view(
         .image_optimization
         .as_ref()
         .and_then(|value| serde_json::from_value(value.clone()).ok());
+    let cache_enabled = model.cache_enabled.unwrap_or_else(|| {
+        rules.iter().any(|rule| rule.enabled)
+            || cache_type_policy.as_ref().is_some_and(|policy| {
+                policy.iter().any(|(_, category)| {
+                    category.enabled && !category.extensions.is_empty()
+                })
+            })
+    });
     Ok(CacheSettingsResponse {
         site_id: model.id,
         quota_mb: model.cache_quota_mb,
@@ -810,7 +820,7 @@ async fn settings_view(
         cache_type_policy,
         image_optimization,
         global_max_file_size_mb: global.max_file_size_mb,
-        cache_enabled: rules.iter().any(|rule| rule.enabled),
+        cache_enabled,
         rule_count: rules.len(),
         enabled_rule_count: rules.iter().filter(|rule| rule.enabled).count(),
     })
@@ -827,6 +837,21 @@ async fn get_settings(
     Ok(Json(settings_view(&state, &model).await?))
 }
 
+/// Serialize policy updates and default seeding for a site.
+async fn lock_cache_site(
+    txn: &sea_orm::DatabaseTransaction,
+    id: Uuid,
+    current: &AuthUser,
+) -> Result<site::Model, ApiError> {
+    let authorized = load_site_write(txn, id, current).await?;
+    site::Entity::find_by_id(id)
+        .filter(site::Column::UserId.eq(authorized.user_id))
+        .lock_exclusive()
+        .one(txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("site {id} not found")))
+}
+
 /// `PUT /api/v1/sites/{site_id}/cache-settings`
 async fn update_settings(
     State(state): State<AppState>,
@@ -835,8 +860,9 @@ async fn update_settings(
     Json(payload): Json<UpdateCacheSettingsRequest>,
 ) -> Result<Json<CacheSettingsResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    let model = load_site_write(&state.db, id, &current).await?;
-    let global = crate::api::cache_settings::load(&state.db).await?;
+    let txn = state.db.begin().await?;
+    let model = lock_cache_site(&txn, id, &current).await?;
+    let global = crate::api::cache_settings::read_or_default(&txn).await?;
 
     if let Some(quota) = payload.quota_mb {
         if !(0..=MAX_DISK_QUOTA_MB).contains(&quota) {
@@ -875,70 +901,99 @@ async fn update_settings(
             None => None,
         };
 
-    let mut changed = false;
-    if let Some(quota) = payload.quota_mb {
-        let mut active: site::ActiveModel = model.clone().into();
-        active.cache_quota_mb = Set(quota);
-        active.update(&state.db).await?;
-        tracing::info!(site_id = %id, quota_mb = quota, "cache quota updated");
-        changed = true;
-    }
-    if let Some(site_cap) = payload.max_file_size_mb {
-        let mut active: site::ActiveModel = model.clone().into();
-        active.cache_max_file_size_mb = Set(site_cap);
-        active.update(&state.db).await?;
-        tracing::info!(
-            site_id = %id,
-            max_file_size_mb = ?site_cap,
-            "site cache file-size limit updated"
-        );
-        changed = true;
-    }
-    if let Some(type_limits) = payload.type_limits {
-        let stored = type_limits.clone().map(|limits| {
-            serde_json::to_value(limits).unwrap_or(serde_json::Value::Null)
-        });
-        let mut active: site::ActiveModel = model.clone().into();
-        active.cache_type_limits_mb = Set(stored);
-        active.update(&state.db).await?;
-        tracing::info!(
-            site_id = %id,
-            type_limits = ?type_limits,
-            "site cache type limits updated"
-        );
-        changed = true;
-    }
-    if let Some(policy) = payload.cache_type_policy {
-        let stored = policy.clone().map(|policy| {
-            serde_json::to_value(policy).unwrap_or(serde_json::Value::Null)
-        });
-        let mut active: site::ActiveModel = model.clone().into();
-        active.cache_type_policy = Set(stored);
-        active.update(&state.db).await?;
-        tracing::info!(
-            site_id = %id,
-            policy = ?policy,
-            "site cache type policy updated"
-        );
-        changed = true;
-    }
-    if let Some(policy) = payload.image_optimization {
-        let stored = validated_image_optim.as_ref().map(|policy| {
-            serde_json::to_value(policy).unwrap_or(serde_json::Value::Null)
-        });
-        let mut active: site::ActiveModel = model.clone().into();
-        active.image_optimization = Set(stored);
-        active.update(&state.db).await?;
-        tracing::info!(
-            site_id = %id,
-            enabled = policy.as_ref().is_some_and(|p| p.enabled),
-            "site image optimization updated"
-        );
-        changed = true;
-    }
-
+    let enable = payload.cache_enabled;
+    let changed = enable
+        .is_some_and(|value| Some(value) != model.cache_enabled)
+        || payload.quota_mb.is_some()
+        || payload.max_file_size_mb.is_some()
+        || payload.type_limits.is_some()
+        || payload.cache_type_policy.is_some()
+        || payload.image_optimization.is_some();
     if changed {
-        touch_site(&state, id).await?;
+        let first_enable =
+            enable == Some(true) && model.cache_enabled.is_none();
+        let policy = payload.cache_type_policy.as_ref();
+        let previously_configured_policy = model.cache_type_policy.is_some();
+        let has_policy =
+            policy.map_or(previously_configured_policy, Option::is_some);
+        if first_enable
+            && !has_policy
+            && cache_rules::Entity::find()
+                .filter(cache_rules::Column::SiteId.eq(id))
+                .filter(cache_rules::Column::Enabled.eq(true))
+                .count(&txn)
+                .await?
+                == 0
+        {
+            crate::defaults::seed_cache_defaults(&txn, id).await?;
+            // Activate the standard starter policy, including its exclusion.
+            // Custom rules retain their own enabled flags.
+            for rule in crate::defaults::cache_rules_defaults() {
+                cache_rules::Entity::update_many()
+                    .col_expr(
+                        cache_rules::Column::Enabled,
+                        sea_orm::sea_query::Expr::value(true),
+                    )
+                    .filter(cache_rules::Column::SiteId.eq(id))
+                    .filter(cache_rules::Column::Name.eq(rule.name))
+                    .filter(
+                        cache_rules::Column::MatchExpression
+                            .eq(rule.match_expression),
+                    )
+                    .filter(
+                        cache_rules::Column::CacheEligible
+                            .eq(rule.cache_eligible),
+                    )
+                    .filter(
+                        cache_rules::Column::EdgeTtlSeconds
+                            .eq(rule.edge_ttl_seconds),
+                    )
+                    .filter(
+                        cache_rules::Column::BrowserTtlSeconds
+                            .eq(rule.browser_ttl_seconds),
+                    )
+                    .filter(
+                        cache_rules::Column::RespectOrigin
+                            .eq(rule.respect_origin),
+                    )
+                    .filter(cache_rules::Column::Enabled.eq(false))
+                    .exec(&txn)
+                    .await?;
+            }
+        }
+        let mut active: site::ActiveModel = model.into();
+        if let Some(enabled) = enable {
+            active.cache_enabled = Set(Some(enabled));
+        }
+        if let Some(quota) = payload.quota_mb {
+            active.cache_quota_mb = Set(quota);
+        }
+        if let Some(cap) = payload.max_file_size_mb {
+            active.cache_max_file_size_mb = Set(cap);
+        }
+        if let Some(limits) = payload.type_limits {
+            active.cache_type_limits_mb = Set(limits
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(ApiError::internal)?);
+        }
+        if let Some(policy) = payload.cache_type_policy {
+            active.cache_type_policy = Set(policy
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(ApiError::internal)?);
+        }
+        if payload.image_optimization.is_some() {
+            active.image_optimization = Set(validated_image_optim
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(ApiError::internal)?);
+        }
+        active.updated_at = Set(Utc::now());
+        active.update(&txn).await?;
+    }
+    txn.commit().await?;
+    if changed {
         notify_config_changed(&state, id, Some(&current.email)).await;
     }
 
@@ -1256,13 +1311,18 @@ async fn seed_defaults(
     Path(site_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_write(&state.db, id, &current).await?;
-
-    let inserted = crate::defaults::seed_cache_defaults(&state.db, id).await?;
+    let txn = state.db.begin().await?;
+    let model = lock_cache_site(&txn, id, &current).await?;
+    let inserted = crate::defaults::seed_cache_defaults(&txn, id).await?;
+    if inserted > 0 {
+        let mut active: site::ActiveModel = model.into();
+        active.updated_at = Set(Utc::now());
+        active.update(&txn).await?;
+    }
+    txn.commit().await?;
     tracing::info!(site_id = %id, inserted, "built-in cache rules restored");
 
     if inserted > 0 {
-        touch_site(&state, id).await?;
         notify_config_changed(&state, id, Some(&current.email)).await;
     }
 
@@ -1275,6 +1335,187 @@ async fn seed_defaults(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PostgreSQL database"]
+    async fn site_cache_gate_preserves_rules_and_projects_legacy_bundles() {
+        use crate::migration::Migrator;
+        use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+        use sea_orm_migration::MigratorTrait;
+        use serde_json::json;
+
+        let db = Database::connect(
+            std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        let fresh = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT to_regclass('sites') IS NULL AS fresh",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(fresh.try_get::<bool>("", "fresh").unwrap());
+        let before_gate = Migrator::migrations()
+            .iter()
+            .position(|m| m.name() == "m20240101_000122_site_cache_gate")
+            .unwrap();
+        Migrator::up(&db, Some(before_gate as u32)).await.unwrap();
+        let owner = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let fresh_id = Uuid::new_v4();
+        let policy = json!({"web_assets":{"enabled":true,"extensions":["css"],"edge_ttl_seconds":300},
+            "html":{},"image":{},"media":{},"other":{}});
+        db.execute_unprepared(&format!(
+            "INSERT INTO users(id,email,password_hash,created_at,updated_at) VALUES ('{owner}','cache@test.invalid','unused',now(),now());
+             INSERT INTO sites(id,user_id,name,domain,created_at,updated_at,cache_type_policy)
+             VALUES ('{id}','{owner}','preset','preset.test',now(),now(),'{policy}'),
+                    ('{fresh_id}','{owner}','fresh','fresh-cache.test',now(),now(),NULL)"
+        )).await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        let state = AppState::new(
+            db.clone(),
+            Default::default(),
+            crate::grpc::AgentRegistry::new(),
+        );
+        let user = || AuthUser::new(owner, "cache@test.invalid", "admin");
+        let set = |site_id: Uuid, body| {
+            update_settings(
+                State(state.clone()),
+                user(),
+                Path(site_id.to_string()),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        let stored = site::Entity::find_by_id(id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.cache_enabled, None);
+        assert!(
+            settings_view(&state, &stored).await.unwrap().cache_enabled,
+            "category-only legacy policy is active"
+        );
+        let bootstrapped =
+            set(fresh_id, json!({"cache_enabled":true})).await.unwrap();
+        assert_eq!(
+            bootstrapped.enabled_rule_count,
+            crate::defaults::cache_rules_defaults().len()
+        );
+        db.execute_unprepared(&format!(
+            "INSERT INTO cache_rules(id,site_id,name,match_expression,edge_ttl_seconds,browser_ttl_seconds,disk_quota_mb,cache_eligible,respect_origin,enabled,created_at)
+             SELECT gen_random_uuid(),'{id}','rule-'||n,'true',60,0,0,n<>201,true,n<>200,now() FROM generate_series(1,201) n"
+        )).await.unwrap();
+        assert!(
+            set(id, json!({"cache_enabled":false,"quota_mb":-1}))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            site::Entity::find_by_id(id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .cache_enabled,
+            None
+        );
+        for on in [false, false, true] {
+            let view = set(id, json!({"cache_enabled":on})).await.unwrap();
+            assert_eq!(
+                (view.cache_enabled, view.rule_count, view.enabled_rule_count),
+                (on, 201, 200)
+            );
+            assert!(
+                view.cache_type_policy.as_ref().unwrap().web_assets.enabled
+            );
+            let model = site::Entity::find_by_id(id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            let bundle =
+                crate::grpc::config::build_rule_bundle(&db, &model, &[id])
+                    .await
+                    .unwrap();
+            assert_eq!(
+                bundle.cache_rules.iter().filter(|r| r.enabled).count(),
+                if on { 200 } else { 0 }
+            );
+            let exception = bundle
+                .cache_rules
+                .iter()
+                .find(|r| r.name == "rule-201")
+                .unwrap();
+            assert!(!exception.cache_eligible);
+            assert_eq!(exception.enabled, on);
+            assert_eq!(
+                bundle.cache_settings.and_then(|s| s.type_policy).is_some(),
+                on
+            );
+        }
+        let closed = Uuid::new_v4();
+        db.execute_unprepared(&format!(
+            "INSERT INTO sites(id,user_id,name,domain,created_at,updated_at)
+             VALUES ('{closed}','{owner}','closed','explicitly-off.test',now(),now())"
+        )).await.unwrap();
+        assert!(
+            !set(closed, json!({"cache_enabled":false}))
+                .await
+                .unwrap()
+                .cache_enabled
+        );
+        db.execute_unprepared(&format!(
+            "INSERT INTO cache_rules(id,site_id,name,match_expression,created_at)
+             VALUES (gen_random_uuid(),'{closed}','legacy-api-rule','true',now())"
+        )).await.unwrap();
+        let model = site::Entity::find_by_id(closed)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(model.cache_enabled, Some(false));
+        assert!(!settings_view(&state, &model).await.unwrap().cache_enabled);
+        let bundle =
+            crate::grpc::config::build_rule_bundle(&db, &model, &[closed])
+                .await
+                .unwrap();
+        assert!(!bundle.cache_rules[0].enabled);
+
+        // A snapshot made before the gate existed must regain its own
+        // rule-derived activation even if the live site is explicitly off.
+        let scope = crate::config_catalog::VersionScope::Site(closed);
+        let mut old = crate::config_catalog::capture(&db, scope, true)
+            .await
+            .unwrap();
+        old["tables"]["sites"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("cache_enabled");
+        let tx = db.begin().await.unwrap();
+        let plan = crate::config_restore::prepare_restore(
+            &tx,
+            scope,
+            &old,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        crate::config_restore::apply_restore(&tx, plan)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let model = site::Entity::find_by_id(closed)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(model.cache_enabled, None);
+        assert!(settings_view(&state, &model).await.unwrap().cache_enabled);
+    }
 
     /// A legal cache-rule expression, matching the shape the built-in rules
     /// in `defaults.rs` use.

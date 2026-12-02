@@ -11,7 +11,7 @@ use axum::Json;
 use axum::Router;
 use chrono::Utc;
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, DbErr, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, DbErr, EntityTrait, Set};
 use serde::Deserialize;
 
 use crate::api::error::ApiError;
@@ -81,7 +81,8 @@ async fn update(
         .transpose()
         .map_err(ApiError::BadRequest)?;
 
-    let row = load(&state.db).await?;
+    let tx = crate::config_history::begin_global_change(&state.db).await?;
+    let row = load(&tx).await?;
     let mut active: log_retention::ActiveModel = row.into();
 
     if let Some(days) = payload.access_log_retention_days {
@@ -100,7 +101,8 @@ async fn update(
     }
     active.updated_at = Set(Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&tx).await?;
+    crate::config_history::commit_global_change(tx, &current.email).await?;
     tracing::info!(
         actor = %current.id,
         access_days = updated.access_log_retention_days,
@@ -137,7 +139,7 @@ fn validate_days(days: i32, label: &str) -> Result<i32, ApiError> {
 /// each other into a duplicate-key error; whoever lost the insert reads the
 /// row the winner wrote.
 pub async fn load(
-    db: &DatabaseConnection,
+    db: &impl sea_orm::ConnectionTrait,
 ) -> Result<log_retention::Model, ApiError> {
     if let Some(row) = log_retention::Entity::find_by_id(SETTINGS_ID)
         .one(db)

@@ -6,11 +6,12 @@
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
     EntityTrait, IsolationLevel, QueryFilter, QueryOrder, QuerySelect, Set,
     TransactionTrait,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config_catalog::{self, rows_for};
@@ -83,6 +84,53 @@ pub fn summarise(snapshot: &Value) -> Value {
     Value::Object(summary)
 }
 
+/// Every writer of restorable global settings takes this lock before its
+/// first data read. READ COMMITTED then sees the preceding writer's commit.
+pub(crate) async fn begin_global_change(db: &DatabaseConnection) -> Result<DatabaseTransaction, DbErr> {
+    let tx = db.begin_with_config(Some(IsolationLevel::ReadCommitted), None).await?;
+    lock_global_changes(&tx).await?;
+    Ok(tx)
+}
+
+pub(crate) async fn lock_global_changes(tx: &DatabaseTransaction) -> Result<(), DbErr> {
+    tx.execute_raw(sea_orm::Statement::from_sql_and_values(
+        tx.get_database_backend(),
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        [VersionScope::Global.describe().into()],
+    )).await?;
+    Ok(())
+}
+
+pub(crate) async fn record_global_change(
+    tx: &DatabaseTransaction, source: &str, actor: Option<&str>,
+) -> Result<Option<i64>, DbErr> {
+    record_version_in(tx, VersionScope::Global, source, actor, "").await
+}
+
+pub(crate) async fn commit_global_change(tx: DatabaseTransaction, actor: &str) -> Result<(), DbErr> {
+    record_global_change(&tx, config_version::source::API, Some(actor)).await?;
+    tx.commit().await
+}
+
+fn global_snapshot_hash(snapshot: &Value) -> Result<String, DbErr> {
+    let mut tables = snapshot["tables"].clone();
+    tables.sort_all_objects();
+    if let Some(tables) = tables.as_object_mut() {
+        for rows in tables.values_mut().filter_map(Value::as_array_mut) {
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                // Saving the same settings updates these audit fields.
+                row.remove("updated_at");
+                row.remove("created_at");
+            }
+            // Some tables order by status code, which can tie across scopes.
+            rows.sort_by_cached_key(Value::to_string);
+        }
+    }
+    let bytes = serde_json::to_vec(&tables)
+        .map_err(|error| DbErr::Custom(error.to_string()))?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
 pub async fn record_version(
     db: &DatabaseConnection,
     scope: VersionScope,
@@ -93,9 +141,11 @@ pub async fn record_version(
     // Every table in one snapshot comes from the same PostgreSQL view. The
     // previous sequence of independent reads could mix two concurrent edits.
     // Read-write: the snapshot and its insert now share this transaction.
-    let txn = db
-        .begin_with_config(Some(IsolationLevel::RepeatableRead), None)
-        .await?;
+    let txn = if scope == VersionScope::Global {
+        begin_global_change(db).await?
+    } else {
+        db.begin_with_config(Some(IsolationLevel::RepeatableRead), None).await?
+    };
     let recorded =
         record_version_in(&txn, scope, source, actor, config_hash).await?;
     txn.commit().await?;
@@ -114,13 +164,27 @@ async fn record_version_in<C: ConnectionTrait>(
     actor: Option<&str>,
     config_hash: &str,
 ) -> Result<Option<i64>, DbErr> {
-    if let Some(latest) = latest_version(db, scope).await? {
-        if !config_hash.is_empty() && latest.config_hash == config_hash {
-            return Ok(None);
-        }
+    let latest = latest_version(db, scope).await?;
+    if scope != VersionScope::Global && !config_hash.is_empty()
+        && latest.as_ref().is_some_and(|row| row.config_hash == config_hash)
+    {
+        return Ok(None);
     }
 
     let snapshot = config_catalog::capture(db, scope, false).await?;
+    let config_hash = if scope == VersionScope::Global {
+        let hash = global_snapshot_hash(&snapshot)?;
+        if let Some(previous) = latest {
+            // Old versions fingerprinted a node payload rather than the
+            // archived settings. Compare their stored content on upgrade.
+            if previous.config_hash == hash || global_snapshot_hash(&previous.snapshot)? == hash {
+                return Ok(None);
+            }
+        }
+        hash
+    } else {
+        config_hash.to_string()
+    };
 
     let snapshot_bytes = serde_json::to_vec(&snapshot)
         .map(|bytes| bytes.len())
@@ -138,7 +202,7 @@ async fn record_version_in<C: ConnectionTrait>(
         id: Default::default(),
         site_id: Set(scope.column_value()),
         scope: Set(scope.as_str().to_string()),
-        config_hash: Set(config_hash.to_string()),
+        config_hash: Set(config_hash),
         source: Set(source.to_string()),
         actor: Set(actor.map(str::to_string)),
         summary: Set(Some(summary)),
@@ -262,6 +326,9 @@ pub async fn rollback_with_agents(
     let txn = db
         .begin_with_config(Some(sea_orm::IsolationLevel::Serializable), None)
         .await?;
+    if scope == VersionScope::Deployment {
+        lock_global_changes(&txn).await?;
+    }
     // Serialise rollbacks per scope: a second rollback waits here instead of
     // recording and applying against a state the first one is about to
     // replace. The lock is released when the transaction ends.
@@ -289,6 +356,11 @@ pub async fn rollback_with_agents(
     )
     .await?;
     config_restore::apply_restore(&txn, plan).await?;
+    let global_version = if matches!(scope, VersionScope::Global | VersionScope::Deployment) {
+        record_global_change(&txn, config_version::source::ROLLBACK, actor).await?
+    } else {
+        None
+    };
     txn.commit().await?;
 
     tracing::info!(
@@ -298,21 +370,25 @@ pub async fn rollback_with_agents(
         "configuration rolled back"
     );
 
-    let hash = config_hash_after(db, scope).await.unwrap_or_default();
-    let new_version = match record_version(
-        db,
-        scope,
-        config_version::source::ROLLBACK,
-        actor,
-        &hash,
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => {
-            tracing::warn!(error = %error, "rollback succeeded but its history row failed");
-            None
-        },
+    let new_version = if scope == VersionScope::Global {
+        global_version
+    } else {
+        let hash = config_hash_after(db, scope).await.unwrap_or_default();
+        match record_version(
+            db,
+            scope,
+            config_version::source::ROLLBACK,
+            actor,
+            &hash,
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(error = %error, "rollback succeeded but its history row failed");
+                None
+            },
+        }
     };
 
     Ok(RollbackOutcome {
@@ -340,6 +416,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn global_hash_tracks_settings_across_audit_times_and_row_order() {
+        let before = json!({"tables":{"error_pages":[
+            {"id":"a","body":"old","updated_at":"t1"},
+            {"id":"b","body":"other","updated_at":"t2"}]}});
+        let mut after = json!({"tables":{"error_pages":[
+            {"id":"b","body":"other","updated_at":"t3"},
+            {"id":"a","body":"old","updated_at":"t4"}]}});
+        assert_eq!(global_snapshot_hash(&before).unwrap(), global_snapshot_hash(&after).unwrap());
+        after["tables"]["error_pages"][1]["body"] = json!("new");
+        assert_ne!(global_snapshot_hash(&before).unwrap(), global_snapshot_hash(&after).unwrap());
+    }
+
+    #[test]
     fn summaries_count_arrays_and_v1_singletons() {
         let snapshot = json!({
             "schema": 1,
@@ -364,6 +453,6 @@ mod tests {
         assert_eq!(VersionScope::Site(id).column_value(), Some(id));
         assert_eq!(VersionScope::Global.column_value(), None);
         assert_eq!(VersionScope::Deployment.as_str(), "deployment");
-        assert_eq!(crate::config_catalog::SNAPSHOT_SCHEMA, 4);
+        assert_eq!(crate::config_catalog::SNAPSHOT_SCHEMA, 5);
     }
 }

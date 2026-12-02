@@ -42,7 +42,7 @@ use pingwaf_server::auth::password::{
 use pingwaf_server::config_catalog::sanitize_snapshot_for_output;
 use pingwaf_server::config_history::{self, VersionScope};
 use pingwaf_server::models::{
-    api_protection_setting, config_version, defense_settings, ip_groups, role,
+    api_protection_setting, config_version, ip_groups, role,
     site, user,
 };
 
@@ -291,15 +291,13 @@ async fn mode_command(command: ModeCommand) -> anyhow::Result<()> {
 
 async fn set_observation_mode(db: DbOpts, enabled: bool) -> anyhow::Result<()> {
     let db = connect(&db.db_url).await?;
-    let row = defense::load(&db).await?;
-    if row.observation_mode != enabled {
-        let mut active: defense_settings::ActiveModel = row.into();
-        active.observation_mode = Set(enabled);
-        active.updated_at = Set(Utc::now());
-        active
-            .update(&db)
-            .await
-            .context("cannot update the defense settings")?;
+    let (_, previous) = defense::save_settings(
+        &db,
+        defense::UpdateDefenseRequest { observation_mode: Some(enabled), default_fail_open: None },
+        "cli",
+        config_version::source::CLI,
+    ).await?;
+    if previous != enabled {
         println!(
             "a running control plane pushes this to the agents within 15 seconds"
         );

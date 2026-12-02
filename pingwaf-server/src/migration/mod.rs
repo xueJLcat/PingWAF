@@ -138,6 +138,7 @@ mod m20240101_000118_panel_listeners;
 mod m20240101_000119_tunnel_listener_error;
 mod m20240101_000120_syslog;
 mod m20240101_000121_all_site_listeners;
+mod m20240101_000122_site_cache_gate;
 #[cfg(test)]
 mod site_ingress_tests;
 mod m20240101_000109_agent_acme_issuer;
@@ -298,6 +299,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20240101_000119_tunnel_listener_error::Migration),
             Box::new(m20240101_000120_syslog::Migration),
             Box::new(m20240101_000121_all_site_listeners::Migration),
+            Box::new(m20240101_000122_site_cache_gate::Migration),
         ]
     }
 }
@@ -309,7 +311,7 @@ mod tests {
     #[test]
     fn migrations_are_ordered_and_unique() {
         let migrations = Migrator::migrations();
-        assert_eq!(migrations.len(), 131);
+        assert_eq!(migrations.len(), 132);
         let names: Vec<String> =
             migrations.iter().map(|m| m.name().to_owned()).collect();
         let mut sorted = names.clone();

@@ -8,6 +8,14 @@ PingWAF entries are listed first. The `pingap` history below the divider is
 inherited from the upstream proxy that provides PingWAF's data plane; it is kept
 verbatim for reference and attribution, and is not maintained here.
 
+## Local changes based on PingWAF 0.33.13
+
+- Keep enabled routes attached to a usable origin pool during node removal and moves. Record global configuration changes and their rollback history together, including on an empty deployment.
+- Require a current preview token for configuration backup restores. Global and deployment backups now restore the Server header policy, with compatibility for older snapshots.
+- Persist the site cache switch independently of rules and extension presets. Switching the cache back on preserves exclusions. The console warns before leaving unsaved cache settings.
+- Update IP groups and site associations atomically, merge individual IP additions, and save only edited Bot settings after a successful read. Clearing the Bot verification group now removes its binding.
+- Selecting a replacement ZIP invalidates the previous upload preview and draft. A failed validation keeps the existing published site active.
+
 ## Local changes based on PingWAF 0.33.3
 
 - Add the official Telegram Bot API notification channel alongside ServerChan, including encrypted tokens and provider error handling.

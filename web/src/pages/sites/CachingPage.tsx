@@ -8,7 +8,6 @@ import {
   Broom,
   CaretDown,
   CaretUp,
-  CheckCircle,
   ImageSquare,
   Lightning,
   PencilSimple,
@@ -31,6 +30,7 @@ import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
 import { cachingApi, cacheKeys } from '@/api/caching'
 import { useCanWrite } from '@/hooks'
+import { useRegisterUnsaved } from '@/hooks/useUnsavedGuard'
 import { cn } from '@/lib/utils'
 import { formatDateTime, formatNumber, formatPercent, formatSize } from '@/lib/format'
 import { localizedErrorMessage } from '@/lib/errorMessages'
@@ -207,8 +207,6 @@ export function CachingPage() {
   const [pendingDelete, setPendingDelete] = useState<CacheRule | null>(null)
   const [purgeUrls, setPurgeUrls] = useState('')
   const [purgeAllOpen, setPurgeAllOpen] = useState(false)
-  /** Set right after a successful activation so the built-in set is called out. */
-  const [justActivated, setJustActivated] = useState(false)
   const [quotaInput, setQuotaInput] = useState('0')
   const [quotaError, setQuotaError] = useState<string | null>(null)
   const [fileSizeInput, setFileSizeInput] = useState('')
@@ -238,7 +236,7 @@ export function CachingPage() {
 
   const rulesQuery = useQuery({
     queryKey: cacheKeys.rules(siteId),
-    queryFn: () => cachingApi.listRules(siteId),
+    queryFn: () => cachingApi.ruleInventory(siteId),
     enabled: Boolean(siteId),
     select: (page) => page.items,
   })
@@ -352,69 +350,14 @@ export function CachingPage() {
     void queryClient.invalidateQueries({ queryKey: cacheKeys.site(siteId) })
   }
 
-  const patchSettings = (patch: Partial<CacheSettings>) => {
-    queryClient.setQueryData<CacheSettings>(cacheKeys.settings(siteId), (prev) =>
-      prev ? { ...prev, ...patch } : prev,
-    )
-  }
-
-  /* ── Activation ───────────────────────────────────────────────────── */
-
-  /**
-   * Turning caching on must not leave the operator with nothing to cache:
-   * built-in rules are restored first (idempotent), then every cache-eligible
-   * rule is enabled. `cache_enabled` is derived from "any rule enabled".
-   */
-  const enable = useMutation({
-    mutationFn: async () => {
-      const seeded = await cachingApi.restoreDefaults(siteId)
-      const page = await cachingApi.listRules(siteId)
-      const eligible = page.items.filter((rule) => rule.cache_eligible)
-      const off = eligible.filter((rule) => !rule.enabled)
-      await Promise.all(off.map((rule) => cachingApi.toggleEnabled(siteId, rule.id, true)))
-      return { seeded, enabled: eligible.length }
-    },
-    onSuccess: ({ seeded, enabled }) => {
-      setJustActivated(enabled > 0)
-      patchSettings({ cache_enabled: enabled > 0, enabled_rule_count: enabled })
-      invalidate()
-      if (enabled === 0) {
-        toast.warning(
-          t('pages.caching.noEligibleRulesTitle'),
-          t('pages.caching.noEligibleRulesHint'),
-        )
-        return
-      }
-      toast.success(
-        t('pages.caching.enableTitle'),
-        t('pages.caching.enableDescription', {
-          enabled,
-          inserted: seeded.inserted,
-          total: seeded.total,
-        }),
-      )
+  const activation = useMutation({
+    mutationFn: (cache_enabled: boolean) => cachingApi.updateSettings(siteId, { cache_enabled }),
+    onSuccess: (next) => {
+      queryClient.setQueryData(cacheKeys.settings(siteId), next)
+      toast.success(t(next.cache_enabled ? 'pages.caching.enableTitle' : 'pages.caching.disableTitle'))
     },
     onError: (e) => toast.error(t('pages.caching.actionFailed'), errorText(e)),
-  })
-
-  /** Turning caching off keeps every rule in place, just disabled. */
-  const disable = useMutation({
-    mutationFn: async () => {
-      const page = await cachingApi.listRules(siteId)
-      const on = page.items.filter((rule) => rule.enabled)
-      await Promise.all(on.map((rule) => cachingApi.toggleEnabled(siteId, rule.id, false)))
-      return on.length
-    },
-    onSuccess: (count) => {
-      setJustActivated(false)
-      patchSettings({ cache_enabled: false, enabled_rule_count: 0 })
-      invalidate()
-      toast.success(
-        t('pages.caching.disableTitle'),
-        t('pages.caching.disableDescription', { count: formatNumber(count) }),
-      )
-    },
-    onError: (e) => toast.error(t('pages.caching.actionFailed'), errorText(e)),
+    onSettled: invalidate,
   })
 
   const restore = useMutation({
@@ -432,7 +375,7 @@ export function CachingPage() {
     onError: (e) => toast.error(t('pages.caching.actionFailed'), errorText(e)),
   })
 
-  const activationBusy = enable.isPending || disable.isPending
+  const activationBusy = activation.isPending || restore.isPending
 
   const saveQuota = useMutation({
     mutationFn: (quota_mb: number) => cachingApi.updateSettings(siteId, { quota_mb }),
@@ -715,6 +658,8 @@ export function CachingPage() {
     settings != null &&
     JSON.stringify(policyFromInput()) !==
       JSON.stringify(settings.cache_type_policy ?? DEFAULT_CACHE_TYPE_POLICY)
+
+  useRegisterUnsaved(Boolean(settings) && (quotaDirty || limitsDirty || imageOptimDirty || policyDirty))
 
   const submitPolicy = () => {
     setPolicyError(null)
@@ -1074,8 +1019,7 @@ export function CachingPage() {
                     disabled={!canWrite || activationBusy || settingsQuery.isPending}
                     onCheckedChange={(next) => {
                       if (!canWrite || activationBusy) return
-                      if (next) enable.mutate()
-                      else disable.mutate()
+                      activation.mutate(next)
                     }}
                     label={t('pages.caching.activationSwitch')}
                     description={t('pages.caching.activationSwitchHint')}
@@ -1099,18 +1043,6 @@ export function CachingPage() {
                     )}
                   </div>
                 </div>
-
-                {justActivated && cacheEnabled && (
-                  <div className="flex items-start gap-2 rounded-md border border-success/30 bg-success/8 px-3 py-2">
-                    <CheckCircle
-                      weight="duotone"
-                      className="mt-px h-4 w-4 shrink-0 text-fg-success"
-                    />
-                    <p className="text-xs leading-relaxed text-fg-subtle">
-                      {t('pages.caching.activatedNotice')}
-                    </p>
-                  </div>
-                )}
 
                 <div className="rounded-md border border-line bg-recessed px-3 py-2">
                   <p className="text-xs leading-relaxed text-fg-subtle">

@@ -308,106 +308,11 @@ pub(crate) async fn notify_config_changed_for(
     }
 }
 
-/// Notifies every registered agent that a deployment-wide setting changed.
-///
-/// Meant for changes that land in *every* site's bundle (the global error
-/// pages today): calling [`notify_config_changed`] per site would rebuild one
-/// site at a time and fan a single edit out into as many database passes as
-/// there are sites. Instead the affected site ids are collected from the agent
-/// table and built in one pass; each agent then receives only its own site, the
-/// same payload a normal push carries, so an agent's cache never grows beyond
-/// the site it is bound to.
+/// Pushes a committed configuration change. Global settings history is
+/// captured alongside the mutation; unrelated broadcasts create no version.
 pub async fn notify_all_config_changed(state: &AppState, actor: Option<&str>) {
-    let agents = match agent::Entity::find().all(&state.db).await {
-        Ok(rows) => rows,
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to list agents for config push");
-            return;
-        },
-    };
-
-    // The union of every agent's visible sites feeds the version snapshot.
-    let mut visible_per_agent: HashMap<String, Vec<Uuid>> = HashMap::new();
-    let mut all_site_ids: std::collections::HashSet<Uuid> =
-        std::collections::HashSet::new();
-    for row in &agents {
-        match agent_visible_site_ids(&state.db, row).await {
-            Ok(ids) => {
-                all_site_ids.extend(ids.iter().copied());
-                visible_per_agent.insert(row.id.to_string(), ids);
-            },
-            Err(err) => {
-                tracing::warn!(
-                    agent_id = %row.id,
-                    error = %err,
-                    "failed to resolve the sites of an agent"
-                );
-            },
-        };
-    }
-    let site_count = all_site_ids.len();
-    let site_ids: Vec<Uuid> = all_site_ids.into_iter().collect();
-
-    // Global settings (defense mode, error pages) get their own version,
-    // snapshotted from the tables that feed every site's bundle. Recorded
-    // before the empty-registry bail-out: the change is committed either way.
-    // Detached like the per-site path — the push must not wait on the
-    // snapshot capture.
-    let db = state.db.clone();
-    let actor = actor.map(str::to_string);
-    tokio::spawn(async move {
-        let config_hash = match history_config_hash(&db, &site_ids).await {
-            Ok(hash) => hash,
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to fingerprint global configuration history");
-                String::new()
-            },
-        };
-        if let Err(err) = config_history::record_version(
-            &db,
-            VersionScope::Global,
-            config_version::source::API,
-            actor.as_deref(),
-            &config_hash,
-        )
-        .await
-        {
-            tracing::warn!(error = %err, "could not record the global configuration version");
-        }
-    });
-
-    if agents.is_empty() {
-        tracing::debug!("no agents registered, skipping config push");
-        return;
-    }
-
-    // One bundle per distinct visibility set: unbound agents of one owner all
-    // share the same payload, so it is built once.
-    let mut bundle_cache: HashMap<Vec<Uuid>, SiteConfig> = HashMap::new();
-    let mut delivered = 0usize;
-    for row in &agents {
-        let Some(visible) = visible_per_agent.get(&row.id.to_string()) else {
-            continue;
-        };
-        if push_visible_bundle(
-            &state.db,
-            &state.agents,
-            row,
-            visible,
-            &mut bundle_cache,
-        )
-        .await
-        {
-            delivered += 1;
-        }
-    }
-
-    tracing::info!(
-        sites = site_count,
-        total = agents.len(),
-        delivered,
-        "global config change pushed to agents"
-    );
+    let delivered = push_config_to_all(&state.db, &state.agents).await;
+    tracing::info!(actor, delivered, "global config change pushed to agents");
 }
 
 /// Pushes the current configuration to every registered agent.
