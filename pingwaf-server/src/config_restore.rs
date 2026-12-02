@@ -224,7 +224,7 @@ fn required_secret(table: &str, field: &str, row: &Value) -> bool {
         | ("oidc_providers", "client_secret")
         | ("site_certificates", "key_pem")
         | ("control_plane_certificates", "key_pem") => true,
-        ("site_ssl", "key_pem") => row.get("cert_pem").is_some(),
+        ("site_ssl", "key_pem") => row.get("cert_pem").is_some_and(Value::is_string),
         _ => false,
     }
 }
@@ -299,16 +299,21 @@ async fn merge_row<C: ConnectionTrait>(
                 spec.name, field
             )));
         }
-        if is_certificate_table(spec.name) {
-            let snapshot_cert = row.get("cert_pem").and_then(Value::as_str);
-            let live_cert = base
-                .and_then(|value| value.get("cert_pem"))
-                .and_then(Value::as_str);
-            if snapshot_cert.is_some() && snapshot_cert != live_cert {
-                return Err(DbErr::Custom(format!(
-                    "{} cannot reuse a live private key for a different certificate",
-                    spec.name
-                )));
+        if *field == "key_pem" && is_certificate_table(spec.name) {
+            // A redacted key can follow its matching live certificate. An
+            // explicitly cleared certificate must drop that inherited key.
+            match (row.get("cert_pem"), base) {
+                (Some(Value::Null), _) => row["key_pem"] = Value::Null,
+                (Some(cert), Some(live))
+                    if live.get("key_pem").is_some_and(Value::is_string)
+                        && Some(cert) != live.get("cert_pem") =>
+                {
+                    return Err(DbErr::Custom(format!(
+                        "{} cannot reuse a live private key for a different certificate",
+                        spec.name
+                    )));
+                },
+                _ => {},
             }
         }
     }
@@ -1662,6 +1667,46 @@ mod tests {
             &json!({"cert_pem": "cert"})
         ));
         assert!(!required_secret("site_ssl", "key_pem", &json!({})));
+        assert!(!required_secret("site_ssl", "key_pem", &json!({"cert_pem": null})));
+    }
+
+    #[tokio::test]
+    async fn restore_ssl_keys_and_optional_dns_independently() {
+        async fn restore(row: Value, existing: Option<&Value>) -> Result<Value, DbErr> {
+            let live = existing
+                .map(|value| HashMap::from([("ssl".into(), value.clone())]))
+                .unwrap_or_default();
+            merge_row(
+                &sea_orm::DatabaseConnection::default(),
+                spec_for("site_ssl").unwrap(),
+                1,
+                row,
+                &live,
+                &RestoreOptions::default(),
+                &BTreeMap::new(),
+            )
+            .await
+        }
+
+        let live = json!({"id":"ssl", "cert_pem":"old", "key_pem":"old-key",
+                          "acme_dns_config":{"provider":"old"}});
+        for dns in [Value::Null, json!({"provider":"new"})] {
+            let full = json!({"id":"ssl", "cert_pem":"new", "key_pem":"new-key",
+                              "acme_dns_config":dns});
+            assert_eq!(restore(full.clone(), None).await.unwrap(), full);
+            assert_eq!(restore(full.clone(), Some(&live)).await.unwrap(), full);
+        }
+
+        let redacted = json!({"id":"ssl", "cert_pem":"old"});
+        assert_eq!(restore(redacted.clone(), Some(&live)).await.unwrap(), live);
+        assert!(restore(redacted, None).await.unwrap_err().to_string().contains("without its secret"));
+        let other = json!({"id":"ssl", "cert_pem":"different"});
+        assert!(restore(other, Some(&live)).await.unwrap_err().to_string().contains("different certificate"));
+        let cleared = json!({"id":"ssl", "cert_pem":null});
+        for existing in [None, Some(&live)] {
+            let restored = restore(cleared.clone(), existing).await.unwrap();
+            assert_eq!(restored.get("key_pem"), Some(&Value::Null));
+        }
     }
 
     #[test]
