@@ -221,12 +221,14 @@ mod tests {
         assert!(log_retention::Entity::find_by_id(SETTINGS_ID).one(&db).await.unwrap().is_none());
         assert_eq!(prepare().await.unwrap().state_digest, reviewed);
 
-        update(state.clone(), admin.clone(), Json(UpdateLogRetentionRequest {
+        let saved = update(state.clone(), admin.clone(), Json(UpdateLogRetentionRequest {
             access_log_retention_days: Some(7), security_event_retention_days: None,
             skip_static_access_logs: None, static_suffixes: None,
         })).await.unwrap();
-        assert_eq!(show(state.clone(), admin).await.unwrap().access_log_retention_days, 7);
-        assert_eq!(log_retention::Entity::find_by_id(SETTINGS_ID).one(&db).await.unwrap().unwrap().access_log_retention_days, 7);
+        assert_eq!(saved.access_log_retention_days, 7);
+        assert_eq!(show(state, admin).await.unwrap().access_log_retention_days, 7);
+        let stored = log_retention::Entity::find_by_id(SETTINGS_ID).one(&db).await.unwrap().unwrap();
+        assert_eq!(stored.access_log_retention_days, 7);
         assert_ne!(prepare().await.unwrap().state_digest, reviewed);
     }
 }
