@@ -301,6 +301,8 @@ export function SiteDetailPage() {
         </div>
       )}
 
+      {site && (site.site_handler?.kind === 'zip' || site.site_handler?.kind === 'static') &&
+        <Link className="mb-3 inline-block text-link underline" to={'/static-sites/' + site.id}>{t(canWrite ? 'staticSites.files' : 'staticSites.title')}</Link>}
       {site && <SiteDeploymentPanel key={site.id} siteId={site.id} />}
       <AgentStatusBanner siteId={siteId} />
 

@@ -54,6 +54,7 @@ const groups: NavGroup[] = [
     labelKey: 'nav.group.securityAssets',
     items: [
       { to: '/sites', labelKey: 'nav.sites', icon: Globe },
+      { to: '/static-sites', labelKey: 'staticSites.title', icon: FolderOpen },
       { to: '/page-protection', labelKey: 'pages.sites.pageProtection', icon: ShieldCheck },
       { to: '/ip-groups', labelKey: 'nav.ipGroups', icon: FunnelSimple },
       { to: '/blocked-ips', labelKey: 'nav.blockedIps', icon: Prohibit },

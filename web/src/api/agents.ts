@@ -28,7 +28,7 @@ export const agentsApi = {
   inventory: (query: Omit<AgentListQuery, 'page' | 'page_size'> = {}) =>
     readInventory(page => agentsApi.list({ ...query, page })),
   siteEntries: (id: string, page: number) =>
-    apiClient.get<Page<Pick<Site, 'id' | 'domain' | 'status'> & { entries: SiteDeployment['nodes'][number]['entries'] }>>(
+    apiClient.get<Page<Pick<Site, 'id' | 'domain' | 'status'> & { handler_kind?: string; entries: SiteDeployment['nodes'][number]['entries'] }>>(
       `/agents/${id}/site-entries`, { query: { page, page_size: 10 } }),
   scopeOptions: (id: string) => apiClient.get<Pick<Site, 'id' | 'name' | 'domain' | 'status' | 'ingress_port' | 'ingress_protocol' | 'additional_ingresses'>[]>(`/agents/${id}/sites`),
   list: (query: AgentListQuery = {}) =>

@@ -11,6 +11,10 @@ import { LoginPage } from '@/pages/LoginPage'
 import { DashboardPage } from '@/pages/DashboardPage'
 import { ProtectionReportsPage } from '@/pages/ProtectionReportsPage'
 import { SitesListPage } from '@/pages/SitesListPage'
+import { StaticSitesPage, OperationPage } from '@/pages/staticSites/StaticSitesPage'
+import { NewSitePage } from '@/pages/staticSites/NewSitePage'
+import { WorkspacePage } from '@/pages/staticSites/WorkspacePage'
+import { StaticSitePage } from '@/pages/staticSites/StaticSitePage'
 import { SiteDetailPage } from '@/pages/SiteDetailPage'
 import { RateLimitingPage } from '@/pages/RateLimitingPage'
 import { LogsPage } from '@/pages/LogsPage'
@@ -88,6 +92,11 @@ export const router = createBrowserRouter([
       { path: 'log-buffer', element: <RequireAdmin><LogBufferPage /></RequireAdmin> },
       { path: 'live-protection', element: <ProtectionReportsPage live /> },
       { path: 'sites', element: <SitesListPage /> },
+      { path: 'static-sites', element: <StaticSitesPage /> },
+      { path: 'static-sites/new', element: <RequireAdmin><NewSitePage /></RequireAdmin> },
+      { path: 'static-sites/workspaces/:id', element: <RequireAdmin><WorkspacePage /></RequireAdmin> },
+      { path: 'static-sites/operations/:id', element: <RequireAdmin><OperationPage /></RequireAdmin> },
+      { path: 'static-sites/:siteId', element: <StaticSitePage /> },
       {
         path: 'sites/:siteId',
         element: <SiteDetailPage />,

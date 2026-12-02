@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { apiClient } from '@/api/client'
 import { Dialog } from '@/components/ui/Dialog'
@@ -10,6 +12,7 @@ import { useNow } from '@/hooks'
 interface Inventory {
   revision: string
   paths: Record<string,string>
+  digests?: Record<string,string>
   public_root: string
   sites: Record<string,string[]>
   last_command: string
@@ -18,6 +21,7 @@ interface Inventory {
 type Edit = { id: string; path: string; revision: string; action: 'add'|'edit'|'remove' }
 
 export function StaticRootsDialog({node, name, close}: {node: string; name?: string; close: () => void}) {
+  const { t } = useTranslation()
   const endpoint = '/agents/' + encodeURIComponent(node) + '/static-roots'
   const [edit,setEdit] = useState<Edit>()
   const [pending,setPending] = useState<{id:string; deadline:number}>()
@@ -61,7 +65,9 @@ export function StaticRootsDialog({node, name, close}: {node: string; name?: str
           <li key={id} className="flex flex-wrap items-center justify-between gap-2 py-2">
             <div className="min-w-0"><strong>{id}</strong><p className="break-all font-mono text-sm">{path}</p>
               {data.sites[id]?.length>0 && <p className="text-xs text-fg-subtle">使用站点 · {data.sites[id].join('、')}</p>}</div>
-            <div className="flex gap-1">{(['edit','remove'] as const).map(action=><Button key={action}
+            <div className="flex flex-wrap items-center gap-1">
+              {data.digests?.[id] && <Link className="text-link underline" to={'/static-sites/new?' + new URLSearchParams({ node, directory:id, digest:data.digests[id] })}>{t('staticSites.useDirectory')}</Link>}
+              {(['edit','remove'] as const).map(action=><Button key={action}
               disabled={waiting || !!edit || !!data.sites[id]?.length} onClick={()=>start(action,id)}>{action==='edit'?'改路径':'移除'}</Button>)}</div>
           </li>)}</ul></>}
       {edit && <form className="space-y-3 rounded-lg border border-line p-3" onSubmit={e=>{e.preventDefault();if(valid && !write.isPending)write.mutate(edit)}}>

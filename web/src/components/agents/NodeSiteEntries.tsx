@@ -7,11 +7,13 @@ import { agentsApi, agentKeys } from '@/api/agents'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { ErrorState } from '@/components/ErrorState'
+import { useCanWrite } from '@/hooks'
 
 const prefix = 'pages.siteDetail.deployment.'
 
 export function NodeSiteEntries({ id, scope }: { id: string; scope: 'all' | 'selected' }) {
   const { t } = useTranslation()
+  const canWrite = useCanWrite()
   const [page, setPage] = useState(1)
   const query = useQuery({
     queryKey: [...agentKeys.detail(id), 'site-entries', page],
@@ -42,7 +44,8 @@ export function NodeSiteEntries({ id, scope }: { id: string; scope: 'all' | 'sel
             <tbody>{data.items.flatMap(site => site.entries.map(entry =>
               <tr key={site.id + ':' + entry.protocol + ':' + entry.port} className="border-t border-line hover:bg-recessed/60">
                 <td className="px-3 py-2"><Link to={`/sites/${site.id}/basic`} title={site.domain}
-                  className="block max-w-48 truncate font-medium text-link hover:underline">{site.domain}</Link></td>
+                  className="block max-w-48 truncate font-medium text-link hover:underline">{site.domain}</Link>
+                  {['static','zip'].includes(site.handler_kind ?? '') && <Link className="text-link underline" to={'/static-sites/'+site.id}>{t(canWrite ? 'staticSites.files' : 'staticSites.title')}</Link>}</td>
                 <td className="px-3 py-2 font-mono tabular-nums">{entry.protocol.toUpperCase()} {entry.port}</td>
                 <td className="px-3 py-2"><Badge dot size="sm" tone={entry.state === 'failed' ? 'danger' : entry.state === 'applied' ? 'success' : 'neutral'}>
                   {site.status === 'paused' && t('status.paused') + ' · '}{t(prefix + entry.state)}

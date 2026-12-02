@@ -48,6 +48,8 @@ function NodeCard({ node, desired, refresh }: {
           <h3 className="break-all font-semibold">{node.name}</h3>
           <Badge dot tone={node.connected ? 'success' : 'neutral'}>{t(node.connected ? 'status.online' : 'status.offline')}</Badge>
         </div>
+        <p className="break-all font-mono text-xs text-fg-subtle">{node.id}</p>
+        {!node.connected && <p className="text-xs text-fg-subtle">{t('staticSites.lastReceiptOnly')}</p>}
         <div className="text-xs text-fg-subtle">{t(node.scope === 'all' ? 'pages.agents.siteScopeAll' : 'pages.agents.siteScopeSelected')} · {applied}/{node.entries.length}</div>
       </div>
       {canWrite && <div className="max-w-sm sm:text-right">
@@ -104,7 +106,7 @@ export function SiteDeploymentPanel({ siteId }: { siteId: string }) {
     <header className="flex flex-wrap items-center justify-between gap-2">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="font-semibold">{t(prefix + 'title')}</h2>
-        {data && data.nodes.length > 0 && <Badge tone={data.summary.failed ? 'danger' : data.summary.applied === data.summary.total ? 'success' : 'neutral'}>
+        {data && data.nodes.length > 0 && <Badge tone={data.summary.failed ? 'danger' : data.summary.total > 0 && data.summary.applied === data.summary.total && data.nodes.every(node => node.connected) ? 'success' : 'neutral'}>
           {t(prefix + 'count', { ...data.summary })}
         </Badge>}
       </div>

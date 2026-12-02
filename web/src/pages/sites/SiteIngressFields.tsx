@@ -82,7 +82,7 @@ export function SiteIngressFields({ value, onChange, inventory, loadError, clone
       {terminal && inventory?.agents.filter(agent => !supports(agent)).map(agent =>
         <p key={agent.id} className="text-xs text-fg-subtle">{agent.name} · {t('pages.sites.handlerUpgrade')}</p>)}
       {eligible.map(agent => <label key={agent.id} className="pw-touch-check flex items-center gap-2">
-        <input type="checkbox" disabled={agent.automatic} checked={agent.automatic || selected.includes(agent.id)} onChange={() => toggle(agent.id)} />{agent.name}{agent.automatic && " · " + t("pages.agents.siteScopeAll")}
+        <input type="checkbox" disabled={agent.automatic} checked={agent.automatic || selected.includes(agent.id)} onChange={() => toggle(agent.id)} />{agent.name}{eligible.some(other => other.id !== agent.id && other.name === agent.name) && ' · ' + agent.id}{agent.automatic && " · " + t("pages.agents.siteScopeAll")}
       </label>)}
       {unavailable.map(id => <label key={id} className="pw-touch-check flex items-center gap-2 break-all">
         <input type="checkbox" checked onChange={() => toggle(id)} />{inventory?.agents.find(node => node.id === id)?.name ?? id} · {t('pages.sites.ingressUnavailable')}
