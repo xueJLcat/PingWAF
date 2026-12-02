@@ -6063,6 +6063,9 @@ rollback uses the same reference checks and propagation. An ordinary deployment
 version rollback preserves sites absent from the snapshot and their data. The
 encrypted deployment backup restore can remove absent sites after preview.
 
+A historical version with a certificate PEM but no matching live private key
+returns `409`. Use an encrypted backup containing the matching certificate and key.
+
 **Agent capability gating.** A restore is also validated against the current
 fleet before it is applied: every path scope in the snapshot is checked
 against the agents serving its site as they are now. If any scope needs a

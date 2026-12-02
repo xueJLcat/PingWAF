@@ -1864,6 +1864,9 @@ its event history. If its material changes, the nodes assigned to every site
 sharing that certificate receive the restored configuration. Events for a
 removed certificate remain in global history.
 
+If version rollback reports a missing matching private key, restore an
+encrypted backup containing that certificate and its private key.
+
 Backups include the restorable database configuration (sites, rules, shared
 resources, OIDC, visitors and grants, notifications, AI, cache and
 certificates). They exclude console identities, agent state, logs, temporary

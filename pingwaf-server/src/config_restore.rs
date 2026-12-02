@@ -47,9 +47,17 @@ pub enum RestoreError {
     Ingress(ApiError),
 }
 
+const MATCHING_CERTIFICATE_KEY_REQUIRED: &str =
+    "This certificate needs its matching private key. Restore an encrypted backup containing the certificate and its matching private key.";
+
 impl From<DbErr> for RestoreError {
     fn from(err: DbErr) -> Self {
-        Self::Db(err)
+        match err {
+            DbErr::Custom(message) if message == MATCHING_CERTIFICATE_KEY_REQUIRED => {
+                Self::CertificateConflict(message)
+            },
+            other => Self::Db(other),
+        }
     }
 }
 
@@ -303,28 +311,30 @@ async fn merge_row<C: ConnectionTrait>(
         if !missing {
             continue;
         }
-        if base.is_none() && required_secret(spec.name, field, &row) {
-            return Err(DbErr::Custom(format!(
-                "{}.{} cannot be restored without its secret; use an encrypted backup",
-                spec.name, field
-            )));
-        }
         if *field == "key_pem" && is_certificate_table(spec.name) {
             // A redacted key can follow its matching live certificate. An
             // explicitly cleared certificate must drop that inherited key.
             match (row.get("cert_pem"), base) {
                 (Some(Value::Null), _) => row["key_pem"] = Value::Null,
-                (Some(cert), Some(live))
-                    if live.get("key_pem").is_some_and(Value::is_string)
-                        && Some(cert) != live.get("cert_pem") =>
-                {
-                    return Err(DbErr::Custom(format!(
-                        "{} cannot reuse a live private key for a different certificate",
-                        spec.name
-                    )));
+                (Some(Value::String(cert)), current) if !cert.trim().is_empty() => {
+                    let has_key = current.and_then(|live| live["key_pem"].as_str())
+                        .is_some_and(|key| !key.trim().is_empty());
+                    let matching_cert = current.and_then(|live| live["cert_pem"].as_str()) == Some(cert.as_str());
+                    if (has_key && !matching_cert) || (!has_key && required_secret(spec.name, field, &row)) {
+                        return Err(DbErr::Custom(MATCHING_CERTIFICATE_KEY_REQUIRED.into()));
+                    }
+                },
+                (Some(cert), Some(live)) if live["key_pem"].is_string() && Some(cert) != live.get("cert_pem") => {
+                    return Err(DbErr::Custom(format!("{} contains an invalid certificate PEM", spec.name)));
                 },
                 _ => {},
             }
+        }
+        if base.is_none() && required_secret(spec.name, field, &row) {
+            return Err(DbErr::Custom(format!(
+                "{}.{} cannot be restored without its secret; use an encrypted backup",
+                spec.name, field
+            )));
         }
     }
 
@@ -1856,9 +1866,14 @@ mod tests {
 
         let redacted = json!({"id":"ssl", "cert_pem":"old"});
         assert_eq!(restore(redacted.clone(), Some(&live)).await.unwrap(), live);
-        assert!(restore(redacted, None).await.unwrap_err().to_string().contains("without its secret"));
         let other = json!({"id":"ssl", "cert_pem":"different"});
-        assert!(restore(other, Some(&live)).await.unwrap_err().to_string().contains("different certificate"));
+        let no_key = json!({"id":"ssl", "cert_pem":"old", "key_pem":null});
+        for (row, existing) in [(redacted.clone(), None), (redacted, Some(&no_key)), (other, Some(&live))] {
+            let error = ApiError::from(RestoreError::from(restore(row, existing).await.unwrap_err()));
+            assert!(matches!(error, ApiError::Conflict(message) if message == MATCHING_CERTIFICATE_KEY_REQUIRED));
+        }
+        let unknown = ApiError::from(RestoreError::from(DbErr::Custom("unrelated storage detail".into())));
+        assert!(matches!(unknown, ApiError::Internal(_)));
         let cleared = json!({"id":"ssl", "cert_pem":null});
         for existing in [None, Some(&live)] {
             let restored = restore(cleared.clone(), existing).await.unwrap();
