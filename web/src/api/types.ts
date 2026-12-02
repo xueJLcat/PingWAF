@@ -932,7 +932,7 @@ export interface AccessLogSummary {
 
 /**
  * `models::security_events::access_log::Model` — the full record served by
- * `GET /logs/access/{id}` (and by `GET /logs/access?full=true`). The list
+ * `GET /logs/access/{id}`. The list
  * endpoint returns [`AccessLogSummary`] rows; the four heavy fields are
  * absent there and optional here so both rows satisfy this type.
  */
@@ -966,6 +966,7 @@ export interface SecurityLogQuery extends PaginationQuery {
 /** `api::logs::AccessQuery` */
 export interface AccessLogQuery extends PaginationQuery {
   site_id?: string
+  agent_id?: string
   from?: string
   to?: string
   client_ip?: string
@@ -986,11 +987,7 @@ export interface AccessLogQuery extends PaginationQuery {
 }
 
 /** Convenience alias used by the logs page. */
-export type LogQueryParams = SecurityLogQuery &
-  AccessLogQuery & {
-    /** Access-log lists only: fetch full rows (headers + bodies). */
-    full?: boolean
-  }
+export type LogQueryParams = SecurityLogQuery & AccessLogQuery
 
 /** `api::logs::PurgeResult` */
 export interface PurgeResult {
@@ -1903,6 +1900,8 @@ export interface SslSettings {
 
 /** `api::sites::TlsPostureRequest` — the write side of `SslSettings`. */
 export interface UpdateSslSettingsRequest {
+  /** Compare the edited TLS/protocol fields against these public GET values before writing. */
+  expected_fields?: Partial<SslSettings>
   https_enabled?: boolean
   min_tls_version?: TlsVersion | string
   max_tls_version?: TlsVersion | string | null

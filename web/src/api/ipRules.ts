@@ -16,8 +16,8 @@ import type {
  * allow short-circuits everything downstream.
  */
 export const ipRulesApi = {
-  list: (siteId: string, query: PaginationQuery = {}) =>
-    apiClient.get<Page<IpRule>>(`/sites/${siteId}/ip-rules`, {
+  list: (siteId: string, query: PaginationQuery & { sort?: string } = {}) =>
+    apiClient.get<Page<IpRule> & { blocked: number; grouped: number }>(`/sites/${siteId}/ip-rules`, {
       query: { page_size: 200, ...query },
     }),
 

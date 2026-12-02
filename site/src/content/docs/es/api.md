@@ -58,6 +58,6 @@ Las notificaciones webhook se configuran con `PINGWAF_WEBHOOK_URL` y las rutas d
 
 ## Recetas de automatización
 
-- **Configuración revisable** — toma una instantánea con `GET /config-versions` tras cada cambio y revierte con `POST /config-versions/{id}/rollback`.
+- **Revisar la configuración** — consulta los resúmenes con `GET /config-versions` y lee una instantánea con `GET /config-versions/{id}`. Para comparar, busca la versión anterior del mismo ámbito con `before_id`.
 - **Enrolar nodos desde CI** — `POST /agents/enroll` devuelve el comando de instalación, así la tubería no guarda claves.
 - **Exportar logs** — consulta `/logs/security` para peticiones bloqueadas o habilita el envío a Elasticsearch.

@@ -735,6 +735,27 @@ struct SiteHosts<'a> {
     alternate: &'a [String],
 }
 
+impl<'a> From<&'a site::Model> for SiteHosts<'a> {
+    fn from(site: &'a site::Model) -> Self {
+        Self {
+            custom_ingress: !site.allows_certificate_issuance(),
+            http_challenge_listener: site.ingress_port != Some(443)
+                || site.additional_ingresses.iter().any(|port| port == "http:80"),
+            domain: &site.domain,
+            alternate: &site.alternate_domains,
+        }
+    }
+}
+
+/// A generated fallback is unnecessary when automatic selection can serve a grant.
+pub(crate) async fn has_linked_material(
+    db: &impl ConnectionTrait,
+    site: &site::Model,
+) -> Result<bool, sea_orm::DbErr> {
+    let certs = load_certificates(db, site.id).await?;
+    Ok(pick_linked_certificate(site.into(), &certs.linked).is_some())
+}
+
 /// The linked certificate that covers most of a site's hostnames, if any.
 ///
 /// `site_certificate_links` says a site *may* serve a certificate; it does not
@@ -827,19 +848,20 @@ fn ssl_to_proto(
     // `site_ssl`. Preferring the inline PEM made a switch look ignored on
     // installations that predate the certificate table (their `site_ssl` row
     // still carries the old material).
+    let selected_pair = selected.and_then(|cert| {
+        cert.cert_pem.as_ref().zip(cert.key_pem.as_ref())
+            .filter(|(leaf, key)| !leaf.trim().is_empty() && !key.trim().is_empty())
+    });
+    let generated = crate::site_cert::is_generated(row.issuer.as_deref());
+    let awaiting_order = selected.is_some_and(|cert| {
+        cert.acme_email.as_deref().is_some_and(|email| !email.trim().is_empty())
+    });
     let material = match row.certificate_id {
-        Some(_) => selected.and_then(|cert| {
-            cert.cert_pem.as_ref().zip(cert.key_pem.as_ref())
-                .filter(|(leaf, key)| !leaf.trim().is_empty() && !key.trim().is_empty())
-                .or_else(|| {
-                    if crate::site_cert::is_generated(row.issuer.as_deref()) {
-                        row.cert_pem.as_ref().zip(row.key_pem.as_ref())
-                    } else {
-                        None
-                    }
-                })
-        }),
         None => row.cert_pem.as_ref().zip(row.key_pem.as_ref()),
+        Some(_) if selected.is_some() && (generated || (!site.custom_ingress && awaiting_order)) => {
+            selected_pair.or_else(|| row.cert_pem.as_ref().zip(row.key_pem.as_ref()))
+        }
+        Some(_) => selected_pair,
     };
     let (mut cert_pem, mut key_pem) = material
         .filter(|(cert, key)| !cert.trim().is_empty() && !key.trim().is_empty())
@@ -889,22 +911,13 @@ fn ssl_to_proto(
         .map(|id| id.to_string())
         .unwrap_or_default();
 
-    // Sharing, data plane side: a site that owns no material of its own serves
-    // the best certificate linked to it. `site_certificate_links` used to grant
-    // *selection* only, so a site that never picked a certificate out of its
-    // grants served none — one uploaded PEM shared with three sites took effect
-    // on the one site that selected it.
-    //
-    // The priority is the site's own intent first:
-    //   1. the certificate its posture selects (or the legacy inline PEM),
-    //   2. a linked certificate, but only when the site asked for neither an
-    //      ACME order (`acme_enabled`) nor a generated certificate
-    //      (`self_signed`),
-    //   3. nothing, which leaves the handshake to fail as it did before.
-    //
-    // An injected certificate never creates an ACME order: `acme_enabled` stays
-    // false, so a using site cannot renew a certificate it does not own.
-    if row.certificate_id.is_none() && cert_pem.is_empty() && !acme_enabled && !row.self_signed {
+    // An automatic grant takes priority over an automatically generated
+    // standby. An explicit choice, an operator upload or an ACME order wins.
+    if row.certificate_id.is_none()
+        && !acme_enabled
+        && !row.self_signed
+        && (cert_pem.is_empty() || generated)
+    {
         if let Some(cert) = pick_linked_certificate(site, &certs.linked) {
             cert_pem = cert.cert_pem.clone().unwrap_or_default();
             key_pem = cert.key_pem.clone().unwrap_or_default();
@@ -921,6 +934,8 @@ fn ssl_to_proto(
     }
 
     SslConfig {
+        acme_fallback: acme_enabled && !cert_pem.is_empty() && selected_pair.is_none()
+            && (generated || awaiting_order),
         cert_pem,
         key_pem,
         acme_enabled,
@@ -1981,12 +1996,7 @@ async fn build_rule_bundle_with_settings(
             ssl_to_proto(
                 row,
                 &certificates,
-                SiteHosts {
-                    custom_ingress: !site_row.allows_certificate_issuance(),
-                    http_challenge_listener: site_row.ingress_port != Some(443) || site_row.additional_ingresses.iter().any(|p| p == "http:80"),
-                    domain: &site_row.domain,
-                    alternate: &site_row.alternate_domains,
-                },
+                SiteHosts::from(site_row),
                 &mtls,
             )
         }),
@@ -3596,6 +3606,137 @@ mod tests {
         assert!(!ssl.acme_enabled);
         // ... nor switch HTTPS on: that stays the site's own setting.
         assert!(ssl.enabled);
+    }
+
+    #[test]
+    fn automatic_grant_replaces_only_the_generated_standby() {
+        let mut row = bare_ssl_row(Uuid::new_v4());
+        row.cert_pem = Some("standby-CERT".into());
+        row.key_pem = Some("standby-KEY".into());
+        row.issuer = Some(crate::site_cert::SELF_SIGNED_ISSUER.into());
+        let grant = linked_cert("a.example.com", Some("shared"));
+        let project = |row: &site_ssl::Model, linked| {
+            ssl_to_proto(row, &certs(vec![], linked), hosts("a.example.com", &[]), &MtlsPush::default())
+        };
+        assert_eq!(project(&row, vec![]).cert_pem, "standby-CERT");
+        let shared = project(&row, vec![grant.clone()]);
+        assert_eq!(shared.cert_pem, "shared-CERT");
+        assert_eq!(shared.key_pem, "shared-KEY");
+        assert_eq!(shared.certificate_id, grant.id.to_string());
+        assert!(!shared.acme_enabled);
+
+        row.self_signed = true;
+        assert_eq!(project(&row, vec![grant.clone()]).cert_pem, "standby-CERT");
+        row.self_signed = false;
+        row.issuer = Some("operator".into());
+        assert_eq!(project(&row, vec![grant]).cert_pem, "standby-CERT");
+    }
+
+    #[test]
+    fn pending_order_serves_an_intact_pair_without_treating_it_as_issued() {
+        let mut row = bare_ssl_row(Uuid::new_v4());
+        row.cert_pem = Some("current-CERT".into());
+        row.key_pem = Some("current-KEY".into());
+        let mut order = linked_cert("a.example.com", None);
+        order.acme_email = Some("issuer@example.test".into());
+        order.site_id = Some(row.site_id);
+        row.certificate_id = Some(order.id);
+        let project = |row: &site_ssl::Model, order| {
+            ssl_to_proto(row, &certs(vec![order], vec![]), hosts("a.example.com", &[]), &MtlsPush::default())
+        };
+        order.cert_pem = Some("next-CERT".into());
+        let pending = project(&row, order.clone());
+        assert!(pending.acme_enabled && pending.acme_fallback);
+        assert_eq!((pending.cert_pem.as_str(), pending.key_pem.as_str()), ("current-CERT", "current-KEY"));
+
+        order.key_pem = Some("next-KEY".into());
+        let issued = project(&row, order);
+        assert!(issued.acme_enabled && !issued.acme_fallback);
+        assert_eq!((issued.cert_pem.as_str(), issued.key_pem.as_str()), ("next-CERT", "next-KEY"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PostgreSQL database"]
+    async fn tls_standby_and_shared_ingress_postgres() {
+        use crate::api::sites::{save_tls_posture, TlsPostureRequest};
+        use sea_orm::{ActiveModelTrait, Database, IntoActiveModel, Set, TransactionTrait};
+        use sea_orm_migration::MigratorTrait;
+
+        let db = Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let [owner, regular, custom] = std::array::from_fn(|_| Uuid::new_v4());
+        db.execute_unprepared(&format!(
+            "INSERT INTO users(id,email,password_hash,created_at,updated_at)
+             VALUES ('{owner}','{owner}@example.test','unused',now(),now());
+             INSERT INTO sites(id,user_id,name,domain,ingress_port,ingress_protocol,created_at,updated_at)
+             VALUES ('{regular}','{owner}','standard','a.example.com',NULL,NULL,now(),now()),
+                    ('{custom}','{owner}','custom','b.example.com',18443,'https',now(),now())"
+        )).await.unwrap();
+        let regular = site::Entity::find_by_id(regular).one(&db).await.unwrap().unwrap();
+        let custom = site::Entity::find_by_id(custom).one(&db).await.unwrap().unwrap();
+        let enable = TlsPostureRequest { https_enabled: Some(true), ..Default::default() };
+        save_tls_posture(&db, &regular, &enable, Default::default()).await.unwrap();
+        let row = site_ssl::Entity::find().filter(site_ssl::Column::SiteId.eq(regular.id))
+            .one(&db).await.unwrap().unwrap();
+        assert!(crate::site_cert::is_generated(row.issuer.as_deref()));
+        let standby = row.cert_pem.clone().unwrap();
+        crate::api::validation::validate_certificate_and_key(&standby, row.key_pem.as_deref().unwrap()).unwrap();
+        let mut broken = row.into_active_model();
+        broken.key_pem = Set(None);
+        broken.update(&db).await.unwrap();
+        assert!(crate::site_cert_renewal::issue_if_needed(&db, &regular).await.unwrap());
+        assert!(!crate::site_cert_renewal::issue_if_needed(&db, &regular).await.unwrap());
+
+        let mut order = linked_cert(&regular.domain, None);
+        order.site_id = Some(regular.id);
+        order.acme_email = Some("issuer@example.test".into());
+        order.status = "pending".into();
+        let order_id = order.id;
+        order.into_active_model().insert(&db).await.unwrap();
+        let choose = TlsPostureRequest { certificate_id: Some(order_id), ..Default::default() };
+        save_tls_posture(&db, &regular, &choose, Default::default()).await.unwrap();
+        let row = site_ssl::Entity::find().filter(site_ssl::Column::SiteId.eq(regular.id))
+            .one(&db).await.unwrap().unwrap();
+        assert!(!crate::acme_state_sync::sync_certificate(&db, regular.id, Some(order_id),
+            &regular.domain, row.cert_pem.as_deref().unwrap(), row.key_pem.as_deref().unwrap()).await.unwrap());
+        assert!(site_certificates::Entity::find_by_id(order_id).one(&db).await.unwrap().unwrap().cert_pem.is_none());
+        let detach = TlsPostureRequest { clear_certificate: true, ..Default::default() };
+        save_tls_posture(&db, &regular, &detach, Default::default()).await.unwrap();
+
+        assert!(save_tls_posture(&db, &custom, &enable, Default::default()).await.is_err());
+        let material = crate::site_cert::issue("a.example.com", &["b.example.com".into()], 30).unwrap();
+        let mut grant = linked_cert("a.example.com,b.example.com", None);
+        grant.cert_pem = Some(material.cert_pem.clone());
+        grant.key_pem = Some(material.key_pem.clone());
+        grant.site_id = None;
+        let id = grant.id;
+        grant.into_active_model().insert(&db).await.unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO site_certificate_links(site_id,certificate_id)
+             VALUES ('{}','{id}'),('{}','{id}')", regular.id, custom.id
+        )).await.unwrap();
+        save_tls_posture(&db, &custom, &enable, Default::default()).await.unwrap();
+        assert!(!crate::site_cert_renewal::issue_if_needed(&db, &custom).await.unwrap());
+        let custom_row = site_ssl::Entity::find().filter(site_ssl::Column::SiteId.eq(custom.id))
+            .one(&db).await.unwrap().unwrap();
+        assert!(custom_row.cert_pem.is_none() && custom_row.key_pem.is_none());
+
+        let check = |site: &Site| {
+            let ssl = site.rules.as_ref().unwrap().ssl.as_ref().unwrap();
+            assert_eq!(ssl.certificate_id, id.to_string());
+            assert_eq!(ssl.cert_pem, material.cert_pem);
+            assert_eq!(ssl.key_pem, material.key_pem);
+            assert!(!ssl.acme_enabled && !ssl.acme_fallback);
+        };
+        let legacy = build_site_config(&db, Some(&[regular.id, custom.id])).await.unwrap();
+        assert_eq!(legacy.sites.len(), 1);
+        check(&legacy.sites[0]);
+        let tx = db.begin().await.unwrap();
+        let managed = assemble_managed_config(&tx, &[regular, custom]).await.unwrap();
+        assert_eq!(managed.sites.len(), 2);
+        for envelope in managed.sites {
+            check(envelope.site.as_ref().unwrap());
+        }
     }
 
     /// The priority rule: what the site chose itself always wins, so adding a

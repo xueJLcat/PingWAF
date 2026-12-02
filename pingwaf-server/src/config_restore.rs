@@ -4,6 +4,8 @@
 //! deleted. Application then uses `jsonb_populate_recordset`, so every restored
 //! column is actually written and new database columns follow the same path.
 
+mod certificates;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use sea_orm::{
@@ -41,6 +43,7 @@ pub enum RestoreError {
     /// The message names the site, the agent, its version and the missing
     /// capability; no row has been written when this is returned.
     AgentTooOld(String),
+    CertificateConflict(String),
     Ingress(ApiError),
 }
 
@@ -55,7 +58,7 @@ impl From<RestoreError> for DbErr {
         match err {
             RestoreError::Ingress(err) => DbErr::Custom(err.to_string()),
             RestoreError::Db(db_err) => db_err,
-            RestoreError::AgentTooOld(message) => DbErr::Custom(message),
+            RestoreError::AgentTooOld(message) | RestoreError::CertificateConflict(message) => DbErr::Custom(message),
         }
     }
 }
@@ -68,6 +71,7 @@ impl From<RestoreError> for ApiError {
                 crate::api::sites::map_site_domain_conflict(db_err)
             },
             RestoreError::AgentTooOld(message) => Self::BadRequest(message),
+            RestoreError::CertificateConflict(message) => Self::Conflict(message),
         }
     }
 }
@@ -83,6 +87,8 @@ pub struct RestoreOptions {
     /// restore clears this so the snapshot's ownership is restored when the
     /// original user still exists.
     pub preserve_site_owners: bool,
+    /// Stored backup whose local ZIP attachments are available to this restore.
+    pub source_backup_id: Option<Uuid>,
 }
 
 impl Default for RestoreOptions {
@@ -91,6 +97,7 @@ impl Default for RestoreOptions {
             default_owner_id: None,
             prune_sites: false,
             preserve_site_owners: true,
+            source_backup_id: None,
         }
     }
 }
@@ -114,8 +121,10 @@ pub struct PreparedTable {
 #[derive(Debug)]
 pub struct RestorePlan {
     pub scope: VersionScope,
+    source_backup_id: Option<Uuid>,
     pub(crate) state_digest: String,
     pub tables: Vec<PreparedTable>,
+    changed_owned_certificates: Vec<Uuid>,
     pub prune_site_ids: Vec<Uuid>,
     pub owner_changes: Vec<Value>,
     pub warnings: Vec<String>,
@@ -129,6 +138,7 @@ pub struct RestorePlan {
 #[derive(Debug, Default)]
 pub struct RestoreReport {
     pub rows_by_table: BTreeMap<String, usize>,
+    pub shared_certificate_sites: Vec<Uuid>,
     pub warnings: Vec<String>,
     /// DR32-07: how many snapshot rows were skipped as invalid. Mirrored
     /// from [`RestorePlan::skipped_rows`] so the API response carries it.
@@ -518,15 +528,8 @@ async fn validate_references<C: ConnectionTrait>(
                     refs.push(("visitor_id", "site_visitors"))
                 },
                 "ip_group_sites" => refs.push(("ip_group_id", "ip_groups")),
-                "site_ssl" => {
-                    refs.push(("certificate_id", "site_certificates"))
-                },
-                // `site_certificate_links.certificate_id` is deliberately
-                // NOT validated: a link grants another site's certificate,
-                // and restoring one site must not fail (nor cascade a
-                // cross-site delete) because that grant points outside the
-                // restored scope. Dangling grants are swept in
-                // `delete_rows` instead.
+                // Certificate grants and selections are checked together
+                // against the final ownership and scope.
                 "rules" => refs.push(("group_id", "rule_groups")),
                 "site_upstream_pools" => refs.push(("tunnel_id", "tunnel_connectors")),
                 "site_upstreams" => {
@@ -967,8 +970,11 @@ async fn check_restore_ingress<C: ConnectionTrait>(
     if !zip_releases.is_empty() {
         if let Some(missing) = db.query_one_raw(statement(db, "
             SELECT z.id FROM jsonb_to_recordset($1) AS z(id uuid,digest text)
-            WHERE NOT EXISTS (SELECT FROM static_releases r WHERE r.site_id=z.id AND r.digest=z.digest)
-            LIMIT 1", vec![json!(zip_releases).into()])).await? {
+            WHERE NOT EXISTS (SELECT FROM static_releases r WHERE r.site_id=z.id AND r.digest=z.digest
+                              AND r.digest=encode(sha256(r.archive),'hex'))
+              AND NOT EXISTS (SELECT FROM backup_zip_releases b
+                              WHERE b.backup_id=$2 AND b.site_id=z.id AND b.digest=z.digest)
+            LIMIT 1", vec![json!(zip_releases).into(), plan.source_backup_id.into()])).await? {
             let id: Uuid = missing.try_get("", "id")?;
             return Err(RestoreError::Ingress(ApiError::BadRequest(format!(
                 "matching uploaded static release is unavailable for site {id}"
@@ -1112,10 +1118,54 @@ pub async fn prepare_restore_with_agents<C: ConnectionTrait>(
     snapshot: &Value,
     options: RestoreOptions,
 ) -> Result<RestorePlan, RestoreError> {
-    let plan = prepare_restore_inner(db, scope, snapshot, options).await?;
+    let mut plan = prepare_restore_inner(db, scope, snapshot, options).await?;
+    check_pruned_zip_releases(db, &mut plan).await?;
+    certificates::validate(db, &plan).await?;
     check_restore_ingress(db, &plan, agents).await?;
     ensure_plan_scopes_supported(db, &plan.tables).await?;
     Ok(plan)
+}
+
+/// Verify every release that deletion would cascade, including earlier
+/// versions that the operator can still select on the site's releases page.
+async fn check_pruned_zip_releases<C: ConnectionTrait>(
+    db: &C,
+    plan: &mut RestorePlan,
+) -> Result<(), RestoreError> {
+    if plan.prune_site_ids.is_empty() {
+        return Ok(());
+    }
+    let rows = db.query_all_raw(statement(db, "
+        SELECT s.id, COALESCE(s.site_handler->>'kind'='zip',false)
+          AND NOT EXISTS (SELECT FROM static_releases a WHERE a.site_id=s.id
+                          AND a.digest=s.site_handler->>'digest') AS missing,
+          COALESCE(bool_and(r.digest=encode(sha256(r.archive),'hex')),true) AS valid,
+          COALESCE(jsonb_agg(jsonb_build_array(r.digest,r.published_at) ORDER BY r.digest)
+                   FILTER (WHERE r.digest IS NOT NULL),'[]') AS versions
+        FROM sites s LEFT JOIN static_releases r ON r.site_id=s.id
+        WHERE s.id=ANY($1::uuid[]) GROUP BY s.id ORDER BY s.id",
+        vec![plan.prune_site_ids.clone().into()])).await?;
+    let mut hash = Sha256::new();
+    hash.update(plan.state_digest.as_bytes());
+    for row in rows {
+        let id: Uuid = row.try_get("", "id")?;
+        if row.try_get::<bool>("", "missing")? || !row.try_get::<bool>("", "valid")? {
+            return Err(RestoreError::Ingress(ApiError::Conflict(format!(
+                "Cannot remove site {id}: a ZIP release is missing or its checksum does not match"
+            ))));
+        }
+        let versions: Value = row.try_get("", "versions")?;
+        let count = versions.as_array().map_or(0, Vec::len);
+        if count > 0 {
+            hash.update(id.as_bytes());
+            hash.update(versions.to_string().as_bytes());
+            plan.warnings.push(format!(
+                "Removing site {id} retains {count} ZIP release(s) locally with the pre-restore backup."
+            ));
+        }
+    }
+    plan.state_digest = hex::encode(hash.finalize());
+    Ok(())
 }
 
 async fn prepare_restore_inner<C: ConnectionTrait>(
@@ -1171,6 +1221,7 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
             .collect()
     };
     let mut prepared = Vec::new();
+    let mut changed_owned_certificates = Vec::new();
     let mut state_digest = Sha256::new();
     let mut owner_changes = Vec::new();
     let mut columns = HashMap::new();
@@ -1249,7 +1300,16 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
             }
         }
 
-        let live_rows = query_rows(db, spec, site_id).await?;
+        let mut live_rows = query_rows(db, spec, site_id).await?;
+        // Snapshot capture omits the empty listener list for compatibility.
+        // Compare the effective configuration on both sides of a restore.
+        if spec.filter == Filter::SiteRoot && valid_columns.contains_key("additional_ingresses") {
+            for row in &mut live_rows {
+                if row.get("additional_ingresses").is_none() {
+                    row["additional_ingresses"] = json!([]);
+                }
+            }
+        }
         let live: HashMap<String, Value> = spec
             .key
             .map(|key| {
@@ -1329,6 +1389,11 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                 valid_columns,
             )
             .await?;
+            if spec.name == "site_certificates" && site_id.is_some() && live.get(&row_id) != Some(&restored) {
+                if let Some(id) = uuid_field(&restored, "id") {
+                    changed_owned_certificates.push(id);
+                }
+            }
             if spec.name == "sites" {
                 let before = spec
                     .key
@@ -1413,8 +1478,10 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
 
     Ok(RestorePlan {
         scope,
+        source_backup_id: options.source_backup_id,
         state_digest: hex::encode(state_digest.finalize()),
         tables: prepared,
+        changed_owned_certificates,
         prune_site_ids,
         owner_changes,
         warnings,
@@ -1455,6 +1522,7 @@ async fn delete_rows(
     txn: &DatabaseTransaction,
     prepared: &PreparedTable,
     site_id: Option<Uuid>,
+    pruned_sites: &[Uuid],
 ) -> Result<(), DbErr> {
     let spec = prepared.spec;
     if matches!(spec.name, "sites" | "node_listener_policies") {
@@ -1496,12 +1564,7 @@ async fn delete_rows(
         return Ok(());
     }
     if spec.name == "site_certificates" {
-        // Preserve the excluded audit history when replacing certificates.
-        let sql = format!(
-            "UPDATE certificate_events SET certificate_id = NULL \
-             WHERE certificate_id IN (SELECT id FROM {table}{scope_sql})"
-        );
-        txn.execute_raw(statement(txn, sql, values.clone())).await?;
+        return certificates::delete_omitted(txn, site_id, &prepared.rows, pruned_sites).await;
     }
     txn.execute_raw(statement(
         txn,
@@ -1509,36 +1572,6 @@ async fn delete_rows(
         values,
     ))
     .await?;
-    if spec.name == "site_certificates" {
-        // A site-level restore removes the certificates this site owns, but
-        // other sites may hold usage grants (`site_certificate_links`) to
-        // them: without the sweep those grants dangle after the certificates
-        // are gone. Deployment scope deletes every certificate, so the
-        // dangling-link sweep covers the whole table instead. Runs after the
-        // delete above, while the removed ids are already gone.
-        match site_id {
-            Some(id) => {
-                txn.execute_raw(statement(
-                    txn,
-                    "DELETE FROM site_certificate_links \
-                     WHERE site_id <> $2 AND certificate_id IN \
-                     (SELECT id FROM site_certificates WHERE site_id = $1)",
-                    vec![id.into(), id.into()],
-                ))
-                .await?;
-            },
-            None => {
-                txn.execute_raw(statement(
-                    txn,
-                    "DELETE FROM site_certificate_links \
-                     WHERE certificate_id NOT IN \
-                     (SELECT id FROM site_certificates)",
-                    Vec::new(),
-                ))
-                .await?;
-            },
-        }
-    }
     Ok(())
 }
 
@@ -1567,6 +1600,7 @@ async fn upsert_rows(
     txn: &DatabaseTransaction,
     spec: &TableSpec,
     rows: &[Value],
+    site_id: Option<Uuid>,
 ) -> Result<(), DbErr> {
     if rows.is_empty() {
         return Ok(());
@@ -1599,12 +1633,12 @@ async fn upsert_rows(
     if spec.name == "page_integrity_rules" {
         sql.push_str(" WHERE page_integrity_rules.site_id = EXCLUDED.site_id");
     }
-    let result = txn.execute_raw(statement(
-        txn,
-        sql,
-        vec![Value::Array(rows.to_vec()).into()],
-    ))
-    .await?;
+    let mut values = vec![Value::Array(rows.to_vec()).into()];
+    if let Some(id) = site_id.filter(|_| spec.name == "site_certificates") {
+        sql.push_str(" WHERE site_certificates.site_id=$2");
+        values.push(id.into());
+    }
+    let result = txn.execute_raw(statement(txn, sql, values)).await?;
     if result.rows_affected() != rows.len() as u64 {
         return Err(DbErr::Custom(format!("could not restore all rows in {table} within the selected scope")));
     }
@@ -1616,6 +1650,18 @@ pub async fn apply_restore(
     plan: RestorePlan,
 ) -> Result<RestoreReport, DbErr> {
     let site_id = plan.scope.column_value();
+    let mut shared_certificate_sites = Vec::new();
+    if !plan.changed_owned_certificates.is_empty() {
+        // Linked sites can serve the owner's certificate explicitly or through
+        // automatic selection. Advance their revision in the restore transaction.
+        let rows = txn.query_all_raw(statement(txn, "UPDATE sites SET updated_at=now()
+            WHERE id <> $1 AND id IN (SELECT site_id FROM site_certificate_links
+                WHERE certificate_id=ANY($2::uuid[])) RETURNING id",
+            vec![site_id.into(), plan.changed_owned_certificates.into()])).await?;
+        for row in rows {
+            shared_certificate_sites.push(row.try_get("", "id")?);
+        }
+    }
     let policy_nodes: Vec<Uuid> = plan.tables.iter()
         .filter(|t| t.spec.name == "node_listener_policies")
         .flat_map(|t| &t.rows).filter_map(|r| uuid_field(r, "id")).collect();
@@ -1630,7 +1676,7 @@ pub async fn apply_restore(
                 "DELETE FROM node_listener_overrides WHERE agent_id = ANY($1::uuid[])",
                 vec![policy_nodes.clone().into()])).await?;
         } else {
-            delete_rows(txn, prepared, site_id).await?;
+            delete_rows(txn, prepared, site_id, &plan.prune_site_ids).await?;
         }
     }
     for id in &plan.prune_site_ids {
@@ -1644,6 +1690,7 @@ pub async fn apply_restore(
 
     let mut report = RestoreReport {
         rows_by_table: BTreeMap::new(),
+        shared_certificate_sites,
         warnings: plan.warnings.clone(),
         skipped_rows: plan.skipped_rows,
     };
@@ -1652,18 +1699,30 @@ pub async fn apply_restore(
     for prepared in by_layer {
         let singleton = prepared.spec.filter == Filter::Singleton;
         let upsert = prepared.spec.name == "sites"
+            || prepared.spec.name == "site_certificates"
             || prepared.spec.name == "page_integrity_rules"
             || prepared.spec.name == "instance_settings"
             || prepared.spec.name == "node_listener_policies"
             || (singleton && !prepared.rows.is_empty());
         if upsert {
-            upsert_rows(txn, prepared.spec, &prepared.rows).await?;
+            upsert_rows(txn, prepared.spec, &prepared.rows, site_id).await?;
         } else {
             insert_rows(txn, prepared.spec, &prepared.rows).await?;
         }
         report
             .rows_by_table
             .insert(prepared.spec.name.to_string(), prepared.rows.len());
+    }
+    if let Some(backup_id) = plan.source_backup_id {
+        txn.execute_raw(statement(txn, "
+            INSERT INTO static_releases(site_id,digest,published_at,archive)
+            SELECT r.site_id,r.digest,r.published_at,o.archive FROM backup_zip_releases r
+            JOIN backup_zip_objects o USING (backup_id,digest)
+            JOIN sites s ON s.id=r.site_id WHERE r.backup_id=$1
+            ON CONFLICT (site_id,digest) DO UPDATE
+            SET archive=EXCLUDED.archive, published_at=EXCLUDED.published_at
+            WHERE (static_releases.archive,static_releases.published_at)
+                  IS DISTINCT FROM (EXCLUDED.archive,EXCLUDED.published_at)", vec![backup_id.into()])).await?;
     }
     for id in policy_nodes {
         let mut policy = crate::listener_policy::read(txn, id).await?;

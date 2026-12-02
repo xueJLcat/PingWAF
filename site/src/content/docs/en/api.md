@@ -50,6 +50,11 @@ One certificate (e.g. a wildcard) can serve several sites. A site sees its owned
 
 `PUT /sites/{id}/ssl-settings` accepts a `certificate_id` the site owns or has linked (otherwise `400 does not belong to this site and is not linked to it`) and `clear_certificate: true` to detach the current one. Selecting a certificate clears the legacy inline PEM copy on `site_ssl` — the selected certificate is always what the edge serves.
 
+During restore, each surviving site's TLS selection must resolve to a certificate
+it owns or may use through a grant. A restore that would invalidate selections
+or grants returns `409` with the affected site and certificate IDs. Certificates
+restored with their original IDs keep their event history.
+
 ## Path exceptions
 
 Operators can whitelist request paths that skip selected protection layers (`waf`, `bot`, `access`, `basic_auth`, `mtls`, `ai_bot`, `rate_limit`, `challenge`, or `*`). Path exceptions can be saved and are enforced in every WAF mode — an observation-mode site and a block-mode site honour the same rule. Paused sites, fail-closed edges and dynamic IP bans are never bypassed. With `log_hits: true` each hit is recorded as a `path_bypass` security event. `challenge` waives every challenge source (WAF rule/scoring challenges, CC and rate-limit challenge actions, bot protection, IP/geo rules and the standalone challenge plugin); blocks still enforce.
@@ -131,6 +136,7 @@ Webhook notifications are configured with `PINGWAF_WEBHOOK_URL`, and the notific
 
 ## Automation recipes
 
-- **Keep configuration in review** — snapshot with `GET /config-versions` after each change, and roll back with `POST /config-versions/{id}/rollback` in a break-glass job.
+- **Review configuration changes** — list recorded summaries with `GET /config-versions`. Fetch a snapshot with `GET /config-versions/{id}`. To compare, find the previous version using the same scope and `before_id`.
+- **Undo removal of ZIP sites** — restore the local pre-restore backup from **Config versions** to recover the sites and their ZIP release history. For cross-installation recovery, use a deployment database backup. A downloaded `.pwb.json` contains ZIP digests only.
 - **Enroll edges from CI** — `POST /agents/enroll` returns the install command, so a provisioning pipeline never stores an API key itself.
 - **Ship logs** — poll `/logs/security` for blocked requests, or enable Elasticsearch shipping and query it directly.

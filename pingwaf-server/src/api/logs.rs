@@ -72,6 +72,7 @@ pub struct AccessQuery {
     #[serde(flatten)]
     pub pagination: Pagination,
     pub site_id: Option<String>,
+    pub agent_id: Option<Uuid>,
     pub from: Option<String>,
     pub to: Option<String>,
     pub client_ip: Option<String>,
@@ -502,6 +503,9 @@ async fn list_access(
         .add(access_log::Column::Timestamp.gte(from))
         .add(access_log::Column::Timestamp.lt(to));
     condition = apply_scope(condition, &scope, access_log::Column::SiteId);
+    if let Some(agent_id) = query.agent_id {
+        condition = condition.add(access_log::Column::AgentId.eq(agent_id));
+    }
     if unassigned {
         condition = condition.add(access_log::Column::SiteId.is_null());
     }

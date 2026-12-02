@@ -39,6 +39,8 @@ struct AcmeStateFile {
 #[derive(Debug, Default, serde::Deserialize)]
 struct AcmeStateCertificate {
     #[serde(default)]
+    acme_fallback: bool,
+    #[serde(default)]
     acme: Option<String>,
     #[serde(default)]
     domains: String,
@@ -780,7 +782,7 @@ impl ControlPlaneClient {
                 let Some(site_id) = name.strip_suffix("_cert") else {
                     continue;
                 };
-                if cert.acme.as_deref().is_none_or(str::is_empty)
+                if cert.acme_fallback || cert.acme.as_deref().is_none_or(str::is_empty)
                     || cert.domains.trim().is_empty()
                     || cert.tls_cert.trim().is_empty()
                     || cert.tls_key.trim().is_empty()

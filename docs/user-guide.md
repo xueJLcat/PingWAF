@@ -288,6 +288,12 @@ Rules are organized into groups that execute in order:
 
 ### Custom Rules
 
+The rule editor opens expressions in the visual builder when it can represent
+all their conditions. Mixed AND/OR expressions and other advanced syntax
+open as text. Renaming a rule or changing its group preserves the original
+expression. Choose **No group** to unlink a rule, or erase its description
+and save to clear that field.
+
 Each rule defines a condition and an action:
 
 **Conditions** (match any):
@@ -780,6 +786,11 @@ sequence):
 Sites → [site] → SSL Settings
 ```
 
+The TLS/HSTS and HTTP protocol cards save their edited fields independently.
+You can keep editing one card while saving the other. If another operator
+has changed the same field, the panel names the conflict. Reload that card
+to see the saved value before reapplying your edit.
+
 - Certificate selection — pick a certificate the site **owns or one shared
   with it** (marked *linked* in the picker); see
   [Sharing certificates between sites](#sharing-certificates-between-sites).
@@ -1008,6 +1019,17 @@ rule are described under [Challenges](#challenges-cc-protection).
 ## Log Management
 
 ### Viewing Logs
+
+Open an access row to fetch its captured headers and bodies by row ID. From a
+security event, the console searches for its request ID within the selected
+site (or unassigned traffic), reporting agent and time window. It checks the
+request metadata before showing the capture. Missing or ambiguous matches
+are identified in the detail panel.
+
+**Export JSON** saves the rows visible on the current page in their displayed
+order. Access-log exports fetch the full capture for each row ID. If a row
+expires or the request fails, the console reports the error and skips the
+download. Security-log exports contain the displayed security events.
 
 **Security Events**: `Logs → Security`
 - Filtered by site, rule, action, time range
@@ -1622,6 +1644,11 @@ Switch between the **IP rules** and **Geo restrictions** tabs with `?tab=ip` / `
 
 ### IP Rules
 
+Use the page controls and sortable headings to browse all rules for the site.
+The total, blocked and group-linked counts cover every matching rule across
+pages. The group selector loads all visible enabled groups. An existing
+rule's group remains identifiable when it can no longer be picked for a new rule.
+
 | Field | Description |
 |-------|-------------|
 | Rule name | Label for the rule (e.g., "Block scraper subnet") |
@@ -1774,17 +1801,24 @@ do not create a new version. Nodes receive the update after the commit.
 
 - **The list** shows each version's scope (site domain, global settings or full
   deployment), config hash, source, operator and row counts. Filter by scope
-  and date, and page through the history. Versions older than 30 days and
+  and page through the history. Versions older than 30 days and
   entries beyond the newest 50 per scope are pruned at startup, daily and on
   demand with **Prune old versions**.
-- **The detail view** compares a version with the one before it, table by
-  table, so you can see exactly which rows a change touched before deciding.
+- **The detail view** compares a version with the previous retained version
+  of the same site, global settings or deployment, including versions on
+  earlier pages. Counts show added, removed and modified rows. Differences
+  include legacy site records, single-row settings and entries identified by
+  multiple fields, such as a site's grant to use a shared certificate.
 - **Rollback** archives the live state first, restores the selected snapshot
   and pushes it to the agents, behind a confirmation. It is recorded as a new
   version and can be rolled back in turn. A rollback whose snapshot contains a
   path scope the current agents cannot execute is refused with a `400` before
   anything changes — upgrade the agents (or clear the offending scope's
   `path`) and retry (see [Path Exceptions](#path-exceptions)).
+
+Rolling back a deployment version keeps sites absent from that version,
+including their ZIP releases. To replace the deployment and remove absent
+sites, preview and restore an encrypted deployment backup.
 
 ### Encrypted configuration backups
 
@@ -1810,6 +1844,24 @@ The same page also manages complete encrypted backups:
    pre-restore record is left. On success the pre-restore backup remains
    available as a way back, and runtime refresh failures are reported as
    warnings rather than hidden.
+
+When a deployment restore removes a site with ZIP releases, preview lists its
+UUID and release count. To undo that removal on the same installation, preview
+and restore the **pre-restore backup** returned by the operation. It holds
+the active and older ZIP releases in the local database. Keep this backup until
+you have verified the result. Downloaded or remotely uploaded `.pwb.json`
+files contain the configuration and ZIP digests. To recover the ZIP contents
+on a different installation, keep a deployment database backup.
+
+A site can restore its choice of a shared certificate when the owner still
+provides it and the restored grant allows it. If restoring an owner would
+remove a certificate that another site uses or has a grant for, the restore
+reports the affected site and certificate IDs. Select another certificate at
+each affected site and remove its grant before retrying, or restore a consistent
+deployment backup. Restoring a certificate with its original UUID preserves
+its event history. If its material changes, the nodes assigned to every site
+sharing that certificate receive the restored configuration. Events for a
+removed certificate remain in global history.
 
 Backups include the restorable database configuration (sites, rules, shared
 resources, OIDC, visitors and grants, notifications, AI, cache and

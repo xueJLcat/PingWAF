@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ColumnTrait, EntityTrait, FromQueryResult, JoinType, QueryFilter, QueryOrder, QuerySelect, Select};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -38,7 +38,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// One row of the version list: everything except the snapshot payload.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, FromQueryResult)]
 pub struct VersionSummary {
     pub id: i64,
     pub scope: String,
@@ -63,6 +63,23 @@ pub struct ListVersionsQuery {
     pub before_id: Option<i64>,
 }
 
+/// The list never selects a snapshot, including when resolving the site label.
+fn summary_query() -> Select<config_version::Entity> {
+    use config_version::Column;
+    config_version::Entity::find()
+        .select_only()
+        .columns([Column::Id, Column::Scope, Column::SiteId, Column::ConfigHash,
+            Column::Source, Column::Actor, Column::Summary, Column::CreatedAt])
+        .column_as(site::Column::Domain, "site_domain")
+        .join(
+            JoinType::LeftJoin,
+            config_version::Entity::belongs_to(site::Entity)
+                .from(Column::SiteId)
+                .to(site::Column::Id)
+                .into(),
+        )
+}
+
 /// `GET /api/v1/config-versions` — administrators only.
 async fn list_versions(
     State(state): State<AppState>,
@@ -79,7 +96,7 @@ async fn list_versions(
     } = query;
     let limit = limit.unwrap_or(50).clamp(1, 200);
     let offset = offset.unwrap_or(0);
-    let mut query = config_version::Entity::find()
+    let mut query = summary_query()
         .order_by_desc(config_version::Column::Id)
         .limit(limit)
         .offset(offset);
@@ -107,43 +124,7 @@ async fn list_versions(
         },
     };
 
-    let rows = query.all(&state.db).await?;
-
-    // Resolve the domains of the referenced sites in one query.
-    let referenced: Vec<Uuid> =
-        rows.iter().filter_map(|row| row.site_id).collect();
-    let domains: std::collections::HashMap<Uuid, String> =
-        if referenced.is_empty() {
-            std::collections::HashMap::new()
-        } else {
-            site::Entity::find()
-                .filter(site::Column::Id.is_in(referenced))
-                .all(&state.db)
-                .await?
-                .into_iter()
-                .map(|row| (row.id, row.domain))
-                .collect()
-        };
-
-    let summaries = rows
-        .into_iter()
-        .map(|row| {
-            let site_domain =
-                row.site_id.and_then(|id| domains.get(&id).cloned());
-            VersionSummary {
-                id: row.id,
-                scope: row.scope,
-                site_id: row.site_id,
-                site_domain,
-                config_hash: row.config_hash,
-                source: row.source,
-                actor: row.actor,
-                summary: row.summary,
-                created_at: row.created_at,
-            }
-        })
-        .collect();
-
+    let summaries = query.into_model::<VersionSummary>().all(&state.db).await?;
     Ok(Json(summaries))
 }
 
@@ -230,7 +211,9 @@ async fn rollback_version(
 
     match outcome.scope {
         VersionScope::Site(site_id) => {
-            notify_config_changed(&state, site_id, Some(&current.email)).await;
+            for id in std::iter::once(site_id).chain(outcome.shared_certificate_sites) {
+                notify_config_changed(&state, id, Some(&current.email)).await;
+            }
         },
         VersionScope::Global | VersionScope::Deployment => {
             // The restored settings ride in every bundle.
@@ -264,6 +247,17 @@ mod tests {
     use sea_orm::DbErr;
 
     use super::*;
+
+    #[test]
+    fn summary_query_projects_only_version_metadata_and_domain() {
+        use sea_orm::{DbBackend, QueryTrait};
+        let sql = summary_query().build(DbBackend::Postgres).to_string();
+        let columns = sql.split(" FROM ").next().unwrap();
+        assert!(!columns.contains("snapshot"));
+        assert!(!columns.contains('*'));
+        assert!(columns.contains("\"sites\".\"domain\" AS \"site_domain\""));
+        assert!(!columns.contains("\"sites\".\"site_handler\""));
+    }
 
     #[tokio::test]
     #[ignore = "requires disposable PostgreSQL"]

@@ -30,6 +30,7 @@ pub struct RollbackOutcome {
     pub scope: VersionScope,
     pub new_version: Option<i64>,
     pub pre_rollback_version: Option<i64>,
+    pub shared_certificate_sites: Vec<Uuid>,
 }
 
 /// Captures one scope. `include_secrets` is only for an encrypted backup; the
@@ -488,7 +489,7 @@ pub async fn rollback_with_agents(
     )
     .await?;
     let restored_sites = lock_restore_sites(&txn, &plan).await?;
-    config_restore::apply_restore(&txn, plan).await?;
+    let restore = config_restore::apply_restore(&txn, plan).await?;
     if let VersionScope::Site(id) = scope {
         txn.execute_raw(sea_orm::Statement::from_sql_and_values(txn.get_database_backend(),
             "UPDATE sites SET updated_at = now() WHERE id = $1", [id.into()])).await?;
@@ -512,6 +513,7 @@ pub async fn rollback_with_agents(
         scope,
         new_version,
         pre_rollback_version,
+        shared_certificate_sites: restore.shared_certificate_sites,
     })
 }
 

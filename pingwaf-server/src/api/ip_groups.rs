@@ -192,14 +192,8 @@ pub struct IpGroupResponse {
     pub site_count: usize,
 }
 
-/// `GET /api/v1/ip-groups`
-async fn list(
-    State(state): State<AppState>,
-    current: AuthUser,
-    Query(query): Query<ListQuery>,
-) -> Result<Json<Page<IpGroupResponse>>, ApiError> {
-    let pagination = query.pagination.normalise();
-
+/// Apply the same group visibility to the catalog and new rule references.
+pub(super) fn visible_group_condition(current: &AuthUser) -> sea_orm::Condition {
     let mut condition = sea_orm::Condition::all();
     if !current.is_admin() {
         let user_site_ids = site::Entity::find()
@@ -220,6 +214,18 @@ async fn list(
                 .add(ip_groups::Column::Id.in_subquery(linked_group_ids)),
         );
     }
+    condition
+}
+
+/// `GET /api/v1/ip-groups`
+async fn list(
+    State(state): State<AppState>,
+    current: AuthUser,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Page<IpGroupResponse>>, ApiError> {
+    let pagination = query.pagination.normalise();
+
+    let mut condition = visible_group_condition(&current);
     if let Some(ref action) = non_empty(&query.action) {
         if !ip_group_action::is_valid(action) {
             return Err(ApiError::BadRequest(format!(
@@ -240,6 +246,7 @@ async fn list(
         .filter(condition)
         .order_by_desc(ip_groups::Column::IsGlobal)
         .order_by_asc(ip_groups::Column::Name)
+        .order_by_asc(ip_groups::Column::Id)
         .paginate(&state.db, pagination.limit());
 
     let total = paginator.num_items().await?;

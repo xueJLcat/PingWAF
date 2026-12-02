@@ -246,11 +246,12 @@ async fn upload_backup(
     Ok(Json(json!({"status": "uploading"})))
 }
 
-fn restore_options(current: &AuthUser, scope: VersionScope) -> RestoreOptions {
+fn restore_options(current: &AuthUser, scope: VersionScope, backup_id: Uuid) -> RestoreOptions {
     RestoreOptions {
         default_owner_id: Some(current.id),
         prune_sites: scope == VersionScope::Deployment,
         preserve_site_owners: false,
+        source_backup_id: Some(backup_id),
     }
 }
 
@@ -259,6 +260,7 @@ async fn prepare_preview(
     current: &AuthUser,
     scope: VersionScope,
     snapshot: &Value,
+    backup_id: Uuid,
 ) -> Result<config_restore::RestorePlan, ApiError> {
     let preview_tx = state
         .db
@@ -272,7 +274,7 @@ async fn prepare_preview(
         &state.agents,
         scope,
         snapshot,
-        restore_options(current, scope),
+        restore_options(current, scope, backup_id),
     )
     .await?;
     preview_tx.commit().await?;
@@ -356,11 +358,11 @@ async fn upload_backup_file(
     let (snapshot, manifest) = decrypt_backup(&payload, &password, scope)
         .await
         .map_err(backup_error)?;
-    // Validate before recording anything: a rejected upload must not leave a
-    // usable-looking `created` backup behind.
-    let plan = prepare_preview(&state, &current, scope, &snapshot).await?;
+    let txn = state.db.begin_with_config(
+        Some(sea_orm::IsolationLevel::RepeatableRead), None,
+    ).await?;
     let backup = config_backup::create_uploaded_backup_record(
-        &state.db,
+        &txn,
         &file_name,
         manifest,
         payload,
@@ -368,6 +370,10 @@ async fn upload_backup_file(
     )
     .await
     .map_err(backup_error)?;
+    let plan = config_restore::prepare_restore_with_agents(
+        &txn, &state.agents, scope, &snapshot, restore_options(&current, scope, backup.id),
+    ).await?;
+    txn.commit().await?;
     Ok(Json(json!({
         "backup": backup,
         "preview": confirmed_preview(&plan, backup.id, current.id),
@@ -400,7 +406,7 @@ async fn preview_restore(
         decrypt_backup(&backup.payload, &payload.password, scope)
             .await
             .map_err(backup_error)?;
-    let plan = prepare_preview(&state, &current, scope, &snapshot).await?;
+    let plan = prepare_preview(&state, &current, scope, &snapshot, backup_id).await?;
     Ok(Json(confirmed_preview(&plan, backup_id, current.id)))
 }
 
@@ -438,7 +444,7 @@ async fn restore_backup(
         &state.agents,
         scope,
         &snapshot,
-        restore_options(&current, scope),
+        restore_options(&current, scope, backup_id),
     )
     .await?;
     if preview_token(&plan, backup_id, current.id) != confirmation {
@@ -450,10 +456,11 @@ async fn restore_backup(
         scope,
         &payload.password,
         Some(&format!("pre-restore:{backup_id}")),
+        &plan.prune_site_ids,
     )
     .await
     .map_err(backup_error)?;
-    config_restore::apply_restore(&txn, plan).await?;
+    let restore = config_restore::apply_restore(&txn, plan).await?;
     if scope == VersionScope::Deployment {
         config_history::record_global_change(&txn, "restore", Some(&current.email)).await?;
         config_history::record_restored_sites(&txn, &restored_sites, "restore", Some(&current.email)).await?;
@@ -468,7 +475,9 @@ async fn restore_backup(
     let mut post_warnings = Vec::new();
     match scope {
         VersionScope::Site(site_id) => {
-            notify_config_changed(&state, site_id, Some(&current.email)).await;
+            for id in std::iter::once(site_id).chain(restore.shared_certificate_sites) {
+                notify_config_changed(&state, id, Some(&current.email)).await;
+            }
         },
         VersionScope::Global | VersionScope::Deployment => {
             notify_all_config_changed(&state, Some(&current.email)).await;

@@ -70,6 +70,19 @@ describe('applyRuleToPage', () => {
 })
 
 describe('buildRulePayload', () => {
+  it('preserves an untouched raw expression and explicitly clears groups and descriptions', () => {
+    const expression = 'http.host eq "a" or http.host eq "b" and http.request.method eq "GET"'
+    const rule = makeRule({ expression, group_id: 'g2', description: 'old', action: 'js_challenge' })
+    const form = makeForm({ groupId: 'g2', description: 'old', action: 'challenge',
+      severity: rule.severity, mode: rule.mode, enabled: rule.enabled, tags: rule.tags, priority: rule.priority })
+    expect(buildRulePayload(rule, form, expression)).toEqual({ name: 'Renamed' })
+    expect(buildRulePayload(rule, { ...form, groupId: '', description: '' }, expression)).toEqual({
+      name: 'Renamed', clear_group: true, description: '',
+    })
+    expect(buildRulePayload(rule, { ...form, groupId: 'g3' }, 'http.host eq "c"')).toEqual({
+      name: 'Renamed', group_id: 'g3', expression: 'http.host eq "c"',
+    })
+  })
   it('sends only enabled/mode for a managed-rule override row', () => {
     const rule = makeRule({ managed_rule_id: 'builtin-owasp-01' })
     const payload = buildRulePayload(rule, makeForm(), 'ip.src eq 1.2.3.4')

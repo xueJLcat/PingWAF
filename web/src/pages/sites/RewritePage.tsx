@@ -99,7 +99,7 @@ function formFromRule(rule: RewriteRule): FormState {
   // nullable). The dialog seeds this form during render, so every field the
   // form calls a string method on must be coerced here rather than trusted.
   const conditionExpr = rule.condition_expr ?? ''
-  const parsed = parseExpression(conditionExpr)
+  const parsed = parseExpression(conditionExpr, fieldsForDirection(rule.direction))
   return {
     name: rule.name ?? '',
     direction: rule.direction,
@@ -576,7 +576,8 @@ export function RewritePage() {
                     return { ...f, conditionMode: 'expression', expression: buildExpression(f.conditions, f.combinator) }
                   }
                   if (mode === 'builder' && f.conditionMode === 'expression') {
-                    const parsed = parseExpression(f.expression)
+                    const parsed = parseExpression(f.expression, fieldsForDirection(f.direction))
+                    if (f.expression.trim() && !parsed) return f
                     return {
                       ...f,
                       conditionMode: 'builder',
@@ -590,7 +591,9 @@ export function RewritePage() {
                 })
               }
               items={[
-                { value: 'builder', label: t('pages.rewrite.conditionBuilder') },
+                { value: 'builder', label: t('pages.rewrite.conditionBuilder'),
+                  disabled: form.conditionMode === 'expression' && Boolean(form.expression.trim()) &&
+                    !parseExpression(form.expression, availableFields) },
                 { value: 'expression', label: t('pages.rewrite.expressionEditor') },
               ]}
             />

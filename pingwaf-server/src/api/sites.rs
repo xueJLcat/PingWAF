@@ -937,6 +937,9 @@ pub struct UpsertSslRequest {
 /// the SSL settings endpoints, which both edit the same `site_ssl` row.
 #[derive(Debug, Deserialize, Default)]
 pub struct TlsPostureRequest {
+    /// Values read before editing. Old clients may omit this field.
+    #[serde(default)]
+    pub expected_fields: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub https_enabled: Option<bool>,
     #[serde(default)]
@@ -1041,6 +1044,16 @@ impl TlsPosture {
     /// Overlays the request's switches, rejecting combinations an agent could
     /// not serve.
     fn merged(&self, req: &TlsPostureRequest) -> Result<Self, ApiError> {
+        if !req.expected_fields.is_empty() {
+            let public = serde_json::json!(super::ssl::SslSettingsResponse::from(self.clone()));
+            for (field, expected) in &req.expected_fields {
+                match public.get(field) {
+                    Some(actual) if actual == expected => {},
+                    Some(_) => return Err(ApiError::Conflict(format!("SSL setting {field} changed; refresh before saving"))),
+                    None => return Err(ApiError::BadRequest(format!("unknown SSL setting {field}"))),
+                }
+            }
+        }
         let mut next = self.clone();
         if let Some(value) = req.https_enabled {
             next.https_enabled = value;
@@ -1377,7 +1390,9 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
     let stored = match &existing {
         Some(row) => StoredCert {
             issuer: row.issuer.as_deref(),
-            cert_pem: row.cert_pem.as_deref(),
+            cert_pem: row.cert_pem.as_deref().filter(|_| {
+                row.key_pem.as_deref().is_some_and(|key| !key.trim().is_empty())
+            }),
             expires_at: row.expires_at,
         },
         None => StoredCert::default(),
@@ -1385,19 +1400,19 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
     if next.self_signed && !site.allows_certificate_issuance() && req.self_signed == Some(true) && !current.self_signed {
         return Err(super::common::certificate_issuance_port_error());
     }
-    let action = if next.self_signed && !site.allows_certificate_issuance() {
+    let may_issue = site.allows_certificate_issuance();
+    // Even an old nonstandard row still marked self-signed cannot mint a
+    // leaf. Its HTTPS listener needs material supplied by the operator.
+    let action = if may_issue && (next.self_signed || next.https_enabled) {
+        site_cert::resolve(next.self_signed, &site.domain, &site.alternate_domains,
+            stored, replacement, Utc::now()).map_err(|err| {
+                ApiError::Internal(format!("cannot issue the site certificate: {err}"))
+            })?
+    } else if replacement == Replacement::Ready && site_cert::is_generated(stored.issuer) {
+        CertAction::Clear
+    } else {
         CertAction::Keep
-    } else { site_cert::resolve(
-        next.self_signed,
-        &site.domain,
-        &site.alternate_domains,
-        stored,
-        replacement,
-        Utc::now(),
-    )
-    .map_err(|err| {
-        ApiError::Internal(format!("cannot issue the site certificate: {err}"))
-    })? };
+    };
 
     // HTTPS with no source at all is the state that silently broke every
     // handshake: 443 was bound, no certificate was ever pushed, and only a log
@@ -1410,7 +1425,18 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
             stored.cert_pem.is_some_and(|pem| !pem.trim().is_empty())
         },
     };
-    let selected = next.certificate_id.is_some() || source.uploaded;
+    let mut selected = next.certificate_id.is_some() || source.uploaded;
+    if next.https_enabled && !may_issue && replacement == Replacement::Pending {
+        let automatic_grant = !inline && next.certificate_id.is_none()
+            && !next.self_signed
+            && crate::grpc::config::has_linked_material(db, &site).await?;
+        if next.certificate_id.is_some() || (!inline && !automatic_grant) {
+            return Err(ApiError::BadRequest(
+                "this HTTPS listener requires an existing certificate and private key".into()
+            ));
+        }
+        selected = automatic_grant;
+    }
     require_cert_source(
         next.https_enabled,
         next.self_signed,
@@ -3784,7 +3810,7 @@ async fn upsert_ssl(
             // The posture writer issued the leaf when self-signed is on; a
             // request that only edits switches must not blank its issuer and
             // expiry, which is what marks it as ours.
-            if !posture.self_signed {
+            if uploaded_pair || (!posture.self_signed && !site_cert::is_generated(active.issuer.as_ref().as_deref())) {
                 active.issuer = Set(payload.issuer);
                 active.expires_at = Set(expires_at);
             }
@@ -5567,6 +5593,22 @@ mod tests {
             .expect("an ACME order is a source");
         require_cert_source(false, false, false, false, None)
             .expect("HTTP-only sites need no certificate");
+    }
+
+    #[test]
+    fn ssl_edits_compare_only_their_expected_fields() {
+        let mut stored = TlsPosture::unset();
+        stored.hsts_max_age = 200;
+        let protocol: TlsPostureRequest = serde_json::from_value(serde_json::json!({
+            "http2_enabled": false, "expected_fields": {"http2_enabled": true}
+        })).unwrap();
+        let next = stored.merged(&protocol).unwrap();
+        assert!(!next.http2_enabled);
+        assert_eq!(next.hsts_max_age, 200);
+        let stale: TlsPostureRequest = serde_json::from_value(serde_json::json!({
+            "hsts_max_age": 400, "expected_fields": {"hsts_max_age": 100}
+        })).unwrap();
+        assert!(matches!(stored.merged(&stale), Err(ApiError::Conflict(_))));
     }
 
     #[test]

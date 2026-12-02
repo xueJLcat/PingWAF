@@ -1146,6 +1146,8 @@ message SslConfig {
   // Agent allowed to issue this certificate (the site_certificates row's
   // acme_issuer_agent_id). Empty keeps the agent-level acme_issuer scope.
   string acme_issuer_agent_id = 23;
+  // The PEM serves handshakes while the selected ACME order is pending.
+  bool acme_fallback = 24;
 }
 
 enum AcmeChallengeType {

@@ -51,6 +51,7 @@ import {
 } from '@/api/types'
 import { sitesApi, siteKeys } from '@/api/sites'
 import { allowsCertificateIssuance } from './ingressForm'
+import { editTls, mergeTlsDraft, protocolFields, tlsChanges, tlsFields, type TlsDraft, type TlsEdits } from './tlsDraft'
 import {
   verifyCertMode,
   verifyCertPayload,
@@ -64,22 +65,12 @@ const MAX_HSTS_AGE = 63_072_000
 const DEFAULT_HSTS_AGE = 15_552_000
 
 /** Which card a save belongs to — the server merges, so each sends its fields. */
-type SaveScope = 'https' | 'tls' | 'mtls'
+type SaveScope = 'https' | 'tls' | 'protocols' | 'mtls'
 
 interface HttpsDraft {
   https_enabled: boolean
   self_signed: boolean
   certificate_id: string | null
-}
-
-interface TlsDraft {
-  min_tls_version: string
-  max_tls_version: string | null
-  hsts_enabled: boolean
-  hsts_max_age: number
-  always_use_https: boolean
-  http1_enabled: boolean
-  http2_enabled: boolean
 }
 
 interface MtlsDraft {
@@ -90,7 +81,6 @@ interface MtlsDraft {
 
 interface PostureDrafts {
   https: HttpsDraft
-  tls: TlsDraft
   mtls: MtlsDraft
 }
 
@@ -118,7 +108,6 @@ const toMtlsDraft = (s: SslSettings): MtlsDraft => ({
 
 const toDrafts = (s: SslSettings): PostureDrafts => ({
   https: toHttpsDraft(s),
-  tls: toTlsDraft(s),
   mtls: toMtlsDraft(s),
 })
 
@@ -230,16 +219,21 @@ function OriginVerifyCard({ siteId, canWrite }: { siteId: string; canWrite: bool
  * SSL/TLS page; this page only points at it.
  */
 export function SslPage() {
+  const { siteId = '' } = useParams<{ siteId: string }>()
+  return <SiteSslSettings key={siteId} siteId={siteId} />
+}
+
+function SiteSslSettings({ siteId }: { siteId: string }) {
   const { t } = useTranslation()
   const toast = useToast()
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
   const now = useNow(60_000)
-  const { siteId = '' } = useParams<{ siteId: string }>()
   const { data: siteDetail } = useQuery({ queryKey: siteKeys.detail(siteId), queryFn: () => sitesApi.get(siteId), enabled: !!siteId })
   const allowIssuance = allowsCertificateIssuance(siteDetail?.site)
 
-  const [drafts, setDrafts] = useState<PostureDrafts | null>(null)
+  const [savedDrafts, setDrafts] = useState<PostureDrafts | null>(null)
+  const [tlsEdits, setTlsEdits] = useState<TlsEdits>({})
   const [hasClientCa, setHasClientCa] = useState(false)
   const [clientCa, setClientCa] = useState('')
   const [httpsError, setHttpsError] = useState<string | null>(null)
@@ -259,8 +253,6 @@ export function SslPage() {
    * save or clear) makes it disappear on its own.
    */
   const [unlinkConflictCertId, setUnlinkConflictCertId] = useState<string | null>(null)
-  const unlinkConflict =
-    unlinkConflictCertId !== null && unlinkConflictCertId === drafts?.https.certificate_id
   const clearCertRef = useRef<HTMLDivElement | null>(null)
 
   const certsQuery = useQuery({
@@ -277,6 +269,14 @@ export function SslPage() {
   })
 
   const serverSettings = settingsQuery.data
+  const drafts = savedDrafts && serverSettings
+    ? { ...savedDrafts, tls: mergeTlsDraft(toTlsDraft(serverSettings), tlsEdits) }
+    : null
+  const unlinkConflict =
+    unlinkConflictCertId !== null && unlinkConflictCertId === drafts?.https.certificate_id
+  const tlsCard = serverSettings && tlsChanges(serverSettings, tlsEdits, tlsFields)
+  const protocolCard = serverSettings && tlsChanges(serverSettings, tlsEdits, protocolFields)
+  useRegisterUnsaved(Boolean(tlsCard?.dirty || protocolCard?.dirty))
   const serverMaxVersion = serverSettings?.max_tls_version ?? null
 
   // Each card edits its own draft so that saving one never discards what is
@@ -315,8 +315,24 @@ export function SslPage() {
   const patchHttps = (part: Partial<HttpsDraft>) =>
     setDrafts((prev) => (prev ? { ...prev, https: { ...prev.https, ...part } } : prev))
 
-  const patchTls = (part: Partial<TlsDraft>) =>
-    setDrafts((prev) => (prev ? { ...prev, tls: { ...prev.tls, ...part } } : prev))
+  const patchTls = (part: Partial<TlsDraft>) => {
+    if (!serverSettings) return
+    setTlsEdits(previous => {
+      let next = previous
+      for (const key of [...tlsFields, ...protocolFields]) {
+        const value = part[key]
+        if (value !== undefined) next = editTls(next, serverSettings, key, value)
+      }
+      return next
+    })
+  }
+  const resetTlsCard = (scope: 'tls' | 'protocols') => {
+    setTlsEdits(previous => {
+      const next = { ...previous }
+      for (const key of scope === 'tls' ? tlsFields : protocolFields) delete next[key]
+      return next
+    })
+  }
 
   const invalidateCerts = () => {
     void queryClient.invalidateQueries({ queryKey: sslKeys.list(siteId) })
@@ -402,7 +418,6 @@ export function SslPage() {
         prev
           ? {
               https: scope === 'https' ? toHttpsDraft(saved) : prev.https,
-              tls: scope === 'tls' ? toTlsDraft(saved) : prev.tls,
               mtls: scope === 'mtls' ? toMtlsDraft(saved) : prev.mtls,
             }
           : prev,
@@ -417,7 +432,11 @@ export function SslPage() {
       // unlink-409 highlight; the derived flag would also drop it, but the
       // stored id should not linger for a re-selected certificate.
       if (scope === 'https') setUnlinkConflictCertId(null)
+      if (scope === 'tls' || scope === 'protocols') resetTlsCard(scope)
       toast.success(t('pages.ssl.settingsSaved'))
+    },
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 409) void settingsQuery.refetch()
     },
   })
 
@@ -462,32 +481,23 @@ export function SslPage() {
     })
   }
 
-  const saveTls = () => {
+  const saveTls = (scope: 'tls' | 'protocols') => {
     if (!drafts) return
+    const changes = scope === 'tls' ? tlsCard : protocolCard
+    if (!changes?.dirty || changes.conflicts.length) return
     setTlsError(null)
     setProtocolsError(null)
     const { min_tls_version, max_tls_version } = drafts.tls
-    if (max_tls_version && Number(max_tls_version) < Number(min_tls_version)) {
+    if (scope === 'tls' && max_tls_version && Number(max_tls_version) < Number(min_tls_version)) {
       setTlsError(t('pages.ssl.versionRangeInvalid'))
       return
     }
     // At least one protocol must stay on — the server rejects the pair-off.
-    if (!drafts.tls.http1_enabled && !drafts.tls.http2_enabled) {
+    if (scope === 'protocols' && !drafts.tls.http1_enabled && !drafts.tls.http2_enabled) {
       setProtocolsError(t('pages.ssl.protocolsRequired'))
       return
     }
-    saveSettings.mutate({
-      scope: 'tls',
-      payload: {
-        min_tls_version,
-        max_tls_version,
-        hsts_enabled: drafts.tls.hsts_enabled,
-        hsts_max_age: drafts.tls.hsts_max_age,
-        always_use_https: drafts.tls.always_use_https,
-        http1_enabled: drafts.tls.http1_enabled,
-        http2_enabled: drafts.tls.http2_enabled,
-      },
-    })
+    saveSettings.mutate({ scope, payload: changes.payload })
   }
 
   const saveMtls = () => {
@@ -717,6 +727,7 @@ export function SslPage() {
                 variant="primary"
                 size="sm"
                 loading={savingScope === 'https'}
+                disabled={saveSettings.isPending}
                 onClick={saveHttps}
               >
                 {t('common.save')}
@@ -938,8 +949,8 @@ export function SslPage() {
                   variant="primary"
                   size="sm"
                   loading={savingScope === 'tls'}
-                  disabled={!drafts.tls.http1_enabled && !drafts.tls.http2_enabled}
-                  onClick={saveTls}
+                  disabled={saveSettings.isPending || !tlsCard?.dirty || Boolean(tlsCard.conflicts.length)}
+                  onClick={() => saveTls('tls')}
                 >
                   {t('common.save')}
                 </Button>
@@ -951,7 +962,7 @@ export function SslPage() {
               <Select
                 label={t('pages.ssl.minVersion')}
                 value={drafts.tls.min_tls_version}
-                disabled={!canWrite}
+                disabled={!canWrite || savingScope === 'tls'}
                 hint={t('pages.ssl.minVersionHint')}
                 options={TLS_VERSIONS.map((v) => ({ value: v, label: `TLS ${v}` }))}
                 onChange={(e) => patchTls({ min_tls_version: e.target.value })}
@@ -959,7 +970,7 @@ export function SslPage() {
               <Select
                 label={t('pages.ssl.maxVersion')}
                 value={drafts.tls.max_tls_version ?? ''}
-                disabled={!canWrite}
+                disabled={!canWrite || savingScope === 'tls'}
                 hint={t('pages.ssl.maxVersionHint')}
                 options={[
                   { value: '', label: t('pages.ssl.noUpperBound') },
@@ -974,7 +985,7 @@ export function SslPage() {
 
             <Switch
               checked={drafts.tls.hsts_enabled}
-              disabled={!canWrite}
+              disabled={!canWrite || savingScope === 'tls'}
               onCheckedChange={(hsts_enabled) =>
                 patchTls({
                   hsts_enabled,
@@ -997,7 +1008,7 @@ export function SslPage() {
                 min={0}
                 max={MAX_HSTS_AGE}
                 step={86400}
-                disabled={!canWrite}
+                disabled={!canWrite || savingScope === 'tls'}
                 containerClassName="max-w-xs"
                 hint={t('pages.ssl.hstsMaxAgeHint')}
                 onChange={(e) => patchTls({ hsts_max_age: Number(e.target.value) })}
@@ -1005,13 +1016,17 @@ export function SslPage() {
             )}
             <Switch
               checked={drafts.tls.always_use_https}
-              disabled={!canWrite}
+              disabled={!canWrite || savingScope === 'tls'}
               onCheckedChange={(always_use_https) => patchTls({ always_use_https })}
               label={t('pages.ssl.alwaysHttps')}
               description={t('pages.ssl.alwaysHttpsHint')}
             />
 
             <CardError message={tlsError} />
+            {Boolean(tlsCard?.conflicts.length) && <div role="alert">
+              <p>{t('pages.ssl.concurrentEdit', { fields: tlsCard?.conflicts.join(', ') })}</p>
+              <Button size="sm" onClick={() => resetTlsCard('tls')}>{t('pages.ssl.reloadCard')}</Button>
+            </div>}
           </CardBody>
         </Card>
       )}
@@ -1027,9 +1042,10 @@ export function SslPage() {
                 <Button
                   variant="primary"
                   size="sm"
-                  loading={savingScope === 'tls'}
-                  disabled={!drafts.tls.http1_enabled && !drafts.tls.http2_enabled}
-                  onClick={saveTls}
+                  loading={savingScope === 'protocols'}
+                  disabled={saveSettings.isPending || !protocolCard?.dirty || Boolean(protocolCard.conflicts.length) ||
+                    (!drafts.tls.http1_enabled && !drafts.tls.http2_enabled)}
+                  onClick={() => saveTls('protocols')}
                 >
                   {t('common.save')}
                 </Button>
@@ -1039,14 +1055,14 @@ export function SslPage() {
           <CardBody className="flex flex-col gap-5">
             <Switch
               checked={drafts.tls.http1_enabled}
-              disabled={!canWrite}
+              disabled={!canWrite || savingScope === 'protocols'}
               onCheckedChange={(http1_enabled) => patchTls({ http1_enabled })}
               label={t('pages.ssl.http1Enabled')}
               description={t('pages.ssl.http1Hint')}
             />
             <Switch
               checked={drafts.tls.http2_enabled}
-              disabled={!canWrite}
+              disabled={!canWrite || savingScope === 'protocols'}
               onCheckedChange={(http2_enabled) => patchTls({ http2_enabled })}
               label={t('pages.ssl.http2Enabled')}
               description={t('pages.ssl.http2Hint')}
@@ -1058,6 +1074,10 @@ export function SslPage() {
               </p>
             )}
             {protocolsError && <CardError message={protocolsError} />}
+            {Boolean(protocolCard?.conflicts.length) && <div role="alert">
+              <p>{t('pages.ssl.concurrentEdit', { fields: protocolCard?.conflicts.join(', ') })}</p>
+              <Button size="sm" onClick={() => resetTlsCard('protocols')}>{t('pages.ssl.reloadCard')}</Button>
+            </div>}
             {/* Both switches off is not a savable state — say so inline, next
                 to the controls, instead of only greying the Save button. */}
             {!drafts.tls.http1_enabled && !drafts.tls.http2_enabled && (
@@ -1081,6 +1101,7 @@ export function SslPage() {
                   variant="primary"
                   size="sm"
                   loading={savingScope === 'mtls'}
+                  disabled={saveSettings.isPending}
                   onClick={saveMtls}
                 >
                   {t('common.save')}

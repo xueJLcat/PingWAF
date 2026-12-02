@@ -1232,6 +1232,13 @@ The effective TLS posture of the site.
 Update one or more fields; omitted fields keep their value. Requires the `write`
 role.
 
+Clients performing a read-modify-write can send `expected_fields` with the
+original values of the public SSL settings they edited. For example,
+`{"http2_enabled":true,"expected_fields":{"http2_enabled":false}}` enables
+HTTP/2 only if the stored value is still false. A mismatch returns `409` and
+identifies the field. An unknown field in the precondition returns `400`.
+Omitting the map preserves the existing partial-update behavior.
+
 **Request:**
 ```json
 {
@@ -2869,7 +2876,11 @@ Get rule details.
 
 ### PUT /sites/{site_id}/rules/{rule_id}
 
-Update a rule.
+Update the supplied fields of a custom rule. Omit `expression` when changing
+only metadata to preserve the stored expression verbatim. Send
+`{"clear_group":true}` to remove the group and `{"description":""}` to
+clear the description. Omitted fields keep their values. A managed-rule
+override accepts changes to `enabled` and `mode` only.
 
 ### DELETE /sites/{site_id}/rules/{rule_id}
 
@@ -3428,7 +3439,8 @@ visible in the event counts and analytics, not only in `access_logs`.
 
 ### GET /logs/access
 
-List access logs, newest first.
+List access-log metadata, newest first. Retrieve the identified row to read
+captured request and response headers and bodies.
 
 **Query Parameters:**
 | Param | Type | Description |
@@ -3449,6 +3461,8 @@ List access logs, newest first.
 | `user_identity` | string | The authenticated caller's OIDC `sub` (exact match) |
 | `min_latency_ms` | int | Only rows at or above this total latency |
 | `request_id` | string | Exact request id |
+| `agent_id` | UUID | Exact reporting agent |
+| `unassigned` | bool | Limit to rows without a site. Mutually exclusive with `site_id`. |
 | `q` | string | Free text; matches the path or the host |
 
 **Response (200):** paginated `access_logs` rows.
@@ -3480,12 +3494,8 @@ List access logs, newest first.
       "tls_version": "TLSv1.3",
       "scheme": "https",
       "protocol": "HTTP/1.1",
-      "request_headers": {"accept": "*/*", "cookie": "session=…"},
-      "request_body": "q=hello",
       "request_body_size": 7,
       "request_body_truncated": false,
-      "response_headers": {"content-type": "text/html", "set-cookie": "a=1; Path=/\nb=2; Expires=Wed, 21 Oct 2026 07:28:00 GMT"},
-      "response_body": "<!doctype html>…",
       "response_body_size": 5120,
       "response_body_truncated": true
     }
@@ -3507,8 +3517,8 @@ rows written before the field existed (or by older agents) are `null`.
 
 ### GET /logs/access/{id}
 
-One access-log row by id, same shape as the list items above (the full
-`access_logs` row, no pagination). Visibility matches the list endpoint:
+One access-log row by ID, including `request_headers`, `request_body`,
+`response_headers` and `response_body` when captured. Visibility matches the list endpoint:
 administrators see every row; every other account only rows belonging to
 sites it owns — another tenant's row, an unassigned row (`site_id: null`) and
 an unknown id all answer **404 `access log not found`** (a non-existent and
@@ -4170,7 +4180,13 @@ Meta-ExternalAgent training crawler.
 
 ### GET /sites/{site_id}/ip-rules
 
-List IP access rules.
+Page through the site's IP rules with `page` and `page_size`. The optional
+`enabled` filter applies to both the rows and the counts. The response contains
+`items`, `page`, `page_size`, `total`, `blocked` (action `block`) and
+`grouped` (has a group reference). All three counts cover the entire filtered
+result. The default order is priority, name, then UUID. Set `sort` to
+`name`, `created_at`, `priority` or `enabled`, optionally prefixed with
+`-` for descending order. UUID breaks ties. An unknown sort field returns `400`.
 
 ### POST /sites/{site_id}/ip-rules
 
@@ -4396,7 +4412,9 @@ auditor accounts receive `403`.
 
 ### GET /ip-groups
 
-List IP groups (paginated), each with a `site_count`.
+List visible IP groups (paginated), each with a `site_count`. Global groups
+come first, then groups are ordered by name and UUID. Read successive pages
+to enumerate the full inventory.
 
 **Query Parameters:**
 | Param | Type | Description |
@@ -5758,6 +5776,7 @@ List versions, newest first, without their snapshot payloads. Identical site or 
 [
   {
     "id": 412,
+    "scope": "site",
     "site_id": "3f5c…",
     "site_domain": "example.com",
     "config_hash": "…",
@@ -5769,9 +5788,12 @@ List versions, newest first, without their snapshot payloads. Identical site or 
 ]
 ```
 
-`site_id` is `null` for a global version, and `site_domain` is resolved for
-display. `summary` holds the per-table row counts captured with the version,
-which is what the console diffs against the previous version.
+`scope` distinguishes site, global and deployment versions. Global and
+deployment entries have a null `site_id`. The list reads the stored metadata,
+including the per-table counts in `summary`, and joins the current site domain
+when available. To find the previous version of the same scope, request
+`limit=1` with the appropriate `site_id` filter and `before_id` set to the
+selected version ID. The console fetches both detail records to compare rows.
 
 ### GET /config-versions/{version_id}
 
@@ -5831,7 +5853,7 @@ Immediately applies retention to every scope: versions older than 30 days are de
 
 ## Configuration backups
 
-Administrators only. A backup is a self-contained JSON envelope whose manifest and payload contain a complete deployment, global or site snapshot. Secrets are protected by an operator-supplied password (minimum 12 characters) using Argon2id and AES-256-GCM, compressed with zstd and verified with SHA-256 checksums. Remote targets receive only this encrypted envelope; passwords are never stored or logged.
+Administrators only. The encrypted JSON envelope contains the manifest and configuration snapshot for a deployment, global settings or a site. Secrets are protected by an operator-supplied password (minimum 12 characters) using Argon2id and AES-256-GCM, compressed with zstd and verified with SHA-256 checksums. Remote targets receive only this encrypted envelope. Passwords are never stored or logged.
 
 The restorable catalogue covers site policy, shared resources, OIDC providers and visitors, visitor grants and passkeys, notifications, AI, cache, certificates and approved instance settings. Global and deployment snapshots from schema 5 include the response Server header policy. Restoring an earlier snapshot preserves the current header policy. Console users, console API keys and passkeys, agent state, logs, temporary authentication state, environment variables and local GeoIP files are excluded. `instance_settings.jwt_secret` is always excluded. Instance-sealed AI and notification credentials are opened before encryption and re-sealed with the current instance key on restore.
 
@@ -6001,6 +6023,33 @@ Send `{ "password": "…", "preview_token": "…" }` after confirming the previe
 The restore and its configuration history commit together. A history write failure rolls back the restore. `new_version` is `null` for a site or global restore whose content already matches the latest version. After commit, the server notifies affected agents, including those with empty bundles, and refreshes notifications, API protection and TLS where applicable. The `warnings` array reports post-commit refresh errors. The preview reports before/after counts, additions, removals, changes, owner mappings and warnings.
 
 A deployment snapshot from schema 2 onward must include every table required by its format. An explicitly empty table represents empty configuration. Site ownership is restored when the original owner exists, otherwise the requesting administrator is used as the explicit default owner. Uploads claiming an unsupported algorithm, excessive KDF costs, an invalid scope, a wrong password or a mismatched checksum are refused.
+
+**Static ZIP releases.** Before removing a site, a deployment restore checks
+its active ZIP reference and the SHA-256 of each stored ZIP release. Preview
+reports the site and number of releases that will be retained locally.
+The pre-restore backup keeps those releases and their publication times in
+the same database. Restoring that backup reinstates the release history and
+active selection. A missing active release or corrupt archive blocks removal
+with `409`. Deleting the backup removes its local ZIP attachments. An identical
+downloaded envelope can reuse those attachments on upload while a matching
+backup still holds them. A `.pwb.json` download or remote copy contains ZIP
+references only. For recovery on another installation, use the deployment
+database backup to recover the site releases.
+
+**Shared certificates.** Preview and apply validate the resulting certificate
+owners, site grants and TLS selections. A site may restore a selection owned
+by another site if it has the grant after restore. An owner restore that
+would strand any site selection or grant returns `409` with the affected
+site and certificate IDs. Move each affected site's selection and revoke
+its grant, or choose a deployment snapshot that restores a consistent set.
+Certificate events keep their association when the certificate UUID survives.
+If the restore removes the certificate, its events remain in global history
+with a null certificate ID. Restoring a changed certificate also advances
+the revision of every other site holding a grant. After commit, their assigned
+nodes receive the update, including nodes that do not serve the owner. Version
+rollback uses the same reference checks and propagation. An ordinary deployment
+version rollback preserves sites absent from the snapshot and their data. The
+encrypted deployment backup restore can remove absent sites after preview.
 
 **Agent capability gating.** A restore is also validated against the current
 fleet before it is applied: every path scope in the snapshot is checked
@@ -6946,6 +6995,6 @@ without `site_id` trims it with the same `older_than_days` as the site logs.
 
 ### Managed ingress and configuration restore
 
-Site writes and restore previews reserve the actual dashboard port. A legacy site with omitted listener fields claims HTTP 80 and HTTPS 443. Static and redirect handlers may select individual standard ports. A restore preview checks host conflicts on those physical ports and requires each referenced ZIP release to exist for the same site. Configuration JSON references the release by digest. Use the deployment database backup to recover the release data on another installation.
+Site writes and restore previews reserve the actual dashboard port. A legacy site with omitted listener fields claims HTTP 80 and HTTPS 443. Static and redirect handlers may select individual standard ports. A restore preview checks host conflicts on those physical ports. ZIP sites require a matching site ID and digest in the live releases or the source backup's local attachments. For cross-installation recovery, restore the release data from a deployment database backup. See [Configuration backups](#configuration-backups).
 
 Additional explicit HTTP listeners follow the same forced-HTTPS and overlapping-host HSTS checks as the explicit primary HTTP listener. Migration 000117 checks existing configurations and reports the affected site UUID if a conflict prevents upgrade.

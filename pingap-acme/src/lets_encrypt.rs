@@ -682,7 +682,7 @@ fn get_lets_encrypt_certificate(
 
     let pem = cert.tls_cert.as_deref().unwrap_or_default();
     let key = cert.tls_key.as_deref().unwrap_or_default();
-    if pem.is_empty() || key.is_empty() {
+    if cert.acme_fallback == Some(true) || pem.is_empty() || key.is_empty() {
         return Ok(None);
     }
 
@@ -1336,6 +1336,23 @@ async fn new_lets_encrypt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_valid_standby_does_not_postpone_issuance() {
+        use pingap_certificate::rcgen::{CertificateParams, KeyPair};
+        let key = KeyPair::generate().unwrap();
+        let pem = CertificateParams::new(vec!["example.test".into()]).unwrap()
+            .self_signed(&key).unwrap().pem();
+        let mut config = pingap_config::PingapConfig::default();
+        config.certificates.insert("site".into(), pingap_config::CertificateConf {
+            acme_fallback: Some(true),
+            tls_cert: Some(pem),
+            tls_key: Some(key.serialize_pem()),
+            ..Default::default()
+        });
+        assert!(super::get_lets_encrypt_certificate(&config, "site").unwrap().is_none());
+        config.certificates.get_mut("site").unwrap().acme_fallback = None;
+        assert!(super::get_lets_encrypt_certificate(&config, "site").unwrap().is_some());
+    }
     #[test]
     fn only_live_challenges_for_the_selected_host_are_public() {
         use super::{public_http_challenge, StorageConf, HTTP_01_TOKEN_REMARK, ACME_ORDER_LIFETIME_SECS};

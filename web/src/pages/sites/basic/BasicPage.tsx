@@ -45,8 +45,8 @@ export function BasicPage() {
     enabled: Boolean(siteId),
   })
   const ipGroupsQuery = useQuery({
-    queryKey: ipGroupKeys.list({ page_size: 100 }),
-    queryFn: () => ipGroupsApi.list({ page_size: 100 }),
+    queryKey: ipGroupKeys.inventory(),
+    queryFn: () => ipGroupsApi.inventory(),
   })
   const siteQuery = useQuery({
     queryKey: siteKeys.detail(siteId),

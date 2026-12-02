@@ -56,6 +56,23 @@ export function buildRulePayload(
   if (rule?.managed_rule_id) {
     return { enabled: form.enabled, mode: form.mode }
   }
+  if (rule) {
+    const changes: UpdateRuleRequest = {}
+    if (form.name.trim() !== rule.name) changes.name = form.name.trim()
+    if (form.groupId !== (rule.group_id ?? '')) {
+      if (form.groupId) changes.group_id = form.groupId
+      else changes.clear_group = true
+    }
+    if (form.description.trim() !== (rule.description ?? '').trim()) changes.description = form.description.trim()
+    if (expression.trim() !== rule.expression.trim()) changes.expression = expression
+    if (form.action !== (rule.action === 'js_challenge' ? 'challenge' : rule.action)) changes.action = form.action
+    if (form.severity !== rule.severity) changes.severity = form.severity
+    if (JSON.stringify(form.tags) !== JSON.stringify(rule.tags ?? [])) changes.tags = form.tags
+    if (form.enabled !== rule.enabled) changes.enabled = form.enabled
+    if (form.mode !== rule.mode) changes.mode = form.mode
+    if (form.priority !== rule.priority && Number.isFinite(form.priority)) changes.priority = form.priority
+    return changes
+  }
   return {
     name: form.name.trim(),
     group_id: form.groupId || null,

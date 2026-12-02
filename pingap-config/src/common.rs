@@ -202,6 +202,8 @@ pub struct CertificateConf {
     pub acme: Option<String>,
     /// Control-plane certificate row that owns this order, when specified.
     pub acme_certificate_id: Option<String>,
+    /// The current PEM can serve TLS while the ACME order awaits issuance.
+    pub acme_fallback: Option<bool>,
     /// Whether to use DNS challenge for ACME certificate management
     pub dns_challenge: Option<bool>,
     /// DNS provider for ACME certificate management

@@ -15,9 +15,8 @@ import type {
  * the API hides which one answered. `from`/`to` are RFC 3339, defaulting to the
  * trailing 24h with a hard cap of 90 days.
  *
- * Access-log lists return metadata-only rows (`AccessLogSummary`); pass
- * `full: true` — or fetch one record via `accessLogDetail` — when the raw
- * request/response replay is needed.
+ * Access-log lists contain metadata. Read the identified row through
+ * `accessLogDetail` for its captured request and response.
  */
 export const logsApi = {
   securityEvents: (params: LogQueryParams = {}) =>
@@ -31,6 +30,33 @@ export const logsApi = {
 
   purge: (params: { site_id?: string; older_than_days?: number } = {}) =>
     apiClient.delete<PurgeResult>('/logs/purge', { query: params }),
+}
+
+/** Read the IDs captured when export was clicked, retaining their order. */
+export async function readAccessLogPage(ids: readonly number[]): Promise<AccessLog[]> {
+  const items: AccessLog[] = []
+  for (let start = 0; start < ids.length; start += 4) {
+    items.push(...await Promise.all(ids.slice(start, start + 4).map(id => logsApi.accessLogDetail(id))))
+  }
+  return items
+}
+
+export async function readEventCapture(event: SecurityEvent, from?: string, to?: string) {
+  if (!event.request_id) return { status: 'missing' } as const
+  const result = await logsApi.accessLogs({
+    request_id: event.request_id,
+    ...(event.site_id ? { site_id: event.site_id } : { unassigned: true }),
+    agent_id: event.agent_id ?? undefined,
+    from, to, page_size: 2,
+  })
+  if (result.total > 1 || result.items.length > 1) return { status: 'ambiguous' } as const
+  const row = result.items[0]
+  if (!row || row.request_id !== event.request_id || row.site_id !== event.site_id ||
+      row.agent_id !== event.agent_id || row.client_ip !== event.client_ip || row.method !== event.method ||
+      (event.host && row.host !== event.host) || (event.path && row.path !== event.path)) {
+    return { status: 'missing' } as const
+  }
+  return { status: 'found', log: await logsApi.accessLogDetail(row.id) } as const
 }
 
 /**

@@ -8,6 +8,17 @@ import {
 } from '../expression'
 
 describe('expression field sets', () => {
+  it('leaves mixed and grouped expressions in the raw editor', () => {
+    const a = 'http.host eq "alpha.test"'
+    const b = 'http.request.method eq "GET"'
+    const c = 'http.host eq "beta.test"'
+    for (const expression of [a + ' and ' + b + ' or ' + c, a + ' or ' + b + ' and ' + c,
+      '(' + a + ' or ' + b + ') and ' + c]) expect(parseExpression(expression)).toBeNull()
+    const flat = 'http.host eq "alpha and beta" or http.request.method eq "GET"'
+    const parsed = parseExpression(flat)!
+    expect(parsed.conditions).toHaveLength(2)
+    expect(buildExpression(parsed.conditions, parsed.combinator)).toBe(flat)
+  })
   it('splits fields by direction', () => {
     expect(REQUEST_FIELDS.map((f) => f.value)).toContain('http.request.uri.path')
     expect(REQUEST_FIELDS.map((f) => f.value)).not.toContain('http.response.status')

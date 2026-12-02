@@ -1048,7 +1048,8 @@ mod tests {
             rules.upstreams.clear();
             rules.routes.clear();
             rules.ssl = Some(pingwaf_proto::SslConfig {
-                enabled: true, acme_enabled: true, acme_email: "fixture@example.test".into(), ..Default::default()
+                enabled: true, acme_enabled: true, acme_email: "fixture@example.test".into(),
+                cert_pem: "standby".into(), key_pem: "key".into(), acme_fallback: true, ..Default::default()
             });
             if let Some(port) = additional {
                 item.additional_ingresses.push(pingwaf_proto::SiteIngress { port, protocol: IngressProtocol::Http as i32 });
@@ -1057,6 +1058,11 @@ mod tests {
             assert!(received.candidate.default_config().sites.is_empty());
             let view = View::build(&received.candidate, dir.path()).unwrap();
             assert_eq!(!view.certificate_orders.is_empty(), allowed);
+            if allowed {
+                let order = view.certificate_orders.values().next().unwrap();
+                assert_eq!(order.tls_cert.as_deref(), Some("standby"));
+                assert_eq!(order.acme_fallback, Some(true));
+            }
             assert_eq!(view.sites.values().next().unwrap().serve_http01, allowed);
         }
     }

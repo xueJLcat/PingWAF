@@ -45,7 +45,7 @@ import { ErrorState } from '@/components/ErrorState'
 import { IpGroupPickerDialog } from '@/components/logs/IpGroupPickerDialog'
 import { agentsApi } from '@/api/agents'
 import { errorMessage } from '@/api/errors'
-import { downloadJson, fileTimestamp, logKeys, logsApi } from '@/api/logs'
+import { downloadJson, fileTimestamp, logKeys, logsApi, readAccessLogPage, readEventCapture } from '@/api/logs'
 import { apiProtectionApi, apiProtectionKeys } from '@/api/apiProtection'
 import { blockedIpsApi } from '@/api/blockedIps'
 import { countryFlag } from '@/api/geo'
@@ -455,21 +455,18 @@ export function LogsPage() {
     queryKey: logKeys.security(params),
     queryFn: () => logsApi.securityEvents(params),
     enabled: tab === 'security',
-    placeholderData: (prev) => prev,
   })
 
   const accessQuery = useQuery({
     queryKey: logKeys.access(params),
     queryFn: () => logsApi.accessLogs(params),
     enabled: tab === 'access',
-    placeholderData: (prev) => prev,
   })
 
   const controlQuery = useQuery({
     queryKey: apiProtectionKeys.logs(controlParams),
     queryFn: () => apiProtectionApi.logs(controlParams),
     enabled: tab === 'control',
-    placeholderData: (prev) => prev,
   })
 
   const active =
@@ -761,66 +758,37 @@ export function LogsPage() {
   // The security dialog replays the raw request captured by the matching
   // access row, so one capture (headers, cookies, body) serves both views.
   const rawRequestQuery = useQuery({
-    queryKey: logKeys.access({
-      request_id: selectedEvent?.request_id ?? undefined,
-      from: params.from,
-      to: params.to,
-      page_size: 1,
-      full: true,
-    }),
-    queryFn: () =>
-      logsApi.accessLogs({
-        request_id: selectedEvent?.request_id ?? undefined,
-        from: params.from,
-        to: params.to,
-        page_size: 1,
-        full: true,
-      }),
+    queryKey: ['logs', 'event-capture', selectedEvent?.id, params.from, params.to],
+    queryFn: () => readEventCapture(selectedEvent!, params.from, params.to),
     enabled: Boolean(selectedEvent?.request_id),
   })
-  const rawRequest = rawRequestQuery.data?.items[0] ?? null
+  const capture = rawRequestQuery.data
 
-  // The access-log drawer shows headers and bodies, which the slim list
-  // rows do not carry; fetch the full record for the open row and fall
-  // back to the row itself while loading (metadata renders immediately).
   const fullLogQuery = useQuery({
     queryKey: ['access-log-detail', selectedLog?.id],
     queryFn: () => logsApi.accessLogDetail(selectedLog!.id),
     enabled: selectedLog !== null,
   })
-  const selectedFull: AccessLog | null = fullLogQuery.data ?? selectedLog
-
+  const selectedFull = fullLogQuery.data
+  const [exporting, setExporting] = useState(false)
   const exportJson = async () => {
-    if (rows.length === 0) {
-      toast.warning(t('pages.logs.exportEmpty'))
-      return
+    if (exporting || !active.isSuccess || rows.length === 0) return
+    const filters = tab === 'control' ? controlParams : params
+    const ids = rows.map(row => row.id)
+    setExporting(true)
+    try {
+      const items = tab === 'access' ? await readAccessLogPage(ids) : rows
+      const name = `pingwaf-${tab}-${fileTimestamp()}`
+      downloadJson(name, {
+        exported_at: new Date().toISOString(),
+        kind: tab, filters, total, count: items.length, items,
+      })
+      toast.success(t('pages.logs.exported'), `${items.length} → ${name}.json`)
+    } catch (error) {
+      toast.error(t('pages.logs.exportFailed'), errorMessage(error))
+    } finally {
+      setExporting(false)
     }
-    // The list view carries summary rows; evidence exports should include
-    // headers and bodies, so refetch the same window with full rows.
-    let items: unknown = rows
-    if (tab === 'access') {
-      try {
-        const full = await logsApi.accessLogs({
-          ...params,
-          page_size: params.page_size ?? rows.length,
-          full: true,
-        })
-        items = full.items
-      } catch {
-        toast.error(t('pages.logs.exportFailed'))
-        return
-      }
-    }
-    const name = `pingwaf-${tab}-${fileTimestamp()}`
-    downloadJson(name, {
-      exported_at: new Date().toISOString(),
-      kind: tab,
-      filters: params,
-      total,
-      count: rows.length,
-      items,
-    })
-    toast.success(t('pages.logs.exported'), `${rows.length} → ${name}.json`)
   }
 
   const siteOptions = useMemo(
@@ -1387,7 +1355,8 @@ export function LogsPage() {
             <Button
               variant="secondary"
               onClick={exportJson}
-              disabled={rows.length === 0}
+              disabled={!active.isSuccess || rows.length === 0 || exporting}
+              loading={exporting}
               icon={<DownloadSimple weight="duotone" className="h-4 w-4" />}
             >
               {t('pages.logs.export')}
@@ -1857,12 +1826,16 @@ export function LogsPage() {
               <p className="mb-1.5 text-[13px] font-medium text-fg">
                 {t('pages.logs.rawCapture')}
               </p>
-              {rawRequestQuery.isPending ? (
+              {selectedEvent.request_id && rawRequestQuery.isPending ? (
                 <p className="text-xs text-fg-subtle">{t('common.loading')}</p>
-              ) : rawRequest ? (
+              ) : rawRequestQuery.isError ? (
+                <ErrorState variant="inline" error={rawRequestQuery.error} onRetry={() => rawRequestQuery.refetch()} />
+              ) : capture?.status === 'ambiguous' ? (
+                <p className="text-xs text-fg-subtle">{t('pages.logs.rawRequestAmbiguous')}</p>
+              ) : capture?.status === 'found' ? (
                 <RawRequestPanel
-                  log={rawRequest}
-                  onCopy={() => copyCurl(rawRequest)}
+                  log={capture.log}
+                  onCopy={() => copyCurl(capture.log)}
                 />
               ) : (
                 <p className="text-xs text-fg-subtle">
@@ -1897,6 +1870,7 @@ export function LogsPage() {
             <Button
               variant="secondary"
               icon={<Terminal weight="duotone" className="h-4 w-4" />}
+              disabled={!selectedFull}
               onClick={() => selectedFull && copyCurl(selectedFull)}
             >
               {t('pages.logs.copyCurl')}
@@ -1904,6 +1878,8 @@ export function LogsPage() {
           </div>
         }
       >
+        {fullLogQuery.isError && <ErrorState variant="inline" error={fullLogQuery.error} onRetry={() => fullLogQuery.refetch()} />}
+        {selectedLog && fullLogQuery.isPending && <p role="status">{t('common.loading')}</p>}
         {selectedFull && (
           <div className="flex flex-col gap-4">
             {(selectedFull.cache_status || selectedFull.tls_version) && (

@@ -8,6 +8,14 @@ PingWAF entries are listed first. The `pingap` history below the divider is
 inherited from the upstream proxy that provides PingWAF's data plane; it is kept
 verbatim for reference and attribution, and is not maintained here.
 
+## Local changes based on PingWAF 0.33.14
+
+- Retain the ZIP releases of sites removed by a deployment restore with the local pre-restore backup. Undo reinstates their release history. Downloaded configuration envelopes still reference ZIPs by digest.
+- Validate shared certificate owners, grants and selections before restore. Return affected site and certificate IDs on conflict, preserve event associations for certificates that survive, and push restored material to nodes serving other sites that share it.
+- Preserve complex WAF expressions during metadata edits. Rules can be ungrouped and descriptions cleared. TLS/HSTS and HTTP protocol cards save edited fields and detect conflicting writes.
+- Read access-log captures by row ID, verify security-event matches and export the displayed page in order. Page and sort site IP rules with full-result counts, and load the full visible group inventory.
+- List configuration versions from metadata and compare full snapshots to their previous retained version in the same scope, including legacy snapshots and tables with compound keys.
+
 ## Local changes based on PingWAF 0.33.13
 
 - Preserve approved page integrity versions and their content in site and deployment backups. Record site configuration and rollback history in the same transaction.

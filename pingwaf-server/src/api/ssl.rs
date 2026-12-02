@@ -633,31 +633,43 @@ type BoundSites = HashMap<Uuid, Vec<BoundSiteRef>>;
 const ACME_UNISSUABLE_WARNING: &str =
     "no ACME issuer agent serves this site; the order will never run — mark an agent as an issuer or upload the certificate";
 
-/// Whether no agent that serves `site_id` may run an ACME order.
-///
-/// The embedded all-in-one data plane registers over loopback and is marked as
-/// an issuer automatically, so this is normally `false` there. A remote agent
-/// starts as a consumer and has to be marked explicitly.
-async fn acme_issuance_unavailable(state: &AppState, site_id: Uuid) -> bool {
-    let Ok(agents) = agent::Entity::find().all(&state.db).await else {
-        // A failed read must not invent a warning; the site still serves.
-        return false;
-    };
-    for row in agents {
-        if !row.acme_issuer {
-            continue;
-        }
-        match crate::grpc::agent_visible_site_ids(&state.db, &row).await {
-            Ok(visible) if visible.contains(&site_id) => return false,
-            Ok(_) => {},
-            Err(err) => tracing::warn!(
-                agent_id = %row.id,
-                error = %err,
-                "could not resolve an agent's sites for the ACME warning"
-            ),
+/// Issuer flags for agents whose assignment actually includes this site.
+async fn site_issuer_candidates(
+    state: &AppState, site_id: Uuid, orders: impl Iterator<Item = Option<Uuid>>,
+) -> Result<Vec<(Uuid, bool)>, sea_orm::DbErr> {
+    let mut designated = std::collections::HashSet::new();
+    let mut uses_agent_flag = false;
+    for order in orders {
+        if let Some(id) = order {
+            designated.insert(id);
+        } else {
+            uses_agent_flag = true;
         }
     }
-    true
+    let mut filter = Condition::any();
+    if uses_agent_flag {
+        filter = filter.add(agent::Column::AcmeIssuer.eq(true));
+    }
+    if !designated.is_empty() {
+        filter = filter.add(agent::Column::Id.is_in(designated));
+    }
+    let mut candidates = Vec::new();
+    for row in agent::Entity::find().filter(filter).all(&state.db).await? {
+        if crate::grpc::agent_site_query(&row).filter(site::Column::Id.eq(site_id))
+            .select_only().column(site::Column::Id).into_tuple::<Uuid>().one(&state.db).await?.is_some() {
+            candidates.push((row.id, row.acme_issuer));
+        }
+    }
+    Ok(candidates)
+}
+
+fn issuance_warning(candidates: &[(Uuid, bool)], designated: Option<Uuid>) -> Option<String> {
+    if let Some(id) = designated {
+        return (!candidates.iter().any(|(agent, _)| *agent == id)).then(|| format!(
+            "the designated ACME issuer {id} does not serve this site; assign the site to that agent or choose a different issuer"
+        ));
+    }
+    (!candidates.iter().any(|(_, issuer)| *issuer)).then(|| ACME_UNISSUABLE_WARNING.to_string())
 }
 
 /// Whether a certificate row is an ACME order still waiting for its material.
@@ -668,10 +680,8 @@ fn awaits_acme_issuance(row: &site_certificates::Model) -> bool {
     row.acme_email
         .as_deref()
         .is_some_and(|email| !email.trim().is_empty())
-        && row
-            .cert_pem
-            .as_deref()
-            .is_none_or(|pem| pem.trim().is_empty())
+        && !(row.cert_pem.as_deref().is_some_and(|pem| !pem.trim().is_empty())
+            && row.key_pem.as_deref().is_some_and(|pem| !pem.trim().is_empty()))
 }
 
 /// Appends [`ACME_UNISSUABLE_WARNING`] when this row is an order that cannot
@@ -688,8 +698,9 @@ async fn push_acme_issuance_warning(
     if !awaits_acme_issuance(row) {
         return;
     }
-    if acme_issuance_unavailable(state, site_id).await {
-        warnings.push(ACME_UNISSUABLE_WARNING.to_string());
+    match site_issuer_candidates(state, site_id, std::iter::once(row.acme_issuer_agent_id)).await {
+        Ok(candidates) => warnings.extend(issuance_warning(&candidates, row.acme_issuer_agent_id)),
+        Err(error) => tracing::warn!(%site_id, %error, "could not resolve issuer candidates"),
     }
 }
 
@@ -1104,9 +1115,23 @@ async fn list_certificates(
     let served = site_hostname_index(&state, std::iter::once(id)).await;
     // Computed once per page, and only when a row actually awaits issuance:
     // the check lists agents, so it must not run per certificate.
-    let acme_unavailable =
-        rows.iter().any(|row| row.status == cert_status::PENDING)
-            && acme_issuance_unavailable(&state, id).await;
+    let pending_order = |row: &CertificateListRow| {
+        row.site_id == Some(id) && row.status == cert_status::PENDING
+            && row.acme_email.as_deref().is_some_and(|email| !email.trim().is_empty())
+            && !(row.has_certificate && row.has_private_key)
+    };
+    let candidates = if rows.iter().any(pending_order) {
+        let orders = rows.iter().filter(|row| pending_order(row)).map(|row| row.acme_issuer_agent_id);
+        match site_issuer_candidates(&state, id, orders).await {
+            Ok(candidates) => Some(candidates),
+            Err(error) => {
+                tracing::warn!(site_id = %id, %error, "could not resolve issuer candidates");
+                None
+            },
+        }
+    } else {
+        None
+    };
     // One map for the whole page: `bound_count` counts the *other* sites, so
     // the owner of each row has to come along with the ids.
     let owners: HashMap<Uuid, Option<Uuid>> =
@@ -1117,7 +1142,7 @@ async fn list_certificates(
         .into_iter()
         .map(|row| {
             let owner = row.site_id;
-            let pending = row.status == cert_status::PENDING;
+            let pending = pending_order(&row);
             let mut response = CertificateResponse::from(row);
             // Owner first: the owner also has a `site_certificate_links` row
             // (backfilled for the selected certificate), but it is still the
@@ -1132,11 +1157,10 @@ async fn list_certificates(
                 response.site_id.unwrap_or_default(),
                 &response.domain,
             );
-            if pending && acme_unavailable && owner == Some(id) {
-                // Only the owning site runs the order; a certificate shared
-                // with this site is issued for its owner, so the verdict here
-                // would describe the wrong site.
-                warnings.push(ACME_UNISSUABLE_WARNING.to_string());
+            if pending {
+                if let Some(candidates) = &candidates {
+                    warnings.extend(issuance_warning(candidates, response.acme_issuer_agent_id));
+                }
             }
             response.warnings = Some(warnings);
             attach_bindings(&mut response, &bound, &owners);
@@ -2011,14 +2035,8 @@ async fn delete_certificate_row(
         .exec(&tx)
         .await?;
 
-    // Shared uses must not outlive the certificate. `site_certificate_links`
-    // has no FK on `certificate_id` (site-scoped restore requires that), so the
-    // cleanup is explicit — unreachable through the guard above, kept as the
-    // belt-and-braces that a row written by another path cannot outlive its
-    // certificate. `site_ssl.certificate_id` is left as-is on purpose: the data
-    // plane falls back to the legacy PEM/self-signed path, and a dangling id is
-    // rejected on the next save rather than silently changing TLS behaviour
-    // here.
+    // Remove any historical owner self-link. Shared uses were checked above;
+    // the deferred references also protect concurrent grants and selections.
     certificate_links::Entity::delete_many()
         .filter(certificate_links::Column::CertificateId.eq(target))
         .exec(&tx)
@@ -3594,10 +3612,22 @@ mod tests {
             "an order with no PEM is waiting"
         );
         row.cert_pem = Some("-----BEGIN CERTIFICATE-----".to_string());
+        assert!(awaits_acme_issuance(&row), "a certificate without a key cannot serve");
+        row.key_pem = Some("test-key".into());
         assert!(
             !awaits_acme_issuance(&row),
             "delivered material no longer depends on an issuer"
         );
+    }
+
+    #[test]
+    fn issuance_advisory_follows_the_per_certificate_designation() {
+        let designated = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        assert!(issuance_warning(&[(designated, false)], Some(designated)).is_none());
+        assert!(issuance_warning(&[(other, true)], Some(designated)).unwrap().contains(&designated.to_string()));
+        assert!(issuance_warning(&[(other, true)], None).is_none());
+        assert!(issuance_warning(&[(other, false)], None).is_some());
     }
 
     fn warnings_for(cert: &str, site: &str, alternate: &[&str]) -> Vec<String> {

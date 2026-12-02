@@ -66,8 +66,8 @@ function SiteBotSettings({ siteId }: { siteId: string }) {
   // Enabled groups offered as verified-bot networks; the server validates
   // global/linkage on save, the selector is only a convenience.
   const groupsQuery = useQuery({
-    queryKey: ipGroupKeys.list({ enabled: true }),
-    queryFn: () => ipGroupsApi.list({ enabled: true, page_size: 100 }),
+    queryKey: ipGroupKeys.inventory({ enabled: true }),
+    queryFn: () => ipGroupsApi.inventory({ enabled: true }),
     enabled: Boolean(siteId),
   })
   const ipGroups = groupsQuery.data?.items ?? []

@@ -584,6 +584,7 @@ impl ConfigManager {
             return Ok(false);
         }
         let mut issued = expected.clone();
+        issued.acme_fallback = None;
         issued.tls_cert = Some(pem);
         issued.tls_key = Some(key);
         self.update_locked(Category::Certificate, name, &issued).await?;
@@ -681,10 +682,14 @@ mod tests {
         let first: crate::CertificateConf = manager.get(Category::Certificate, "site").await.unwrap().unwrap();
         let mut second = first.clone();
         second.acme_certificate_id = Some("second".into());
+        second.acme_fallback = Some(true);
         manager.update(Category::Certificate, "site", &second).await.unwrap();
         assert!(!manager.install_issued_certificate("site", &first, "old".into(), "key".into()).await.unwrap());
         assert_eq!(manager.get::<crate::CertificateConf>(Category::Certificate, "site").await.unwrap(), Some(second.clone()));
         assert!(manager.install_issued_certificate("site", &second, "new".into(), "key".into()).await.unwrap());
+        let issued: crate::CertificateConf = manager.get(Category::Certificate, "site").await.unwrap().unwrap();
+        assert_eq!(issued.acme_fallback, None);
+        assert_eq!(issued.tls_cert.as_deref(), Some("new"));
         assert!(!manager.install_issued_certificate("site", &second, "duplicate".into(), "key".into()).await.unwrap());
     }
 

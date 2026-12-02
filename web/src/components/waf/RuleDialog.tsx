@@ -129,14 +129,8 @@ export function RuleDialog({
       setModeHint(null)
       if (rule) {
         setForm(formFromRule(rule))
-        const parsed = parseExpression(rule.expression)
-        // A stored field the builder does not offer (an older rule on a field
-        // the engine never had) would render as a blank select; show the raw
-        // text instead so the operator sees what the server will reject.
-        const offered = parsed?.conditions.every((c) =>
-          REQUEST_FIELDS.some((f) => f.value === c.field),
-        )
-        if (parsed && offered) {
+        const parsed = parseExpression(rule.expression, REQUEST_FIELDS)
+        if (parsed) {
           setEditor('builder')
           setConditions(parsed.conditions)
           setCombinator(parsed.combinator)
@@ -154,7 +148,7 @@ export function RuleDialog({
         })
         setConditions([emptyCondition()])
         setCombinator('and')
-        setEditor('builder')
+        setEditor(presetExpression ? 'raw' : 'builder')
         setRaw(presetExpression ?? '')
       }
     }
@@ -165,6 +159,8 @@ export function RuleDialog({
     [conditions, combinator],
   )
   const expression = editor === 'builder' ? builtExpression : raw.trim()
+  const rawConditions = editor === 'raw' ? parseExpression(raw, REQUEST_FIELDS) : null
+  const builderAvailable = !raw.trim() || rawConditions !== null
 
   /**
    * Built-in seed rules can only be toggled or re-moded from the UI — the
@@ -308,9 +304,13 @@ export function RuleDialog({
                 <button
                   key={mode}
                   type="button"
-                  disabled={isManaged}
+                  disabled={isManaged || (mode === 'builder' && editor === 'raw' && !builderAvailable)}
                   onClick={() => {
                     if (mode === 'raw' && editor === 'builder') setRaw(builtExpression)
+                    if (mode === 'builder' && editor === 'raw') {
+                      setConditions(rawConditions?.conditions ?? [emptyCondition()])
+                      setCombinator(rawConditions?.combinator ?? 'and')
+                    }
                     setEditor(mode)
                   }}
                   className={cn(

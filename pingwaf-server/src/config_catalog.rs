@@ -147,9 +147,8 @@ pub static SITE_TABLES: &[TableSpec] = &[
     },
     // Certificate usage grants (certificate sharing). No `id` column: the
     // composite key `(site_id, certificate_id)` is the identity, like
-    // `ip_group_sites`. `certificate_id` is deliberately **not** validated
-    // as a cross-site reference at restore time — restoring one site must
-    // not fail because the grant points at another site's certificate.
+    // `ip_group_sites`. Restore validates cross-site usage against the final
+    // grants and any certificates outside the scope that remain in place.
     TableSpec {
         name: "site_certificate_links",
         scopes: SD,

@@ -1269,6 +1269,8 @@ pub struct SslConfig {
     pub cert_pem: String,
     pub key_pem: String,
     pub acme_enabled: bool,
+    #[serde(default)]
+    pub acme_fallback: bool,
     pub acme_email: String,
     pub acme_challenge_type: String,
     pub acme_dns_provider: String,
@@ -3753,6 +3755,7 @@ impl RuleCache {
             cert_pem: s.cert_pem.clone(),
             key_pem: s.key_pem.clone(),
             acme_enabled: s.acme_enabled && challenge.is_some(),
+            acme_fallback: s.acme_fallback,
             acme_email: s.acme_email.clone(),
             acme_challenge_type: challenge.map(|v| format!("{v:?}")).unwrap_or_default(),
             acme_dns_provider: s.acme_dns_provider.clone(),

@@ -212,6 +212,9 @@ impl From<DbErr> for ApiError {
     fn from(err: DbErr) -> Self {
         if let Some(db) = database_error(&err)
         {
+            if matches!(db.constraint(), Some("fk_site_ssl_selected_certificate" | "fk_site_certificate_grant")) {
+                return Self::Conflict("Certificate selections or usage grants changed. Reload certificate usage and retry.".into());
+            }
             let message = match db.constraint() {
                 Some("panel_override_scope") => Some("address override requires a site and port assigned to this node"),
                 Some("panel_shared_addresses") => Some("sites sharing this port on the node require identical bind addresses"),

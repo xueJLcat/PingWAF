@@ -2352,8 +2352,8 @@ function ApiProtectionCard({ canWrite }: { canWrite: boolean }) {
   })
 
   const groups = useQuery({
-    queryKey: ipGroupKeys.list(),
-    queryFn: () => ipGroupsApi.list({ page_size: 200 }),
+    queryKey: ipGroupKeys.inventory(),
+    queryFn: () => ipGroupsApi.inventory(),
   })
 
   // Render-phase reseed on new query data (identity changes only when the

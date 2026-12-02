@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -20,7 +20,8 @@ import { Badge } from '@/components/ui/Badge'
 import { Dialog } from '@/components/ui/Dialog'
 import { Tabs } from '@/components/ui/Tabs'
 import { Textarea } from '@/components/ui/Textarea'
-import { Table, type Column } from '@/components/ui/Table'
+import { Table, type Column, type TableSort } from '@/components/ui/Table'
+import { Pagination } from '@/components/ui/Pagination'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { SkeletonRows } from '@/components/ui/Skeleton'
@@ -100,11 +101,15 @@ function formFromRule(rule: IpRule): FormState {
 
 /** The IP rule module of the site's access-control tab. */
 export function IpRulesPanel() {
+  const { siteId = '' } = useParams<{ siteId: string }>()
+  return <SiteIpRules key={siteId} siteId={siteId} />
+}
+
+function SiteIpRules({ siteId }: { siteId: string }) {
   const { t } = useTranslation()
   const toast = useToast()
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
-  const { siteId = '' } = useParams<{ siteId: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
 
   const [dialogOpen, setDialogOpen] = useState(false)
@@ -138,27 +143,25 @@ export function IpRulesPanel() {
     }
   }
 
+  const [page, setPage] = useState(1)
+  const [sort, setSort] = useState<TableSort | null>(null)
+  const listParams = { page, page_size: 50, sort: sort ? (sort.dir === 'desc' ? '-' : '') + sort.key : '-created_at' }
   const rulesQuery = useQuery({
-    queryKey: ipRuleKeys.list(siteId),
-    queryFn: () => ipRulesApi.list(siteId),
+    queryKey: ipRuleKeys.list(siteId, listParams),
+    queryFn: () => ipRulesApi.list(siteId, listParams),
     enabled: Boolean(siteId),
-    select: (page) => page.items,
   })
+  const lastPage = rulesQuery.data && Math.max(1, Math.ceil(rulesQuery.data.total / listParams.page_size))
+  if (lastPage && page > lastPage) setPage(lastPage)
 
   const groupsQuery = useQuery({
-    queryKey: ipGroupKeys.list({ enabled: true }),
-    queryFn: () => ipGroupsApi.list({ enabled: true }),
+    queryKey: ipGroupKeys.inventory({ enabled: true }),
+    queryFn: () => ipGroupsApi.inventory({ enabled: true }),
     select: (page) => page.items,
   })
   const groups = groupsQuery.data ?? []
 
-  const rules = useMemo(
-    () =>
-      [...(rulesQuery.data ?? [])].sort(
-        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
-      ),
-    [rulesQuery.data],
-  )
+  const rules = rulesQuery.data?.items ?? []
 
   const openCreate = (mode: RuleMode = 'group') => {
     setEditing(null)
@@ -417,13 +420,13 @@ export function IpRulesPanel() {
     },
   ]
 
-  const blockedCount = rules.filter((r) => r.action === 'block' && r.enabled).length
-  const groupedCount = rules.filter((r) => r.group_id).length
-
   const groupOptions = groups.map((g) => ({
     value: g.id,
     label: `${g.name} (${g.ip_ranges.length})`,
   }))
+  if (editing?.group_id && !groupOptions.some(g => g.value === editing.group_id)) {
+    groupOptions.push({ value: editing.group_id, label: editing.group_name ?? editing.group_id })
+  }
 
   const parsedManual = parseIpList(form.ranges)
 
@@ -456,10 +459,10 @@ export function IpRulesPanel() {
           </span>
           <div className="min-w-0 flex-1">
             <p className="text-sm font-medium text-fg-strong">
-              {t('pages.ipRules.summary', { total: rules.length, blocked: blockedCount })}
+              {t('pages.ipRules.summary', { total: rulesQuery.data?.total, blocked: rulesQuery.data?.blocked })}
             </p>
             <p className="text-xs text-fg-subtle">
-              {t('pages.ipRules.summaryHint', { grouped: groupedCount })}
+              {t('pages.ipRules.summaryHint', { grouped: rulesQuery.data?.grouped })}
             </p>
           </div>
         </div>
@@ -501,6 +504,7 @@ export function IpRulesPanel() {
               <Table
                 columns={columns}
                 data={rules}
+                serverSort={{ value: sort, onChange: next => { setSort(next); setPage(1) } }}
                 rowKey={(r) => r.id}
                 dense
                 onRowClick={
@@ -514,6 +518,8 @@ export function IpRulesPanel() {
                 }
               />
             )}
+            {rulesQuery.data && rulesQuery.data.total > listParams.page_size &&
+              <Pagination page={page} pageSize={listParams.page_size} total={rulesQuery.data.total} onChange={setPage} />}
           </CardBody>
         </Card>
         </>
@@ -557,6 +563,8 @@ export function IpRulesPanel() {
 
         {tab === 'single' ? (
           <div className="flex flex-col gap-4">
+            {form.mode === 'group' && groupsQuery.isError &&
+              <ErrorState error={groupsQuery.error} onRetry={() => groupsQuery.refetch()} retrying={groupsQuery.isFetching} />}
             <Tabs
               variant="pill"
               value={form.mode}

@@ -51,6 +51,8 @@ struct AcmeCertificate {
     acme: String,
     acme_certificate_id: Option<String>,
     #[serde(default)]
+    acme_fallback: bool,
+    #[serde(default)]
     domains: String,
     #[serde(default)]
     tls_cert: String,
@@ -123,7 +125,7 @@ async fn sync_once(
         let Some(site_id) = site_id_from_key(name) else {
             continue;
         };
-        if cert.acme.trim().is_empty() || cert.domains.trim().is_empty()
+        if cert.acme_fallback || cert.acme.trim().is_empty() || cert.domains.trim().is_empty()
             || cert.tls_cert.trim().is_empty()
             || cert.tls_key.trim().is_empty()
         {
@@ -278,6 +280,14 @@ pub(crate) async fn import_certificate(
         && row.key_pem.as_deref() == Some(key_pem)
     {
         return Ok(ImportOutcome::Unchanged);
+    }
+    // Older issuers and state files have no fallback flag. A PEM pair the
+    // control plane supplied for handshakes cannot complete a pending order.
+    if posture_row.as_ref().is_some_and(|posture| {
+        posture.cert_pem.as_deref() == Some(cert_pem)
+            && posture.key_pem.as_deref() == Some(key_pem)
+    }) {
+        return Ok(ImportOutcome::Skipped("serving an existing fallback certificate"));
     }
 
     let hostnames = names;

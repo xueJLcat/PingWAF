@@ -1883,6 +1883,7 @@ fn acme_certificate_conf(
         domains: Some(domains.clone()),
         acme: Some(format!("http://{}", ssl.acme_email)),
         acme_certificate_id: (!ssl.certificate_id.is_empty()).then(|| ssl.certificate_id.clone()),
+        acme_fallback: ssl.acme_fallback.then_some(true),
         ..Default::default()
     };
     if ssl.acme_challenge_type == "AcmeHttp01" {
@@ -1997,9 +1998,13 @@ fn reusable_acme_pair<'a>(
     use std::collections::BTreeSet;
 
     let account = current.get("acme")?.as_str()?;
+    let fallback = current.get("acme_fallback").and_then(|v| v.as_bool()) == Some(true);
     if account.is_empty() || previous.get("acme")?.as_str()? != account
         || current.get("acme_certificate_id") != previous.get("acme_certificate_id")
-        || ["tls_cert", "tls_key"].into_iter().any(|k| current.get(k).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty()))
+        || previous.get("acme_fallback").and_then(|v| v.as_bool()) == Some(true)
+        || (fallback && current.get("tls_cert") == previous.get("tls_cert"))
+        || (!fallback
+            && ["tls_cert", "tls_key"].into_iter().any(|k| current.get(k).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty())))
     {
         return None;
     }
@@ -2051,6 +2056,7 @@ fn merge_config_state(new_toml: &str, prev_toml: &str) -> String {
                     && let Some(table) = cert.as_table_mut() {
                     table.insert("tls_cert".into(), pem.into());
                     table.insert("tls_key".into(), key.into());
+                    table.remove("acme_fallback");
                 }
             }
         }
@@ -5513,6 +5519,7 @@ mod tests {
             cert_pem: String::new(),
             key_pem: String::new(),
             acme_enabled: true,
+            acme_fallback: false,
             acme_email: "admin@example.com".to_string(),
             acme_challenge_type: "AcmeHttp01".to_string(),
             acme_dns_provider: String::new(),
@@ -5558,6 +5565,7 @@ mod tests {
         ssl.cert_pem = "LEAF".to_string();
         ssl.key_pem = "LEAFKEY".to_string();
         ssl.acme_enabled = true;
+        ssl.acme_fallback = true;
         site.ssl_config = Some(ssl);
 
         let config = cached_rules_to_pingap_config(
@@ -5571,6 +5579,7 @@ mod tests {
             .get("site1_cert")
             .expect("the fallback leaf is served while the order runs");
         assert_eq!(cert.domains.as_deref(), Some("sub.example.com"));
+        assert_eq!(cert.acme_fallback, Some(true));
         assert_eq!(
             cert.tls_cert.as_deref(),
             Some("LEAF"),
@@ -5854,6 +5863,7 @@ tls_key = \"NEWKEY\"
         let mismatched_key = pingap_certificate::rcgen::KeyPair::generate().unwrap().serialize_pem();
         for (current, old) in [
             (new_toml.replace("row1", "row2"), prev_toml.clone()),
+            (new_toml.to_owned(), prev_toml.replace("[certificates.c1]", "[certificates.c1]\nacme_fallback = true")),
             (new_toml.replace("example.test", "changed.test"), prev_toml.clone()),
             (new_toml.to_owned(), prev_toml.replace(&key, &mismatched_key)),
             (new_toml.replace("example.test", "changed.test"), prev_toml.replace("example.test", "changed.test")),
@@ -5861,6 +5871,14 @@ tls_key = \"NEWKEY\"
             let merged = merge_config_state(&current, &old).parse::<toml::Table>().unwrap();
             assert!(merged["certificates"]["c1"].get("tls_cert").is_none());
         }
+        let pending = new_toml.replace("[certificates.c1]",
+            "[certificates.c1]\nacme_fallback = true\ntls_cert = 'standby'\ntls_key = 'key'");
+        let restored = merge_config_state(&pending, &prev_toml).parse::<toml::Table>().unwrap();
+        assert_eq!(restored["certificates"]["c1"]["tls_cert"].as_str(), Some(pem.as_str()));
+        assert!(restored["certificates"]["c1"].get("acme_fallback").is_none());
+        let same_pair = prev_toml.replace("[certificates.c1]", "[certificates.c1]\nacme_fallback = true");
+        let retained = merge_config_state(&same_pair, &prev_toml).parse::<toml::Table>().unwrap();
+        assert_eq!(retained["certificates"]["c1"]["acme_fallback"].as_bool(), Some(true));
         let merged = merge_config_state(new_toml, &prev_toml)
             .parse::<toml::Table>()
             .expect("merged config must parse");

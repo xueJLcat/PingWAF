@@ -1,5 +1,6 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
+import type { TFunction } from 'i18next'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowCounterClockwise,
@@ -29,6 +30,8 @@ import { ApiError } from '@/api/client'
 import {
   configVersionsApi,
   configVersionKeys,
+  diffVersions,
+  versionTables,
   type ConfigVersionDetail,
   type ConfigVersionSummary,
 } from '@/api/configVersions'
@@ -61,117 +64,10 @@ function SnapshotAction({ label, icon, onClick, loading, danger }: {
   )
 }
 
-/* ── Snapshot diffing ───────────────────────────────────────────────── */
-
-/** One snapshot row — the serialized model, field names as stored. */
-type SnapshotRow = Record<string, unknown>
-type SnapshotTableValue = SnapshotRow[] | SnapshotRow | null
-
-function normaliseTables(
-  tables: Record<string, SnapshotTableValue>,
-): Record<string, SnapshotRow[]> {
-  return Object.fromEntries(
-    Object.entries(tables).map(([name, value]) => [
-      name,
-      Array.isArray(value) ? value : value ? [value] : [],
-    ]),
-  )
-}
-
-/** Columns that can identify a row across two snapshots, best first. */
-const IDENTITY_KEYS = [
-  'id',
-  'uuid',
-  'status_code',
-  'domain',
-  'name',
-  'key',
-  'group_id',
-] as const
-
-function rowIdentity(row: SnapshotRow): string | null {
-  for (const key of IDENTITY_KEYS) {
-    const value = row[key]
-    if (typeof value === 'string' || typeof value === 'number') {
-      return `${key}=${value}`
-    }
-  }
-  return null
-}
-
-/**
- * Canonical form of a row for comparison: top-level keys sorted, so a
- * reordered serialization does not read as a change. Nested values keep the
- * order the server serialized them in, which is stable across snapshots
- * because it follows the model definition.
- */
-function canonical(row: SnapshotRow): string {
-  const keys = Object.keys(row).sort()
-  return JSON.stringify(keys.map((key) => [key, row[key]]))
-}
-
-interface TableDiff {
-  table: string
-  added: SnapshotRow[]
-  removed: SnapshotRow[]
-  changed: number
-}
-
-/**
- * Compares two snapshots table by table.
- *
- * Rows are matched on the first identity column they carry; a row whose
- * identity is absent (or duplicated) is counted as added or removed rather
- * than guessed at. A matched row whose content differs counts as changed.
- */
-function diffSnapshots(
-  previous: Record<string, SnapshotTableValue>,
-  current: Record<string, SnapshotTableValue>,
-): TableDiff[] {
-  const beforeTables = normaliseTables(previous)
-  const afterTables = normaliseTables(current)
-  const tables = [...new Set([...Object.keys(beforeTables), ...Object.keys(afterTables)])].sort()
-  const diffs: TableDiff[] = []
-
-  for (const table of tables) {
-    const before = beforeTables[table] ?? []
-    const after = afterTables[table] ?? []
-
-    const known = new Map<string, SnapshotRow>()
-    const anonymous: SnapshotRow[] = []
-    for (const row of before) {
-      const identity = rowIdentity(row)
-      if (identity === null || known.has(identity)) {
-        anonymous.push(row)
-      } else {
-        known.set(identity, row)
-      }
-    }
-
-    const added: SnapshotRow[] = []
-    let changed = 0
-    for (const row of after) {
-      const identity = rowIdentity(row)
-      if (identity === null) {
-        added.push(row)
-        continue
-      }
-      const match = known.get(identity)
-      if (!match) {
-        added.push(row)
-        continue
-      }
-      known.delete(identity)
-      if (canonical(match) !== canonical(row)) changed += 1
-    }
-
-    const removed = [...anonymous, ...known.values()]
-    if (added.length > 0 || removed.length > 0 || changed > 0) {
-      diffs.push({ table, added, removed, changed })
-    }
-  }
-
-  return diffs
+function scopeLabel(row: ConfigVersionSummary | null, t: TFunction): string {
+  if (!row) return '—'
+  if (row.scope === 'site') return row.site_domain ?? row.site_id ?? '—'
+  return t(row.scope === DEPLOYMENT_SCOPE ? 'pages.configVersions.deploymentScope' : 'pages.configVersions.globalScope')
 }
 
 const SOURCE_TONES: Record<string, BadgeTone> = {
@@ -185,29 +81,37 @@ const SOURCE_TONES: Record<string, BadgeTone> = {
 /* ── Detail dialog ──────────────────────────────────────────────────── */
 
 function VersionDetailDialog({
-  versionId,
-  previousId,
+  version,
   onClose,
   onRollback,
 }: {
-  versionId: number
-  /** The next-older version of the same scope, when the list has one. */
-  previousId: number | null
+  version: ConfigVersionSummary
   onClose: () => void
   onRollback: (version: ConfigVersionDetail) => void
 }) {
   const { t } = useTranslation()
 
   const canWrite = useCanWrite()
+  const versionId = version.id
   const detail = useQuery({
     queryKey: configVersionKeys.detail(versionId),
     queryFn: () => configVersionsApi.get(versionId),
   })
 
+  const predecessor = useQuery({
+    queryKey: configVersionKeys.previous(versionId),
+    queryFn: async () => {
+      const scope = version.scope === 'site' ? version.site_id : version.scope
+      if (!scope) throw new Error(t('pages.configVersions.diffUnavailable'))
+      const rows = await configVersionsApi.list(scope, 1, 0, versionId)
+      return rows[0]?.id ?? null
+    },
+  })
+  const previousId = predecessor.data
   const previous = useQuery({
     queryKey: configVersionKeys.detail(previousId ?? -1),
     queryFn: () => configVersionsApi.get(previousId as number),
-    enabled: previousId !== null,
+    enabled: previousId != null,
   })
 
   const data = detail.data
@@ -217,15 +121,12 @@ function VersionDetailDialog({
     // snapshot is "added", which is noise. The dialog then shows the row
     // counts only.
     if (!previous.data) return null
-    return diffSnapshots(
-      previous.data.snapshot.tables ?? {},
-      data.snapshot.tables ?? {},
-    )
+    return diffVersions(previous.data.snapshot, data.snapshot)
   }, [data, previous.data])
 
   const counts = useMemo(() => {
     if (!data) return []
-    return Object.entries(normaliseTables(data.snapshot.tables ?? {}))
+    return Object.entries(versionTables(data.snapshot))
       .filter(([, rows]) => rows.length > 0)
       .sort(([a], [b]) => a.localeCompare(b))
   }, [data])
@@ -266,11 +167,7 @@ function VersionDetailDialog({
               },
               {
                 label: t('pages.configVersions.scope'),
-                value:
-                  data.site_domain ??
-                  (data.scope === DEPLOYMENT_SCOPE
-                    ? t('pages.configVersions.deploymentScope')
-                    : t('pages.configVersions.globalScope')),
+                value: scopeLabel(version, t),
               },
               {
                 label: t('pages.configVersions.source'),
@@ -299,7 +196,11 @@ function VersionDetailDialog({
             <h3 className="text-sm font-medium text-fg">
               {t('pages.configVersions.diffTitle')}
             </h3>
-            {previousId === null ? (
+            {predecessor.isPending ? (
+              <SkeletonRows rows={2} columns={1} />
+            ) : predecessor.isError ? (
+              <ErrorState variant="inline" error={predecessor.error} onRetry={() => predecessor.refetch()} />
+            ) : previousId === null ? (
               <p className="text-xs text-fg-subtle">
                 {t('pages.configVersions.diffNoPredecessor')}
               </p>
@@ -324,10 +225,10 @@ function VersionDetailDialog({
                       <span className="pw-mono text-xs text-fg">
                         {diff.table}
                       </span>
-                      {diff.added.length > 0 && (
+                      {diff.added > 0 && (
                         <Badge tone="success" size="sm">
                           {t('pages.configVersions.diffAdded', {
-                            count: diff.added.length,
+                            count: diff.added,
                           })}
                         </Badge>
                       )}
@@ -338,10 +239,10 @@ function VersionDetailDialog({
                           })}
                         </Badge>
                       )}
-                      {diff.removed.length > 0 && (
+                      {diff.removed > 0 && (
                         <Badge tone="danger" size="sm">
                           {t('pages.configVersions.diffRemoved', {
-                            count: diff.removed.length,
+                            count: diff.removed,
                           })}
                         </Badge>
                       )}
@@ -455,24 +356,6 @@ export function ConfigVersionsPage() {
     },
   })
 
-  /**
-   * The version recorded immediately before `row` inside the same scope —
-   * what the detail dialog diffs against. The API returns the list newest
-   * first, so it is the next entry with the same `site_id`.
-   */
-  const previousOf = (row: ConfigVersionSummary): number | null => {
-    const index = rows.findIndex((item) => item.id === row.id)
-    for (let cursor = index + 1; cursor < rows.length; cursor += 1) {
-      if (
-        rows[cursor].site_id === row.site_id &&
-        rows[cursor].scope === row.scope
-      ) {
-        return rows[cursor].id
-      }
-    }
-    return null
-  }
-
   const columns = useMemo<Column<ConfigVersionSummary>[]>(
     () => [
       {
@@ -487,18 +370,11 @@ export function ConfigVersionsPage() {
       {
         key: 'scope',
         header: t('pages.configVersions.scope'),
-        accessor: (row) => row.site_domain ?? '',
+        accessor: (row) => scopeLabel(row, t),
         sortable: true,
-        cell: (row) =>
-          row.site_domain ? (
-            <span className="pw-mono text-sm">{row.site_domain}</span>
-          ) : (
-            <Badge tone="brand" size="sm">
-              {row.scope === DEPLOYMENT_SCOPE
-                ? t('pages.configVersions.deploymentScope')
-                : t('pages.configVersions.globalScope')}
-            </Badge>
-          ),
+        cell: (row) => row.scope === 'site'
+          ? <span className="pw-mono text-sm">{scopeLabel(row, t)}</span>
+          : <Badge tone="brand" size="sm">{scopeLabel(row, t)}</Badge>,
       },
       {
         key: 'source',
@@ -630,8 +506,7 @@ export function ConfigVersionsPage() {
 
       {detail && (
         <VersionDetailDialog
-          versionId={detail.id}
-          previousId={previousOf(detail)}
+          version={detail}
           onClose={() => setDetail(null)}
           onRollback={(version) => {
             setDetail(null)
@@ -655,11 +530,7 @@ export function ConfigVersionsPage() {
           id: pending?.id ?? '',
         })}
         description={t('pages.configVersions.rollbackConfirmDescription', {
-          scope:
-            pending?.site_domain ??
-            (pending?.scope === DEPLOYMENT_SCOPE
-              ? t('pages.configVersions.deploymentScope')
-              : t('pages.configVersions.globalScope')),
+          scope: scopeLabel(pending, t),
           time: formatDateTime(pending?.created_at),
         })}
         confirmLabel={t('pages.configVersions.rollback')}
@@ -673,8 +544,7 @@ export function ConfigVersionsPage() {
         loading={remove.isPending}
         title={t('pages.configVersions.deleteTitle', { id: deleteTarget?.id })}
         description={t('pages.configVersions.deleteDescription', {
-          scope: deleteTarget?.site_domain ?? deleteTarget?.site_id ?? t(deleteTarget?.scope === DEPLOYMENT_SCOPE
-            ? 'pages.configVersions.deploymentScope' : 'pages.configVersions.globalScope'),
+          scope: scopeLabel(deleteTarget, t),
           time: formatDateTime(deleteTarget?.created_at),
         })}
         confirmLabel={t('pages.configVersions.deleteSnapshot')}

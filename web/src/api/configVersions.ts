@@ -15,7 +15,7 @@ export interface ConfigVersionSummary {
 }
 
 /** A full version, including the restorable snapshot document. */
-export interface ConfigVersionDetail extends ConfigVersionSummary {
+export interface ConfigVersionDetail extends Omit<ConfigVersionSummary, 'site_domain'> {
   snapshot: {
     schema: number
     scope?: 'site' | 'global' | 'deployment'
@@ -26,6 +26,65 @@ export interface ConfigVersionDetail extends ConfigVersionSummary {
       Record<string, unknown>[] | Record<string, unknown> | null
     >
   }
+}
+
+type Snapshot = ConfigVersionDetail['snapshot']
+type SnapshotRow = Record<string, unknown>
+
+export function versionTables(snapshot: Snapshot): Record<string, SnapshotRow[]> {
+  const tables = Object.fromEntries(Object.entries(snapshot.tables ?? {}).map(([name, value]) =>
+    [name, Array.isArray(value) ? value : value ? [value] : []],
+  ))
+  // Schema 1 stored the site row outside the table catalogue.
+  if ((snapshot.schema ?? 1) === 1 && snapshot.site && !('sites' in tables)) {
+    tables.sites = [snapshot.site]
+  }
+  return tables
+}
+
+/** The catalogue's primary keys other than the ordinary single "id". */
+const versionKeys: Record<string, string[]> = {
+  instance_settings: ['key'],
+  ip_group_sites: ['site_id', 'ip_group_id'],
+  site_certificate_links: ['site_id', 'certificate_id'],
+  page_integrity_versions: ['rule_id', 'version'],
+}
+
+function canonical(row: SnapshotRow) {
+  return JSON.stringify(row, (_key, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+      : value,
+  )
+}
+
+function indexedRows(table: string, rows: SnapshotRow[]) {
+  const keys = versionKeys[table] ?? ['id']
+  return new Map(rows.map(row => {
+    const content = canonical(row)
+    const identity = keys.every(key => row[key] != null)
+      ? JSON.stringify(keys.map(key => row[key]))
+      : content
+    return [identity, content]
+  }))
+}
+
+export function diffVersions(previous: Snapshot, current: Snapshot) {
+  const before = versionTables(previous)
+  const after = versionTables(current)
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])].sort().flatMap(table => {
+    const oldRows = indexedRows(table, before[table] ?? [])
+    const newRows = indexedRows(table, after[table] ?? [])
+    let added = 0
+    let changed = 0
+    for (const [key, value] of newRows) {
+      if (!oldRows.has(key)) added++
+      else if (oldRows.get(key) !== value) changed++
+      oldRows.delete(key)
+    }
+    const removed = oldRows.size
+    return added || removed || changed ? [{ table, added, changed, removed }] : []
+  })
 }
 
 export interface PruneResult {
@@ -45,6 +104,7 @@ export const configVersionKeys = {
   list: (siteId?: string) =>
     [...configVersionKeys.all, 'list', siteId ?? 'all'] as const,
   detail: (id: number) => [...configVersionKeys.all, 'detail', id] as const,
+  previous: (id: number) => [...configVersionKeys.all, 'previous', id] as const,
 }
 
 export const configVersionsApi = {

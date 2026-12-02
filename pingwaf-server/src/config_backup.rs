@@ -6,7 +6,7 @@ use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
-    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    ColumnTrait, DbBackend, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -375,6 +375,7 @@ pub async fn create_pre_restore_record_in_transaction(
     scope: VersionScope,
     password: &str,
     actor: Option<&str>,
+    removed_sites: &[Uuid],
 ) -> Result<BackupView, BackupError> {
     let created =
         create_encrypted_backup_with_connection(txn, scope, password).await?;
@@ -396,11 +397,22 @@ pub async fn create_pre_restore_record_in_transaction(
     }
     .insert(txn)
     .await?;
+    if !removed_sites.is_empty() {
+        txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres, "
+            INSERT INTO backup_zip_objects(backup_id,digest,archive)
+            SELECT DISTINCT ON(digest) $1,digest,archive FROM static_releases
+            WHERE site_id=ANY($2::uuid[]) ORDER BY digest,site_id",
+            [row.id.into(),removed_sites.to_vec().into()])).await?;
+        txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres, "
+            INSERT INTO backup_zip_releases(backup_id,site_id,digest,published_at)
+            SELECT $1,site_id,digest,published_at FROM static_releases WHERE site_id=ANY($2::uuid[])",
+            [row.id.into(),removed_sites.to_vec().into()])).await?;
+    }
     Ok(backup_view(row))
 }
 
 pub async fn create_uploaded_backup_record(
-    db: &DatabaseConnection,
+    db: &DatabaseTransaction,
     file_name: &str,
     manifest: Value,
     payload: Vec<u8>,
@@ -457,7 +469,7 @@ pub async fn create_uploaded_backup_record(
         file_name: Set(file_name),
         manifest: Set(manifest),
         payload: Set(payload),
-        checksum: Set(checksum),
+        checksum: Set(checksum.clone()),
         error: Set(String::new()),
         actor: Set(actor.map(str::to_string)),
         created_at: Set(Utc::now()),
@@ -466,6 +478,23 @@ pub async fn create_uploaded_backup_record(
     }
     .insert(db)
     .await?;
+    // A locally re-imported encrypted envelope can inherit the original's
+    // retained releases. Hold the source until both attachment tables are copied.
+    let source = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres, "
+        SELECT b.id FROM config_backups b WHERE b.checksum=$1 AND EXISTS
+          (SELECT FROM backup_zip_objects o WHERE o.backup_id=b.id)
+        ORDER BY b.id LIMIT 1 FOR KEY SHARE OF b", [checksum.into()])).await?;
+    if let Some(source) = source {
+        let id: Uuid = source.try_get("", "id")?;
+        db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres, "
+            INSERT INTO backup_zip_objects(backup_id,digest,archive)
+            SELECT $1,digest,archive FROM backup_zip_objects WHERE backup_id=$2",
+            [row.id.into(),id.into()])).await?;
+        db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres, "
+            INSERT INTO backup_zip_releases(backup_id,site_id,digest,published_at)
+            SELECT $1,site_id,digest,published_at FROM backup_zip_releases WHERE backup_id=$2",
+            [row.id.into(),id.into()])).await?;
+    }
     Ok(backup_view(row))
 }
 
@@ -656,6 +685,66 @@ pub async fn prune_backups(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database"]
+    async fn deployment_version_rollback_preserves_an_absent_sites_zip_postgres() {
+        use sea_orm_migration::MigratorTrait;
+
+        let db = sea_orm::Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let version = crate::config_history::record_version(&db, VersionScope::Deployment, "test", None, "")
+            .await.unwrap().unwrap();
+        let user = Uuid::new_v4();
+        let site = Uuid::new_v4();
+        db.execute_unprepared(&format!("
+            INSERT INTO users(id,email,password_hash,created_at,updated_at)
+            VALUES ('{user}','zip@example.test','unused',now(),now());
+            INSERT INTO sites(id,user_id,name,domain,created_at,updated_at)
+            VALUES ('{site}','{user}','ZIP','retained.test',now(),now());
+            INSERT INTO static_releases(site_id,digest,archive,published_at)
+            SELECT '{site}',encode(sha256(v),'hex'),v,now() FROM (VALUES ('release'::bytea)) AS fixture(v);
+        ")).await.unwrap();
+        crate::config_history::rollback(&db, version, None).await.unwrap();
+        let row = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres, "
+            SELECT r.archive FROM sites s JOIN static_releases r ON r.site_id=s.id WHERE s.id=$1",
+            [site.into()])).await.unwrap().unwrap();
+        assert_eq!(row.try_get::<Vec<u8>>("", "archive").unwrap(), b"release");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database"]
+    async fn reimported_backup_retains_zip_until_its_own_expiry_postgres() {
+        use sea_orm::TransactionTrait;
+        use sea_orm_migration::MigratorTrait;
+
+        let db = sea_orm::Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let original = create_backup_record(&db, VersionScope::Deployment, &Uuid::new_v4().to_string(), None, None)
+            .await.unwrap();
+        let source = load_backup(&db, original.id).await.unwrap();
+        let site = Uuid::new_v4();
+        let txn = db.begin().await.unwrap();
+        txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres, "
+            INSERT INTO backup_zip_objects SELECT $1,encode(sha256(v),'hex'),v
+            FROM (VALUES (convert_to('retention fixture','UTF8'))) AS fixture(v)",
+            [source.id.into()])).await.unwrap();
+        txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres, "
+            INSERT INTO backup_zip_releases SELECT backup_id,$2,digest,now() FROM backup_zip_objects WHERE backup_id=$1",
+            [source.id.into(), site.into()])).await.unwrap();
+        let imported = create_uploaded_backup_record(&txn, &source.file_name, source.manifest, source.payload, None)
+            .await.unwrap();
+        txn.commit().await.unwrap();
+        for (removed, remaining) in [(source.id, 1_i64), (imported.id, 0)] {
+            config_backup::Entity::delete_by_id(removed).exec(&db).await.unwrap();
+            let row = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres, "
+                SELECT (SELECT count(*) FROM backup_zip_objects) AS objects,
+                       (SELECT count(*) FROM backup_zip_releases WHERE backup_id=$1 AND site_id=$2) AS releases",
+                [imported.id.into(), site.into()])).await.unwrap().unwrap();
+            assert_eq!(row.try_get::<i64>("", "objects").unwrap(), remaining);
+            assert_eq!(row.try_get::<i64>("", "releases").unwrap(), remaining);
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires an isolated PostgreSQL database"]

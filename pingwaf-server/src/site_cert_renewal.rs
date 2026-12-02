@@ -152,17 +152,15 @@ pub(crate) async fn issue_if_needed<C: ConnectionTrait>(
     }
 
     // Material the operator uploaded onto the posture row itself is theirs.
-    let has_inline = row
-        .cert_pem
-        .as_deref()
-        .is_some_and(|pem| !pem.trim().is_empty());
-    if has_inline && !site_cert::is_generated(row.issuer.as_deref()) {
+    let inline = row.cert_pem.as_deref().filter(|pem| !pem.trim().is_empty()
+        && row.key_pem.as_deref().is_some_and(|key| !key.trim().is_empty()));
+    if inline.is_some() && !site_cert::is_generated(row.issuer.as_deref()) {
         return Ok(false);
     }
 
     let stored = StoredCert {
         issuer: row.issuer.as_deref(),
-        cert_pem: row.cert_pem.as_deref(),
+        cert_pem: inline,
         expires_at: row.expires_at,
     };
     // Self-signed mode and fallback mode share the same material rule: keep a

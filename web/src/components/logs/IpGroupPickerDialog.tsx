@@ -23,8 +23,8 @@ export function IpGroupPickerDialog({
   const [groupId, setGroupId] = useState('')
 
   const groupsQuery = useQuery({
-    queryKey: ipGroupKeys.list({}),
-    queryFn: () => ipGroupsApi.list({ page_size: 200 }),
+    queryKey: ipGroupKeys.inventory(),
+    queryFn: () => ipGroupsApi.inventory(),
     enabled: open,
   })
   const groups = useMemo(() => groupsQuery.data?.items ?? [], [groupsQuery.data])

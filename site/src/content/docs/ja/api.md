@@ -60,6 +60,6 @@ Webhook 通知は `PINGWAF_WEBHOOK_URL` で設定し、通知ルートからコ�
 
 ## 自動化のレシピ
 
-- **設定をレビュー可能に** — 変更後に `GET /config-versions` でスナップショットを取り、緊急時は `POST /config-versions/{id}/rollback` で戻します。
+- **設定変更の確認** — `GET /config-versions` で記録済みのバージョンの概要を取得し、`GET /config-versions/{id}` でスナップショットを確認します。比較するには同じスコープを指定し、`before_id` で直前のバージョンを検索します。
 - **CI からエッジを登録** — `POST /agents/enroll` がインストールコマンドを返すため、パイプラインがキーを保持する必要はありません。
 - **ログの外部送信** — ブロックされたリクエストは `/logs/security` を照会するか、Elasticsearch への送信を有効にして直接検索します。

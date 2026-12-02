@@ -1,4 +1,5 @@
 import { apiClient } from './client'
+import { readInventory } from './pagination'
 import type {
   CreateIpGroupRequest,
   IpGroup,
@@ -21,6 +22,9 @@ export const ipGroupsApi = {
     apiClient.get<Page<IpGroupResponse>>('/ip-groups', {
       query: { page_size: 50, ...query },
     }),
+
+  inventory: (query: Pick<IpGroupListQuery, 'enabled'> = {}) =>
+    readInventory(page => ipGroupsApi.list({ ...query, page, page_size: 200 })),
 
   create: (data: CreateIpGroupRequest) =>
     apiClient.post<IpGroup>('/ip-groups', data),
@@ -48,6 +52,7 @@ export const ipGroupsApi = {
 
 export const ipGroupKeys = {
   all: ['ip-groups'] as const,
+  inventory: (query: Pick<IpGroupListQuery, 'enabled'> = {}) => ['ip-groups', 'inventory', query] as const,
   list: (query?: IpGroupListQuery) =>
     ['ip-groups', 'list', query ?? {}] as const,
   detail: (id: string) => ['ip-groups', id] as const,

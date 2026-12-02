@@ -7,8 +7,8 @@ use axum::routing::get;
 use axum::Json;
 use axum::Router;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, EntityTrait, FromQueryResult, IsolationLevel,
+    AccessMode, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -66,6 +66,22 @@ pub struct ListQuery {
     #[serde(flatten)]
     pub pagination: Pagination,
     pub enabled: Option<bool>,
+    pub sort: Option<String>,
+}
+
+#[derive(FromQueryResult)]
+struct RuleCounts {
+    total: i64,
+    blocked: i64,
+    grouped: i64,
+}
+
+#[derive(Serialize)]
+struct RulePage {
+    #[serde(flatten)]
+    page: Page<IpRuleResponse>,
+    blocked: i64,
+    grouped: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,6 +241,7 @@ fn mode_conflict(group_id: &Option<String>, ip_ranges: &[String]) -> bool {
 /// range list — exactly one of the two. Returns the validated pair.
 async fn resolve_create_mode(
     db: &impl sea_orm::ConnectionTrait,
+    current: &AuthUser,
     group_id: &Option<String>,
     ip_ranges: &[String],
 ) -> Result<(Option<Uuid>, Vec<String>), ApiError> {
@@ -237,7 +254,7 @@ async fn resolve_create_mode(
     match raw {
         Some(raw) => {
             let gid = parse_uuid(raw, "IP group id")?;
-            ensure_group_exists(db, gid).await?;
+            ensure_group_visible(db, current, gid).await?;
             Ok((Some(gid), Vec::new()))
         },
         None => {
@@ -247,11 +264,13 @@ async fn resolve_create_mode(
     }
 }
 
-async fn ensure_group_exists(
+async fn ensure_group_visible(
     db: &impl sea_orm::ConnectionTrait,
+    current: &AuthUser,
     group_id: Uuid,
 ) -> Result<(), ApiError> {
     ip_groups::Entity::find_by_id(group_id)
+        .filter(super::ip_groups::visible_group_condition(current))
         .one(db)
         .await?
         .map(|_| ())
@@ -262,7 +281,8 @@ async fn ensure_group_exists(
 
 /// Group names for the rules of one page, keyed by group id.
 async fn group_names(
-    db: &DatabaseConnection,
+    db: &impl sea_orm::ConnectionTrait,
+    current: &AuthUser,
     rules: &[ip_access_rules::Model],
 ) -> Result<std::collections::HashMap<Uuid, String>, sea_orm::DbErr> {
     let ids: Vec<Uuid> = rules.iter().filter_map(|r| r.group_id).collect();
@@ -270,6 +290,7 @@ async fn group_names(
         return Ok(std::collections::HashMap::new());
     }
     let rows = ip_groups::Entity::find()
+        .filter(super::ip_groups::visible_group_condition(current))
         .filter(ip_groups::Column::Id.is_in(ids))
         .all(db)
         .await?;
@@ -294,9 +315,10 @@ async fn list(
     current: AuthUser,
     Path(site_id): Path<String>,
     Query(query): Query<ListQuery>,
-) -> Result<Json<Page<IpRuleResponse>>, ApiError> {
+) -> Result<Json<RulePage>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
-    load_site_read(&state.db, id, &current).await?;
+    let tx = state.db.begin_with_config(Some(IsolationLevel::RepeatableRead), Some(AccessMode::ReadOnly)).await?;
+    load_site_read(&tx, id, &current).await?;
     let pagination = query.pagination.normalise();
 
     let mut condition =
@@ -305,18 +327,39 @@ async fn list(
         condition = condition.add(ip_access_rules::Column::Enabled.eq(enabled));
     }
 
-    let paginator = ip_access_rules::Entity::find()
-        .filter(condition)
-        .order_by_asc(ip_access_rules::Column::Priority)
-        .order_by_asc(ip_access_rules::Column::Name)
-        .paginate(&state.db, pagination.limit());
-
-    let total = paginator.num_items().await?;
+    use sea_orm::sea_query::Expr;
+    use ip_access_rules::Column;
+    let filtered = ip_access_rules::Entity::find().filter(condition);
+    let counts = filtered.clone().select_only()
+        .column_as(Expr::cust("COUNT(*)"), "total")
+        .column_as(Expr::cust("COUNT(*) FILTER (WHERE enabled AND action = 'block')"), "blocked")
+        .column_as(Expr::cust("COUNT(group_id)"), "grouped")
+        .into_model::<RuleCounts>().one(&tx).await?
+        .ok_or_else(|| ApiError::Internal("missing IP rule counts".into()))?;
+    let ordered = match query.sort.as_deref() {
+        None => filtered.order_by_asc(Column::Priority).order_by_asc(Column::Name),
+        Some(sort) => {
+            let column = match sort.strip_prefix('-').unwrap_or(sort) {
+                "name" => Column::Name,
+                "created_at" => Column::CreatedAt,
+                "priority" => Column::Priority,
+                "enabled" => Column::Enabled,
+                _ => return Err(ApiError::BadRequest("unknown IP rule sort field".into())),
+            };
+            if sort.starts_with('-') { filtered.order_by_desc(column) } else { filtered.order_by_asc(column) }
+        },
+    };
+    let paginator = ordered.order_by_asc(Column::Id).paginate(&tx, pagination.limit());
     let rows = paginator.fetch_page(pagination.index()).await?;
-    let names = group_names(&state.db, &rows).await?;
+    let names = group_names(&tx, &current, &rows).await?;
+    tx.commit().await?;
     let items: Vec<IpRuleResponse> =
         rows.into_iter().map(|r| to_response(r, &names)).collect();
-    Ok(Json(Page::new(items, total, pagination)))
+    Ok(Json(RulePage {
+        page: Page::new(items, counts.total as u64, pagination),
+        blocked: counts.blocked,
+        grouped: counts.grouped,
+    }))
 }
 
 /// `POST /api/v1/sites/{site_id}/ip-rules`
@@ -336,7 +379,7 @@ async fn create(
             payload.match_type.as_deref(),
         )?;
     let (group_id, ip_ranges) =
-        resolve_create_mode(&tx, &payload.group_id, &payload.ip_ranges)
+        resolve_create_mode(&tx, &current, &payload.group_id, &payload.ip_ranges)
             .await?;
 
     // Capability gate: any non-empty scope needs an agent that understands
@@ -366,7 +409,7 @@ async fn create(
     tracing::info!(site_id = %id, rule_id = %model.id, "IP access rule created");
     finish_site_change(&state, tx, id, &current.email).await?;
 
-    let names = group_names(&state.db, std::slice::from_ref(&model)).await?;
+    let names = group_names(&state.db, &current, std::slice::from_ref(&model)).await?;
     Ok((StatusCode::CREATED, Json(to_response(model, &names))).into_response())
 }
 
@@ -385,6 +428,7 @@ async fn update(
     let row = find(&tx, id, target).await?;
     let stored_path = row.path.clone();
     let stored_match_type = row.match_type.clone();
+    let stored_group = row.group_id;
     let mut active: ip_access_rules::ActiveModel = row.into();
 
     if let Some(name) = non_empty(&payload.name) {
@@ -413,7 +457,9 @@ async fn update(
         .filter(|v| !v.is_empty())
     {
         let gid = parse_uuid(raw, "IP group id")?;
-        ensure_group_exists(&tx, gid).await?;
+        if stored_group != Some(gid) {
+            ensure_group_visible(&tx, &current, gid).await?;
+        }
         active.group_id = Set(Some(gid));
         active.ip_ranges = Set(Vec::new());
     } else if let Some(ranges) = payload.ip_ranges {
@@ -470,7 +516,7 @@ async fn update(
     tracing::info!(site_id = %id, rule_id = %target, "IP access rule updated");
     finish_site_change(&state, tx, id, &current.email).await?;
 
-    let names = group_names(&state.db, std::slice::from_ref(&updated)).await?;
+    let names = group_names(&state.db, &current, std::slice::from_ref(&updated)).await?;
     Ok(Json(to_response(updated, &names)))
 }
 
@@ -564,6 +610,53 @@ async fn find(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PostgreSQL database"]
+    async fn ip_rule_pages_and_visible_groups_postgres() {
+        use sea_orm::{ConnectionTrait, Database};
+        use sea_orm_migration::MigratorTrait;
+        let db = Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let [owner, site, global, local] = std::array::from_fn(|_| Uuid::new_v4());
+        db.execute_unprepared(&format!(
+            "INSERT INTO users(id,email,password_hash,created_at,updated_at)
+               VALUES ('{owner}','ip-page@example.test','unused',now(),now());
+             INSERT INTO sites(id,user_id,name,domain,created_at,updated_at)
+               VALUES ('{site}','{owner}','IP page','page.example.test',now(),now());
+             INSERT INTO ip_groups(id,name,ip_ranges,action,is_global,created_at,updated_at)
+               VALUES ('{global}','public',ARRAY['192.0.2.1'],'block',true,now(),now()),
+                      ('{local}','private',ARRAY['192.0.2.2'],'block',false,now(),now());
+             INSERT INTO ip_access_rules(id,site_id,name,ip_ranges,action,group_id,enabled,created_at,updated_at)
+               SELECT gen_random_uuid(),'{site}','same',ARRAY[]::text[],'block','{global}',i <= 100,now(),now()
+                 FROM generate_series(1,201) AS i"
+        )).await.unwrap();
+        let user = AuthUser::new(owner, "ip-page@example.test", "user");
+        let state = State(AppState::new(db, Default::default(), crate::grpc::AgentRegistry::new()));
+        let fetch = |page| {
+            let query = serde_json::from_value(serde_json::json!({"page":page,"page_size":200,"sort":"name"})).unwrap();
+            list(state.clone(), user.clone(), Path(site.to_string()), Query(query))
+        };
+        let first = fetch(1).await.unwrap();
+        let second = fetch(2).await.unwrap();
+        assert_eq!((first.page.total, first.blocked, first.grouped), (201, 100, 201));
+        assert_eq!((first.page.items.len(), second.page.items.len()), (200, 1));
+        let last = second.page.items[0].rule.id;
+        assert!(first.page.items.iter().all(|item| item.rule.id < last));
+        assert!(ensure_group_visible(&state.db, &user, global).await.is_ok());
+        assert!(matches!(ensure_group_visible(&state.db, &user, local).await, Err(ApiError::NotFound(_))));
+        state.db.execute_unprepared(&format!(
+            "INSERT INTO ip_group_sites(ip_group_id,site_id,created_at) VALUES ('{local}','{site}',now())"
+        )).await.unwrap();
+        assert!(ensure_group_visible(&state.db, &user, local).await.is_ok());
+        let admin = AuthUser::new(owner, "ip-page@example.test", "admin");
+        let _ = update(state.clone(), admin, Path((site.to_string(), last.to_string())),
+            Json(UpdateRequest { group_id: Some(local.to_string()), enabled: Some(true), ..Default::default() })
+        ).await.unwrap();
+        let next = fetch(2).await.unwrap();
+        assert_eq!(next.page.items[0].rule.group_id, Some(local));
+        assert_eq!(next.blocked, 100 + i64::from(!second.page.items[0].rule.enabled));
+    }
 
     #[test]
     fn group_and_ranges_are_mutually_exclusive() {

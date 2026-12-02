@@ -289,25 +289,23 @@ function parseCondition(part: string): ExpressionCondition | null {
  */
 export function parseExpression(
   expression: string | null | undefined,
+  fields?: ExpressionField[],
 ): ParsedExpression | null {
   const source = (expression ?? '').trim()
   if (!source) return null
 
   const orParts = splitTopLevel(source, 'or')
-  if (orParts.length > 1) {
-    const conditions = orParts.map(parseCondition)
-    if (conditions.every((c): c is ExpressionCondition => c !== null)) {
-      return { conditions, combinator: 'or' }
-    }
-    return null
-  }
-
-  const andParts = splitTopLevel(source, 'and')
-  const conditions = andParts.map(parseCondition)
-  if (conditions.every((c): c is ExpressionCondition => c !== null)) {
-    return { conditions, combinator: 'and' }
-  }
-  return null
+  const combinator = orParts.length > 1 ? 'or' : 'and'
+  const parts = combinator === 'or' ? orParts : splitTopLevel(source, 'and')
+  const conditions = parts.map(parseCondition)
+  if (!conditions.every((c): c is ExpressionCondition => c !== null)) return null
+  if (fields && !conditions.every(condition => {
+    const field = fields.find(option => option.value === condition.field)
+    return field && (condition.operator === 'in' || !field.choices || field.choices.includes(condition.value))
+  })) return null
+  // The visual editor supports a flat subset. Anything it cannot reproduce
+  // exactly (including mixed operators or grouped terms) stays in raw mode.
+  return buildExpression(conditions, combinator) === source ? { conditions, combinator } : null
 }
 
 /** Human-readable one-liner for tables and confirmations. */
