@@ -1720,9 +1720,8 @@ pub async fn apply_restore(
             JOIN backup_zip_objects o USING (backup_id,digest)
             JOIN sites s ON s.id=r.site_id WHERE r.backup_id=$1
             ON CONFLICT (site_id,digest) DO UPDATE
-            SET archive=EXCLUDED.archive, published_at=EXCLUDED.published_at
-            WHERE (static_releases.archive,static_releases.published_at)
-                  IS DISTINCT FROM (EXCLUDED.archive,EXCLUDED.published_at)", vec![backup_id.into()])).await?;
+            SET archive=EXCLUDED.archive
+            WHERE static_releases.archive IS DISTINCT FROM EXCLUDED.archive", vec![backup_id.into()])).await?;
     }
     for id in policy_nodes {
         let mut policy = crate::listener_policy::read(txn, id).await?;
