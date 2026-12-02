@@ -564,6 +564,14 @@ curl -k -H "Authorization: Bearer $TOKEN" \
 
 详见：[GET /system/nodes](../api.md#get-systemnodes)。
 
+## 静态站点和逐文件发布
+
+`GET /sites` 支持 `site_type=static`、`content_source=zip|directory`、`agent_id=<UUID>|unassigned`。先筛选再分页，节点应用数与端口应用数分别计算。管理员通过 `/static-workspaces` 创建私有草稿，已有托管站点可指定站点 UUID 和历史摘要，新站可以从空内容或已验证的 ZIP 开始。
+
+草稿支持相对路径的文件清单、原始字节读取、文本或二进制写入、目录创建、移动和删除。文件改动需携带草稿修订的 `If-Match`。大文件按每块至多 96 KiB 上传，完成时原子替换。草稿保存后 24 小时到期。预检签发十分钟沙箱票据，发布时提交已预览修订、站点令牌及幂等请求 UUID。出现版本冲突可逐路径比较当前发布与草稿，选定后重新预览。
+
+`POST /static-directory-imports` 绑定节点 UUID、目录标识和树摘要。节点回传成功后，使用作业 ID 创建草稿。从当前目录重扫时需确认来源。托管版本按站点和 ZIP 摘要授权读取。删除前用 `GET /sites/{id}/static-delete-preview` 取得影响清单和确认令牌。携带该令牌删除后，管理员可从 `/static-site-operations/{id}` 查看离线节点重连后的撤回结果。[完整接口和状态码](../api.md#post-static-workspaces)
+
 ## 站点访问入口
 
 管理员可从 `GET /sites/ingress-options` 的 `port_protocols` 读取按端口排序的 `{port, protocol}` 清单。暂停站点、附加入口和默认 80/443 均计入占用。编辑传 `site_id` 排除本站，新建及复制省略它。同协议可按域名共享，跨站混用协议时写入和恢复返回 HTTP 400、`site.ingress_protocol_conflict`。

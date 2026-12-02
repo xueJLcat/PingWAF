@@ -105,6 +105,38 @@ pub fn digest(root: &Path) -> anyhow::Result<String> {
     scan_root(root, None)
 }
 
+pub fn export_registered(
+    command: &pingwaf_proto::ExportStaticDirectory,
+) -> anyhow::Result<(&'static str, Vec<u8>)> {
+    let stage = tempfile::Builder::new()
+        .prefix("pingwaf-static-export-")
+        .tempdir()?;
+    let published = if command.site_id.is_empty() {
+        None
+    } else {
+        let path = release_path(
+            uuid::Uuid::parse_str(&command.site_id)?,
+            &command.tree_digest,
+        )?;
+        path.is_dir().then_some(path)
+    };
+    let (kind, actual) = match published {
+        Some(path) => {
+            ("published_snapshot", scan_root(&path, Some(stage.path()))?)
+        },
+        None => (
+            "current_source",
+            registry::Registry::load()?
+                .scan(&command.directory_id, Some(stage.path()))?,
+        ),
+    };
+    ensure!(actual == command.tree_digest, "source content changed");
+    Ok((
+        kind,
+        pingwaf_content::directory_import::pack_staged(stage.path())?,
+    ))
+}
+
 pub fn release_path(
     site: uuid::Uuid,
     digest: &str,
@@ -190,7 +222,7 @@ pub fn install_archive(
         .tempdir_in(parent)?;
     let tree = stage.path().join("public");
     std::fs::create_dir(&tree)?;
-    pingwaf_content::inspect(archive, Some(&tree))?;
+    pingwaf_content::inspect_managed(archive, Some(&tree))?;
     let fingerprint = digest(&tree)?;
     std::fs::write(stage.path().join("tree.sha256"), &fingerprint)?;
     if let Err(err) = std::fs::rename(stage.path(), target) {

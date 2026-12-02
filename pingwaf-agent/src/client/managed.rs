@@ -126,6 +126,7 @@ impl Session<'_> {
                 supports_page_integrity: true,
                 supports_dynamic_pages: true,
                 supports_panel_listeners: true,
+                supports_large_site_archives: true,
                 agent_token: token.to_string(),
             }),
         )

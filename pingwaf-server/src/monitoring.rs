@@ -169,6 +169,12 @@ async fn health_monitor_loop(
         if let Err(err) = sweep_visitor_states(&db).await {
             tracing::warn!(error = %err, "visitor state sweep failed");
         }
+        if let Err(err) = crate::api::static_workspaces::cleanup(&db).await {
+            tracing::warn!(error = %err, "static workspace sweep failed");
+        }
+        if let Err(err) = crate::api::static_directory_imports::cleanup(&db).await {
+            tracing::warn!(error = %err, "static directory import sweep failed");
+        }
 
         if let Err(error) = crate::config_backup::reset_stale_uploads(&db).await
         {
@@ -176,6 +182,9 @@ async fn health_monitor_loop(
         }
 
         if Utc::now() - last_config_prune >= chrono::Duration::days(1) {
+            if let Err(error) = crate::api::static_operations::prune(&db).await {
+                tracing::warn!(%error, "could not prune completed static site operations");
+            }
             match crate::config_history::prune_expired(&db).await {
                 Ok(deleted) if deleted > 0 => {
                     tracing::info!(

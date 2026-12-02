@@ -31,10 +31,11 @@ pub(super) async fn build_snapshot(
     supports_page_integrity: bool,
     supports_dynamic_pages: bool,
     supports_panel_listeners: bool,
+    supports_large_site_archives: bool,
 ) -> Result<ManagedSnapshot, Status> {
     const MAX_ATTEMPTS: usize = 3;
     for _ in 0..MAX_ATTEMPTS {
-        match build_once(db, agent_id, session_id, supports_site_handlers, supports_site_archives, supports_page_integrity, supports_dynamic_pages, supports_panel_listeners).await {
+        match build_once(db, agent_id, session_id, supports_site_handlers, supports_site_archives, supports_page_integrity, supports_dynamic_pages, supports_panel_listeners, supports_large_site_archives).await {
             Ok(snapshot) => return Ok(snapshot),
             Err(BuildError::Forbidden) => {
                 return Err(Status::permission_denied(
@@ -163,6 +164,7 @@ pub(super) async fn visitor_site(
 
 pub(super) async fn content_chunk(
     db: &DatabaseConnection, agent_id: Uuid, session: Uuid, site: Uuid, digest: String, offset: u32,
+    supports_large: bool,
 ) -> Result<pingwaf_proto::SiteContentChunk, Status> {
     let read = async {
         let tx = db.begin_with_config(Some(IsolationLevel::RepeatableRead), Some(AccessMode::ReadOnly)).await?;
@@ -172,8 +174,10 @@ pub(super) async fn content_chunk(
             "SELECT substring(r.archive FROM $5 FOR 262144) AS data, octet_length(r.archive) AS size
              FROM static_releases r JOIN sites s ON s.id=r.site_id JOIN panel_site_listeners a ON a.site_id=s.id
              WHERE a.agent_id=$1 AND s.user_id=$2 AND s.id=$3 AND r.digest=$4 AND s.status='active'
-               AND s.site_handler->>'kind'='zip' AND s.site_handler->>'digest'=r.digest AND $5<=octet_length(r.archive)",
-            [agent_id.into(), owner.into(), site.into(), digest.into(), ((offset + 1) as i32).into()]
+               AND s.site_handler->>'kind'='zip' AND s.site_handler->>'digest'=r.digest AND $5<=octet_length(r.archive)
+               AND ($6 OR octet_length(r.archive)<=$7)",
+            [agent_id.into(), owner.into(), site.into(), digest.into(), ((offset + 1) as i32).into(),
+                supports_large.into(), (pingwaf_content::MAX_UPLOAD as i32).into()]
         )).await?.ok_or(BuildError::Forbidden)?;
         let chunk = pingwaf_proto::SiteContentChunk {
             total_size: row.try_get::<i32>("", "size")? as u32,
@@ -229,11 +233,12 @@ async fn build_once(
     supports_page_integrity: bool,
     supports_dynamic_pages: bool,
     supports_panel_listeners: bool,
+    supports_large_site_archives: bool,
 ) -> Result<ManagedSnapshot, BuildError> {
     let tx = db
         .begin_with_config(Some(IsolationLevel::RepeatableRead), None)
         .await?;
-    let snapshot = build_in_view(&tx, agent_id, session_id, supports_site_handlers, supports_site_archives, supports_page_integrity, supports_dynamic_pages, supports_panel_listeners).await?;
+    let snapshot = build_in_view(&tx, agent_id, session_id, supports_site_handlers, supports_site_archives, supports_page_integrity, supports_dynamic_pages, supports_panel_listeners, supports_large_site_archives).await?;
     tx.commit().await?;
     Ok(snapshot)
 }
@@ -247,6 +252,7 @@ async fn build_in_view(
     supports_page_integrity: bool,
     supports_dynamic_pages: bool,
     supports_panel_listeners: bool,
+    supports_large_site_archives: bool,
 ) -> Result<ManagedSnapshot, BuildError> {
     require_session(tx, agent_id, session_id).await?;
     let (agent, owner_id) = authorize(tx, agent_id).await?;
@@ -254,6 +260,10 @@ async fn build_in_view(
     if agent.site_scope == "all" && !supports_panel_listeners { sites.retain(|site| site.ingress_port.is_none()); }
     if !supports_site_archives { sites.retain(|site| site.site_handler.as_ref().and_then(|v| v["kind"].as_str()) != Some("zip")); }
     if !supports_site_handlers { sites.retain(|site| site.site_handler.is_none()); }
+    if !supports_large_site_archives {
+        let large = large_archives(tx, &sites).await?;
+        sites.retain(|site| !large.contains(&site.id));
+    }
     let mut config = assemble_managed_config(tx, &sites).await?;
     super::scope_acme_sites(config.sites.iter_mut().filter_map(|entry| entry.site.as_mut()), agent_id, agent.acme_issuer);
     if !supports_dynamic_pages { config.sites.retain(|s| s.protected_pages.iter().all(|r| r.dynamic_stage == "off" || r.dynamic_stage.is_empty())); }
@@ -272,14 +282,16 @@ async fn build_in_view(
     if config.encoded_len() > pingwaf_proto::MAX_MANAGED_CONFIG_BYTES {
         return Err(BuildError::TooLarge);
     }
-    let config = config.encode_to_vec();
     let authority_epoch = authority_epoch(tx).await?;
     let generation = allocate_generation(tx, agent_id, session_id).await?;
+    let encoded = config.encode_to_vec();
+    let hash = hex::encode(Sha256::digest(&encoded));
+    crate::api::static_operations::snapshot_issued(tx,agent_id,session_id,authority_epoch,generation,&hash,&config).await?;
     Ok(ManagedSnapshot {
         authority_epoch: authority_epoch.to_string(),
         generation,
-        config_hash: hex::encode(Sha256::digest(&config)),
-        config,
+        config_hash: hash,
+        config: encoded,
         session_id: session_id.to_string(),
         lease_seconds: 0, // Only the authenticated RPC grants forwarding.
     })
@@ -351,9 +363,9 @@ pub(crate) async fn check_agent_ingress(
     }
     let session = current_session(tx, agent_id)
         .await?
-        .ok_or_else(|| unavailable("agent has no current managed session"))?;
+        .ok_or_else(|| unavailable(&format!("node {agent_id} has no current managed session")))?;
     let inventory = agents.session_ingress(agent_id, session).await
-        .ok_or_else(|| unavailable("node listener inventory is unavailable"))?;
+        .ok_or_else(|| unavailable(&format!("node {agent_id} listener inventory is unavailable")))?;
     if inventory.panel.is_none() || !inventory.dynamic_bind {
         return Err(unavailable("upgrade this node to support panel-managed listeners"));
     }
@@ -381,6 +393,8 @@ pub(crate) struct IngressAgentOption {
     automatic: bool,
     supports_site_handlers: bool,
     supports_site_archives: bool,
+    supports_large_site_archives: bool,
+    supports_directory_import: bool,
     static_directories: std::collections::HashMap<String, String>,
     id: Uuid,
     name: String,
@@ -405,6 +419,9 @@ pub(crate) async fn check_agent_site(
         let report = agents.session_ingress(id, session).await.unwrap_or_default();
         if !report.supports_site_handlers || (value["kind"] == "zip" && !report.supports_site_archives) {
             return Err(unavailable(&format!("node {id} does not support this site handler")));
+        }
+        if !report.supports_large_site_archives && large_archives(tx, std::slice::from_ref(site)).await?.contains(&site.id) {
+            return Err(unavailable(&format!("node {id} does not support large managed archives")));
         }
         if let Some(dir) = value.get("directory_id").and_then(|v| v.as_str()) {
             let digest = value["digest"].as_str().unwrap_or("");
@@ -476,6 +493,8 @@ pub(crate) async fn ingress_agent_options(
                     automatic: agent.site_scope == "all",
                     supports_site_handlers: inventory.supports_site_handlers,
                     supports_site_archives: inventory.supports_site_archives,
+                    supports_large_site_archives: inventory.supports_large_site_archives,
+                    supports_directory_import: inventory.supports_directory_import,
                     static_directories: inventory.static_directories,
                     id,
                     name: agent.display_name.unwrap_or(agent.hostname),
@@ -502,6 +521,9 @@ pub(crate) struct SiteDeployment {
 
 #[derive(Default, serde::Serialize)]
 pub(crate) struct EntrySummary {
+    nodes_total: usize,
+    nodes_applied: usize,
+    nodes_withdrawn: usize,
     applied: usize,
     total: usize,
     unknown: usize,
@@ -546,7 +568,39 @@ pub(crate) async fn site_deployment(
     model: &site::Model,
 ) -> Result<SiteDeployment, DbErr> {
     let mut revisions = desired_revisions(tx, std::slice::from_ref(model)).await?;
-    deployment_with_revision(tx, registry, model, authority_epoch(tx).await?, revisions.remove(&model.id)).await
+    let large = large_archives(tx, std::slice::from_ref(model)).await?;
+    deployment_with_revision(tx, registry, model, authority_epoch(tx).await?, revisions.remove(&model.id), large.contains(&model.id)).await
+}
+
+async fn large_archives(
+    tx: &impl ConnectionTrait,
+    rows: &[site::Model],
+) -> Result<std::collections::HashSet<Uuid>, DbErr> {
+    let (ids, digests): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .filter_map(|site| {
+            let handler = site.site_handler.as_ref()?;
+            (handler["kind"] == "zip")
+                .then_some((site.id, handler["digest"].as_str()?.to_owned()))
+        })
+        .unzip();
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    tx.query_all_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+        "SELECT r.site_id FROM static_releases r JOIN unnest($1::uuid[],$2::text[]) AS v(site_id,digest)
+         USING(site_id,digest) WHERE octet_length(r.archive)>$3",
+        [ids.into(), digests.into(), (pingwaf_content::MAX_UPLOAD as i32).into()])).await?
+        .into_iter().map(|row| row.try_get("", "site_id")).collect()
+}
+
+pub(crate) async fn static_site_revision(
+    tx: &DatabaseTransaction,
+    row: &site::Model,
+) -> Result<Option<String>, DbErr> {
+    Ok(desired_revisions(tx, std::slice::from_ref(row))
+        .await?
+        .remove(&row.id))
 }
 
 async fn desired_revisions(tx: &DatabaseTransaction, rows: &[site::Model]) -> Result<std::collections::HashMap<Uuid,String>, DbErr> {
@@ -559,21 +613,33 @@ pub(crate) async fn deployment_summaries(tx: &DatabaseTransaction, registry: &su
     -> Result<std::collections::HashMap<Uuid, EntrySummary>, DbErr> {
     let epoch = authority_epoch(tx).await?;
     let mut revisions = desired_revisions(tx, rows).await?;
+    let large = large_archives(tx, rows).await?;
     let mut result = std::collections::HashMap::new();
     for row in rows {
-        result.insert(row.id, deployment_with_revision(tx, registry, row, epoch, revisions.remove(&row.id)).await?.summary);
+        result.insert(row.id, deployment_with_revision(tx, registry, row, epoch, revisions.remove(&row.id), large.contains(&row.id)).await?.summary);
     }
     Ok(result)
 }
 
 async fn observe_entries(registry: &super::AgentRegistry, model: &site::Model, id: Uuid,
-    session: Option<Uuid>, epoch: Uuid, desired_revision: Option<&str>) -> Vec<EntryObservation> {
+    session: Option<Uuid>, epoch: Uuid, desired_revision: Option<&str>, large: bool) -> Vec<EntryObservation> {
     let ports = match model.ingress_port.zip(model.ingress_protocol.as_deref()) {
         Some(primary) => std::iter::once(primary).chain(model.additional_ingresses.iter()
             .filter_map(|entry| site::parse_listener(entry)).map(|(port, protocol)| (i32::from(port), protocol))).collect(),
         None => vec![(80, "http"), (443, "https")],
     };
     let mut entries = Vec::with_capacity(ports.len());
+    let capability_issue = if large && desired_revision.is_some() {
+        let report = match session {
+            Some(session) => registry.session_ingress(id, session).await,
+            None => None,
+        };
+        match report {
+            Some(r) if r.supports_large_site_archives => None,
+            Some(_) => Some(("failed", "large_archive_unsupported")),
+            None => Some(("unknown", "large_archive_capability_unknown")),
+        }
+    } else { None };
     for (port, protocol) in ports {
         let (bound, report) = match session {
             Some(session) => registry.site_observation(id, session, port, protocol, model.id, epoch).await,
@@ -592,14 +658,17 @@ async fn observe_entries(registry: &super::AgentRegistry, model: &site::Model, i
             },
             _ => "pending",
         };
-        entries.push(EntryObservation { port, protocol: protocol.into(), state, bound, applied_revision, observed_at,
-            failure_code: failure.filter(|_| state == "failed") });
+        let (state, failure_code) = if let Some((state, reason)) = capability_issue {
+            (state, Some(reason.to_owned()))
+        } else { (state, failure.filter(|_| state == "failed")) };
+        entries.push(EntryObservation { port, protocol: protocol.into(), state, bound, applied_revision, observed_at, failure_code });
     }
     entries
 }
 
 #[derive(serde::Serialize)]
 pub(crate) struct NodeSiteEntries {
+    handler_kind: Option<String>,
     id: Uuid,
     domain: String,
     status: String,
@@ -656,6 +725,7 @@ pub(crate) async fn node_summaries(tx: &DatabaseTransaction, registry: &super::A
     }
     let models = site::Entity::find().filter(site::Column::Id.is_in(distinct)).all(tx).await?;
     let revisions = desired_revisions(tx, &models).await?;
+    let large = large_archives(tx, &models).await?;
     let models: HashMap<_, _> = models.into_iter().map(|m| (m.id, m)).collect();
     let epoch = authority_epoch(tx).await?;
     let mut result = HashMap::new();
@@ -663,7 +733,7 @@ pub(crate) async fn node_summaries(tx: &DatabaseTransaction, registry: &super::A
         let mut summary = NodeSummary { sites: keys.len(), ..Default::default() };
         for key in keys {
             let model = &models[&key];
-            for entry in observe_entries(registry, model, id, session, epoch, revisions.get(&key).map(String::as_str)).await {
+            for entry in observe_entries(registry, model, id, session, epoch, revisions.get(&key).map(String::as_str), large.contains(&key)).await {
                 summary.total += 1;
                 if entry.state == "applied" { summary.applied += 1; }
                 if entry.state == "failed" {
@@ -693,23 +763,21 @@ pub(crate) async fn node_site_entries(
     let mut items = Vec::with_capacity(models.len());
     if !models.is_empty() {
         let revisions = desired_revisions(tx, &models).await?;
+        let large = large_archives(tx, &models).await?;
         let epoch = authority_epoch(tx).await?;
         for model in models {
-            let entries = observe_entries(registry, &model, id, session, epoch, revisions.get(&model.id).map(String::as_str)).await;
-            items.push(NodeSiteEntries { id: model.id, domain: model.domain, status: model.status, entries });
+            let entries = observe_entries(registry, &model, id, session, epoch, revisions.get(&model.id).map(String::as_str), large.contains(&model.id)).await;
+            let handler_kind = model.site_handler.as_ref().and_then(|v|v["kind"].as_str()).map(str::to_owned);
+            items.push(NodeSiteEntries { handler_kind, id: model.id, domain: model.domain, status: model.status, entries });
         }
     }
     Ok(Page::new(items, total, page))
 }
 
 async fn deployment_with_revision(tx: &DatabaseTransaction, registry: &super::AgentRegistry, model: &site::Model,
-    epoch: Uuid, desired_revision: Option<String>) -> Result<SiteDeployment, DbErr> {
+    epoch: Uuid, desired_revision: Option<String>, large: bool) -> Result<SiteDeployment, DbErr> {
     let mut result = SiteDeployment { desired_revision, nodes: Vec::new(), summary: EntrySummary::default() };
-    let assignments = tx.query_all_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT DISTINCT agent_id FROM panel_site_listeners WHERE site_id=$1 ORDER BY agent_id",
-        [model.id.into()])).await?;
-    for row in assignments {
-        let id: Uuid = row.try_get("", "agent_id")?;
+    for id in effective_agents(tx, model).await? {
         let agent = match authorize(tx, id).await {
             Ok((agent, owner))
                 if owner == model.user_id =>
@@ -720,7 +788,7 @@ async fn deployment_with_revision(tx: &DatabaseTransaction, registry: &super::Ag
             _ => continue,
         };
         let session = current_session(tx, id).await?;
-        let entries = observe_entries(registry, model, id, session, epoch, result.desired_revision.as_deref()).await;
+        let entries = observe_entries(registry, model, id, session, epoch, result.desired_revision.as_deref(), large).await;
         for entry in &entries {
             result.summary.total += 1;
             result.summary.applied += usize::from(entry.state == "applied");
@@ -731,6 +799,9 @@ async fn deployment_with_revision(tx: &DatabaseTransaction, registry: &super::Ag
         let state = if entries.iter().all(|e| e.state == primary.state) { primary.state }
             else if entries.iter().any(|e| e.state == "failed") { "failed" } else { "pending" };
         let (connected, receipt) = registry.deployment_connection(id).await;
+        result.summary.nodes_total += 1;
+        result.summary.nodes_applied += usize::from(connected && state == "applied");
+        result.summary.nodes_withdrawn += usize::from(connected && state == "withdrawn");
         let manual_sync = receipt.map(|(status, requested_at)| DeploymentSync { status, requested_at });
         result.nodes.push(DeploymentNode { connected, manual_sync, id, name: agent.display_name.unwrap_or(agent.hostname), scope: agent.site_scope,
             failure_code: entries.iter().find_map(|e| e.failure_code.clone()), observed_at: primary.observed_at,
@@ -739,10 +810,62 @@ async fn deployment_with_revision(tx: &DatabaseTransaction, registry: &super::Ag
     Ok(result)
 }
 
-async fn effective_agents(tx: &impl ConnectionTrait, site: Uuid) -> Result<Vec<Uuid>, DbErr> {
-    tx.query_all_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT DISTINCT agent_id FROM panel_site_listeners WHERE site_id=$1 ORDER BY agent_id",
-        [site.into()])).await?.into_iter().map(|row| row.try_get("", "agent_id")).collect()
+async fn effective_agents(
+    tx: &impl ConnectionTrait,
+    site: &site::Model,
+) -> Result<Vec<Uuid>, DbErr> {
+    let query = if matches!(
+        site.site_handler.as_ref().and_then(|h| h["kind"].as_str()),
+        Some("zip" | "static")
+    ) {
+        "SELECT agent_id FROM static_site_target_nodes WHERE site_id=$1 ORDER BY agent_id"
+    } else {
+        "SELECT DISTINCT agent_id FROM panel_site_listeners WHERE site_id=$1 ORDER BY agent_id"
+    };
+    tx.query_all_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        query,
+        [site.id.into()],
+    ))
+    .await?
+    .into_iter()
+    .map(|row| row.try_get("", "agent_id"))
+    .collect()
+}
+
+pub(crate) async fn check_large_site_targets(
+    tx: &impl ConnectionTrait,
+    registry: &super::AgentRegistry,
+    site: &site::Model,
+) -> Result<(), crate::api::error::ApiError> {
+    if large_archives(tx, std::slice::from_ref(site))
+        .await?
+        .contains(&site.id)
+    {
+        for id in effective_agents(tx, site).await? {
+            require_large_capability(tx, registry, id).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn require_large_capability(
+    tx: &impl ConnectionTrait,
+    registry: &super::AgentRegistry,
+    id: Uuid,
+) -> Result<(), crate::api::error::ApiError> {
+    if let Some(session) = current_session(tx, id).await? {
+        if registry
+            .session_ingress(id, session)
+            .await
+            .is_some_and(|r| r.supports_large_site_archives)
+        {
+            return Ok(());
+        }
+    }
+    Err(unavailable(&format!(
+        "node {id} has not confirmed support for large managed archives"
+    )))
 }
 
 pub(crate) async fn check_site_ingress(
@@ -753,7 +876,7 @@ pub(crate) async fn check_site_ingress(
     if site.ingress_port.is_none() {
         return Ok(());
     }
-    let assignments = effective_agents(tx, site.id).await?;
+    let assignments = effective_agents(tx, site).await?;
     if assignments.is_empty() {
         return Err(unavailable("active custom ingress requires a node serving this site"));
     }
@@ -771,15 +894,18 @@ pub(crate) async fn check_assigned_ingress(
     port: i32,
     protocol: &str,
     active: bool,
+    static_content: bool,
+    large_archive: bool,
 ) -> Result<(), crate::api::error::ApiError> {
     // A restore may re-create a site that has no current listener rows.
     let assignments = tx.query_all_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT a.id FROM agents a JOIN api_keys k ON k.id=a.api_key_id WHERE k.user_id=$2 AND (
-             (a.site_scope='all' AND (a.site_id IS NULL OR a.site_id=$1) AND EXISTS
-                 (SELECT FROM managed_config_generations g WHERE g.agent_id=a.id AND g.session_id IS NOT NULL))
+        "SELECT a.id FROM agents a JOIN api_keys k ON k.id=a.api_key_id WHERE k.user_id=$2
+         AND (NOT $3 OR ((cardinality(k.permissions)=0 OR 'agent'=ANY(k.permissions)) AND (k.expires_at IS NULL OR k.expires_at>now())))
+         AND ((a.site_scope='all' AND (a.site_id IS NULL OR a.site_id=$1) AND ($3 OR EXISTS
+                 (SELECT FROM managed_config_generations g WHERE g.agent_id=a.id AND g.session_id IS NOT NULL)))
              OR (a.site_scope='selected' AND EXISTS
                  (SELECT FROM agent_sites n WHERE n.agent_id=a.id AND n.site_id=$1))) ORDER BY a.id",
-        [site_id.into(), owner.into()])).await?;
+        [site_id.into(), owner.into(), (static_content && (active || large_archive)).into()])).await?;
 
     if active && assignments.is_empty() {
         return Err(unavailable(
@@ -787,8 +913,11 @@ pub(crate) async fn check_assigned_ingress(
         ));
     }
     for row in assignments {
-        check_agent_ingress(tx, agents, row.try_get("", "id")?, owner, port, protocol)
-            .await?;
+        let id = row.try_get("", "id")?;
+        if large_archive {
+            require_large_capability(tx, agents, id).await?;
+        }
+        check_agent_ingress(tx, agents, id, owner, port, protocol).await?;
     }
     Ok(())
 }
@@ -858,7 +987,7 @@ pub(super) async fn register_session(
     Ok(())
 }
 
-pub(super) async fn current_session(
+pub(crate) async fn current_session(
     db: &impl ConnectionTrait,
     agent_id: Uuid,
 ) -> Result<Option<Uuid>, DbErr> {
@@ -928,6 +1057,7 @@ pub(super) async fn check_postgres(
                 supports_page_integrity: false,
                 supports_dynamic_pages: false,
                 supports_panel_listeners: false,
+                supports_large_site_archives: false,
                 agent_token: token,
             }))
             .await
@@ -1096,6 +1226,8 @@ pub(super) async fn check_postgres(
         "site.ingress_unavailable"
     );
     let mut bound = pingwaf_proto::IngressListeners {
+        supports_directory_import: false,
+        supports_large_site_archives: false,
         panel: None,
         supports_site_handlers: false,
                 supports_site_archives: false,
@@ -1144,6 +1276,192 @@ pub(super) async fn check_postgres(
             .is_empty()
     );
     check_site_ingress(&tx, &registry, custom).await.unwrap();
+    // A legacy archive-capable agent can join an all-scope installation after a
+    // large release has been committed, or reconnect with an older binary.
+    // Keep its ordinary site serving, with an explicit block on this release.
+    let mixed = tx.begin().await.unwrap();
+    let size = pingwaf_content::MAX_UPLOAD + 1;
+    let archive = vec![0u8; size];
+    let digest = hex::encode(Sha256::digest(&archive));
+    mixed.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+    "INSERT INTO static_releases(site_id,digest,archive) VALUES($1,$2,$3)",[custom.id.into(),digest.clone().into(),archive.into()])).await.unwrap();
+    mixed.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+    "UPDATE sites SET site_handler=jsonb_build_object('kind','zip','digest',$2::text) WHERE id=$1",
+    [custom.id.into(),digest.into()])).await.unwrap();
+    mixed
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE agents SET site_scope='all',site_id=NULL WHERE id=$1",
+            [id.into()],
+        ))
+        .await
+        .unwrap();
+    let large_site = site::Entity::find_by_id(custom.id)
+        .one(&mixed)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut mixed_inventory = bound.clone();
+    mixed_inventory.supports_site_handlers = true;
+    mixed_inventory.supports_site_archives = true;
+    for supports_large in [false, true, false] {
+        mixed_inventory.supports_large_site_archives = supports_large;
+        registry
+            .record_ingress(id, stream, Some(&mixed_inventory))
+            .await;
+        let snapshot = build_in_view(
+            &mixed,
+            id,
+            session,
+            true,
+            true,
+            true,
+            true,
+            true,
+            supports_large,
+        )
+        .await
+        .unwrap();
+        let site_ids: Vec<_> = decode(&snapshot)
+            .sites
+            .into_iter()
+            .map(|s| s.site.unwrap().id)
+            .collect();
+        assert!(site_ids.contains(&default.id.to_string()));
+        assert_eq!(site_ids.contains(&custom.id.to_string()), supports_large);
+        assert_eq!(
+            check_agent_site(&mixed, &registry, id, &large_site)
+                .await
+                .is_ok(),
+            supports_large
+        );
+        if !supports_large {
+            let view = site_deployment(&mixed, &registry, &large_site)
+                .await
+                .unwrap();
+            assert_eq!(
+                view.nodes
+                    .iter()
+                    .find(|node| node.id == id)
+                    .unwrap()
+                    .failure_code
+                    .as_deref(),
+                Some("large_archive_unsupported"),
+                "{}",
+                serde_json::to_string(&view).unwrap()
+            );
+        }
+    }
+    // The fixture's second, legacy all-scope peer has a single-site binding
+    // but no managed session. It is a target even though the listener view
+    // omits it. Both standard static and large releases must keep the old
+    // configuration when this target cannot confirm its required capability.
+    mixed_inventory.supports_large_site_archives = true;
+    registry
+        .record_ingress(id, stream, Some(&mixed_inventory))
+        .await;
+    let targets = effective_agents(&mixed, &large_site).await.unwrap();
+    assert!(targets.contains(&id) && targets.len() > 1);
+    let view = site_deployment(&mixed, &registry, &large_site)
+        .await
+        .unwrap();
+    assert!(view.nodes.iter().any(|node| node.id != id
+        && node.state == "unknown"
+        && node.failure_code.as_deref()
+            == Some("large_archive_capability_unknown")));
+    assert!(
+        check_large_site_targets(&mixed, &registry, &large_site)
+            .await
+            .is_err()
+    );
+    assert!(
+        check_site_ingress(&mixed, &registry, &large_site)
+            .await
+            .is_err()
+    );
+    assert!(
+        check_assigned_ingress(
+            &mixed,
+            &registry,
+            custom.id,
+            custom.user_id,
+            81,
+            "http",
+            true,
+            true,
+            true
+        )
+        .await
+        .is_err()
+    );
+    let standard_digest = hex::encode(Sha256::digest([1u8]));
+    mixed.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+        "INSERT INTO static_releases(site_id,digest,archive) VALUES($1,$2,$3)",
+        [custom.id.into(),standard_digest.clone().into(),vec![1u8].into()])).await.unwrap();
+    mixed.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+        "UPDATE sites SET site_handler=jsonb_build_object('kind','zip','digest',$2::text) WHERE id=$1",
+        [custom.id.into(),standard_digest.into()])).await.unwrap();
+    let standard_site = site::Entity::find_by_id(custom.id)
+        .one(&mixed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        check_site_ingress(&mixed, &registry, &standard_site)
+            .await
+            .is_err()
+    );
+    assert!(
+        check_assigned_ingress(
+            &mixed,
+            &registry,
+            custom.id,
+            custom.user_id,
+            81,
+            "http",
+            true,
+            true,
+            false
+        )
+        .await
+        .is_err()
+    );
+    let mut directory = standard_site.clone();
+    let fingerprint = "b".repeat(64);
+    directory.site_handler = Some(
+        serde_json::json!({"kind":"static","digest":&fingerprint,"directory_id":"docs"}),
+    );
+    mixed_inventory
+        .static_directories
+        .insert("docs".into(), fingerprint);
+    registry
+        .record_ingress(id, stream, Some(&mixed_inventory))
+        .await;
+    assert!(
+        check_site_ingress(&mixed, &registry, &directory)
+            .await
+            .is_err()
+    );
+    mixed
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE agents SET site_scope='selected',site_id=NULL WHERE id<>$1",
+            [id.into()],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        effective_agents(&mixed, &standard_site).await.unwrap(),
+        [id]
+    );
+    check_site_ingress(&mixed, &registry, &standard_site)
+        .await
+        .unwrap();
+    check_site_ingress(&mixed, &registry, &directory)
+        .await
+        .unwrap();
+    mixed.rollback().await.unwrap();
+    registry.record_ingress(id, stream, Some(&bound)).await;
     assert!(
         check_agent_ingress(&tx, &registry, id, custom.user_id, 81, "https")
             .await
@@ -1253,7 +1571,7 @@ pub(super) async fn check_postgres(
     )
     .await;
     let Err(BuildError::Storage(stale)) =
-        build_in_view(&ready, id, session, false, false, false, false, false).await
+        build_in_view(&ready, id, session, false, false, false, false, false, false).await
     else {
         panic!("a stale view must not get a generation after newer content");
     };

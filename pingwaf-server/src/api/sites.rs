@@ -81,7 +81,7 @@ fn site_domain_conflict(err: ApiError) -> ApiError {
 pub(crate) fn map_site_domain_conflict(err: DbErr) -> ApiError {
     if let Some(db) = crate::api::error::database_error(&err)
     {
-        if db.code().as_deref() == Some("40001") {
+        if matches!(db.code().as_deref(), Some("40001" | "40P01")) {
             return ApiError::Conflict(
                 "site configuration changed concurrently; retry the request"
                     .into(),
@@ -362,6 +362,9 @@ pub struct ListQuery {
     pub search: Option<String>,
     pub status: Option<String>,
     pub ids: Option<String>,
+    pub site_type: Option<String>,
+    pub content_source: Option<String>,
+    pub agent_id: Option<String>,
 }
 
 /// Missing keys preserve the current ingress; a pair of nulls clears it.
@@ -1707,6 +1710,8 @@ async fn write_ingress_assignments(
     }
     if site.status == site_status::ACTIVE {
         crate::grpc::check_site_ingress(txn, &state.agents, site).await?;
+    } else {
+        crate::grpc::check_large_site_targets(txn, &state.agents, site).await?;
     }
     Ok(())
 }
@@ -1722,6 +1727,28 @@ async fn list(
     let mut condition = Condition::all();
     if !current.is_admin() {
         condition = condition.add(site::Column::UserId.eq(current.id));
+    }
+    if let Some(kind) = &query.site_type {
+        if kind != "static" {
+            return Err(ApiError::BadRequest("unknown site type".into()));
+        }
+        condition = condition.add(Expr::cust("sites.site_handler->>'kind' IN ('zip','static')"));
+    }
+    if let Some(source) = &query.content_source {
+        let kind = match source.as_str() {
+            "zip" => "zip",
+            "directory" => "static",
+            _ => return Err(ApiError::BadRequest("unknown static content source".into())),
+        };
+        condition = condition.add(Expr::cust_with_values("sites.site_handler->>'kind'=$1", [kind]));
+    }
+    if let Some(agent) = &query.agent_id {
+        let assignments = "SELECT FROM static_site_target_nodes n WHERE n.site_id=sites.id";
+        condition = if agent == "unassigned" {
+            condition.add(Expr::cust(format!("NOT EXISTS ({assignments})")))
+        } else {
+            condition.add(Expr::cust_with_values(format!("EXISTS ({assignments} AND n.agent_id=$1)"), [parse_uuid(agent, "node id")?]))
+        };
     }
     if let Some(raw) = &query.ids {
         let ids: Vec<Uuid> = raw.split(',').take(21)
@@ -1811,7 +1838,27 @@ async fn create(
     current: AuthUser,
     AppJson(payload): AppJson<CreateSiteRequest>,
 ) -> Result<Response, ApiError> {
-    require_write(&current)?;
+    let txn = state.db.begin().await?;
+    let id = Uuid::new_v4();
+    let model = create_in_transaction(&state, &current, &txn, id, payload, None).await?;
+    if super::static_operations::is_static(&model) {
+        super::static_operations::record_publication(&txn,id,current.id).await?;
+    }
+    txn.commit().await.map_err(map_site_domain_conflict)?;
+    tracing::info!(%id, owner = %current.id, "site created");
+    notify_config_changed(&state, id, Some(&current.email)).await;
+    Ok((StatusCode::CREATED, Json(SiteResponse::from(model))).into_response())
+}
+
+pub(super) async fn create_in_transaction(
+    state: &AppState,
+    current: &AuthUser,
+    txn: &sea_orm::DatabaseTransaction,
+    id: Uuid,
+    payload: CreateSiteRequest,
+    managed_archive: Option<(&str, &[u8])>,
+) -> Result<site::Model, ApiError> {
+    require_write(current)?;
 
     let name = payload.name.trim().to_string();
     if name.is_empty() || name.len() > 100 {
@@ -1832,7 +1879,7 @@ async fn create(
     )?;
     let mut all_domains = vec![domain.clone()];
     all_domains.extend(alternate_domains.iter().cloned());
-    ensure_domains_available(&state.db, &all_domains, port, None)
+    ensure_domains_available(txn, &all_domains, port, None)
         .await
         .map_err(site_domain_conflict)?;
 
@@ -1868,9 +1915,7 @@ async fn create(
         validate_site_downstream_timeout_secs(payload.downstream_timeout_secs)?;
 
     let timestamp = Utc::now();
-    let id = Uuid::new_v4();
     // Publish a complete new site with its defaults or nothing at all.
-    let txn = state.db.begin().await?;
     if !payload.ingress_agent_ids.is_empty() && port.is_none() {
         return Err(ApiError::BadRequest(
             "ingress_agent_ids requires a custom ingress".into(),
@@ -1909,18 +1954,21 @@ async fn create(
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
     }
-    .insert(&txn)
+    .insert(txn)
     .await
     .map_err(map_site_domain_conflict)?;
 
     state.agents.validate_site_ports(model.ingress_port, &model.additional_ingresses)?;
     if model.ingress_port.is_some() {
-        check_final_listeners(&txn).await?;
+        check_final_listeners(txn).await?;
     }
-    super::static_drafts::bind_version(&txn, id, current.id, model.site_handler.as_ref(), payload.static_draft_id).await?;
+    if let Some((digest, archive)) = managed_archive {
+        super::static_workspaces::store_release(txn, id, digest, archive).await?;
+    }
+    super::static_drafts::bind_version(txn, id, current.id, model.site_handler.as_ref(), payload.static_draft_id).await?;
     if model.ingress_port.is_some() {
         write_ingress_assignments(
-            &txn,
+            txn,
             &state,
             &model,
             payload.ingress_agent_ids,
@@ -1959,7 +2007,7 @@ async fn create(
         is_default: Set(true),
         created_at: Set(timestamp),
     }
-    .insert(&txn)
+    .insert(txn)
     .await?;
 
     site_upstreams::ActiveModel {
@@ -1974,17 +2022,17 @@ async fn create(
         health_status: Set("unknown".to_string()),
         created_at: Set(timestamp),
     }
-    .insert(&txn)
+    .insert(txn)
     .await?;
 
     }
-    crate::defaults::seed_site_defaults(&txn, id).await?;
+    crate::defaults::seed_site_defaults(txn, id).await?;
 
     if let Some(cert_id) = payload.certificate_id {
-        let cert = site_certificates::Entity::find_by_id(cert_id).one(&txn).await?
+        let cert = site_certificates::Entity::find_by_id(cert_id).one(txn).await?
             .ok_or_else(|| ApiError::NotFound("certificate not found".into()))?;
         if let Some(owner) = cert.site_id {
-            crate::api::common::load_site(&txn, owner, &current, false).await?;
+            crate::api::common::load_site(txn, owner, current, false).await?;
         } else {
             current.require_admin().map_err(ApiError::from)?;
         }
@@ -1996,13 +2044,13 @@ async fn create(
             return Err(ApiError::BadRequest(format!("selected certificate does not cover {}", missing.join(", "))));
         }
         certificate_links::ActiveModel { site_id: Set(id), certificate_id: Set(cert_id), linked_at: Set(timestamp) }
-            .insert(&txn).await?;
+            .insert(txn).await?;
     }
 
     // Standard ports may bootstrap with a generated leaf. Other sites can
     // activate TLS after uploading or selecting an existing certificate.
     save_tls_posture(
-        &txn,
+        txn,
         &model,
         &TlsPostureRequest {
             https_enabled: Some(model.allows_certificate_issuance() || payload.certificate_id.is_some()),
@@ -2013,17 +2061,12 @@ async fn create(
         CertSource::default(),
     )
     .await?;
-    crate::models::site_handler::check_redirects(&txn).await.map_err(|e| match e {
+    crate::models::site_handler::check_redirects(txn).await.map_err(|e| match e {
         DbErr::Custom(message) => ApiError::BadRequest(message),
         other => ApiError::from(other),
     })?;
-    crate::config_history::record_site_change(&txn, id, Some(&current.email)).await?;
-    txn.commit().await.map_err(map_site_domain_conflict)?;
-
-    tracing::info!(%id, %domain, upstream = ?upstream_address, owner = %current.id, "site created");
-    notify_config_changed(&state, id, Some(&current.email)).await;
-
-    Ok((StatusCode::CREATED, Json(SiteResponse::from(model))).into_response())
+    crate::config_history::record_site_change(txn, id, Some(&current.email)).await?;
+    Ok(model)
 }
 
 /// `POST /api/v1/sites/{site_id}/clone`
@@ -2352,6 +2395,7 @@ async fn clone_site(
             "INSERT INTO static_releases(site_id,digest,archive) SELECT $1,digest,archive FROM static_releases WHERE site_id=$2 AND digest=$3",
             [new_id.into(), source_id.into(), digest.into()])).await?;
         if copied.rows_affected() != 1 { return Err(ApiError::BadRequest("source version missing".into())); }
+        crate::grpc::check_large_site_targets(&txn, &state.agents, &model).await?;
     }
     // Nodes and routes reference pools by id, so the clone needs a pool-id mapping.
     let mut pool_ids: HashMap<Uuid, Uuid> = HashMap::new();
@@ -2770,6 +2814,7 @@ async fn update(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    headers: axum::http::HeaderMap,
     AppJson(payload): AppJson<UpdateSiteRequest>,
 ) -> Result<Json<SiteResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
@@ -2777,8 +2822,36 @@ async fn update(
         .db
         .begin_with_config(Some(sea_orm::IsolationLevel::RepeatableRead), None)
         .await?;
-    crate::config_history::lock_site_change(&txn, id).await?;
-    let model = load_site_write(&txn, id, &current).await?;
+    let previous = load_site_read(&txn, id, &current).await?;
+    super::static_operations::lock_scope(&txn, previous.user_id).await?;
+    crate::config_history::lock_site_change(&txn, id).await.map_err(map_site_domain_conflict)?;
+    if let Some(header) = headers.get(axum::http::header::IF_MATCH) {
+        let token = header.to_str().map_err(ApiError::bad_request)?.trim_matches('"');
+        super::static_operations::check_site_token(&txn, id, token).await?;
+    }
+    let pausing = previous.status == site_status::ACTIVE && payload.status.as_deref().map(str::trim) == Some(site_status::PAUSED)
+        && super::static_operations::is_static(&previous);
+    let prior_targets = if pausing { Some(super::static_operations::targets(&txn, id).await?) } else { None };
+    let updated = update_in_transaction(&state, &current, &txn, id, payload).await?;
+    if let Some(nodes) = prior_targets {
+        super::static_operations::record_pause(&txn, &updated, current.id, nodes).await?;
+    } else if super::static_operations::is_static(&updated) {
+        super::static_operations::record_publication(&txn,id,current.id).await?;
+    }
+    txn.commit().await.map_err(map_site_domain_conflict)?;
+    tracing::info!(%id, "site updated");
+    notify_config_changed(&state, id, Some(&current.email)).await;
+    Ok(Json(updated.into()))
+}
+
+pub(super) async fn update_in_transaction(
+    state: &AppState,
+    current: &AuthUser,
+    txn: &sea_orm::DatabaseTransaction,
+    id: Uuid,
+    payload: UpdateSiteRequest,
+) -> Result<site::Model, ApiError> {
+    let model = load_site_write(txn, id, current).await?;
     let (port, protocol) = payload.ingress.resolve(
         Some(&model),
         current.is_admin(),
@@ -2795,7 +2868,7 @@ async fn update(
     let mut active: site::ActiveModel = model.into();
     let handler_changed = payload.site_handler.is_some();
     if let Some(handler) = payload.site_handler {
-        require_write(&current)?;
+        require_write(current)?;
         if active.site_handler.clone().unwrap().is_none() {
             return Err(ApiError::BadRequest("create a terminal site to configure a site handler".into()));
         }
@@ -2834,7 +2907,7 @@ async fn update(
 
         let mut all_domains = vec![primary.clone()];
         all_domains.extend(alternates.iter().cloned());
-        ensure_domains_available(&txn, &all_domains, port, Some(id))
+        ensure_domains_available(txn, &all_domains, port, Some(id))
             .await
             .map_err(site_domain_conflict)?;
 
@@ -2898,7 +2971,7 @@ async fn update(
         let mut normalized: Vec<Uuid> = Vec::with_capacity(group_ids.len());
         for group_id in group_ids {
             let exists = ip_groups::Entity::find_by_id(*group_id)
-                .one(&txn)
+                .one(txn)
                 .await?
                 .is_some();
             if !exists {
@@ -2936,35 +3009,33 @@ async fn update(
     active.updated_at = Set(Utc::now());
 
     let updated = active
-        .update(&txn)
+        .update(txn)
         .await
         // Same backstop as create: the uniqueness check above is a pre-check,
         // the DB constraint decides under concurrency.
         .map_err(map_site_domain_conflict)?;
     if ingress_changed {
-        check_final_listeners(&txn).await?;
+        check_final_listeners(txn).await?;
     }
     if handler_changed || payload.static_draft_id.is_some() {
-        super::static_drafts::bind_version(&txn, id, current.id, updated.site_handler.as_ref(), payload.static_draft_id).await?;
+        super::static_drafts::bind_version(txn, id, current.id, updated.site_handler.as_ref(), payload.static_draft_id).await?;
     }
     if let Some(ids) = payload.ingress_agent_ids {
-        require_write(&current)?;
-        write_ingress_assignments(&txn, &state, &updated, ids).await?;
+        require_write(current)?;
+        write_ingress_assignments(txn, &state, &updated, ids).await?;
     } else if updated.status == site_status::ACTIVE
         && (ingress_changed || activating || handler_changed)
     {
-        crate::grpc::check_site_ingress(&txn, &state.agents, &updated).await?;
+        crate::grpc::check_site_ingress(txn, &state.agents, &updated).await?;
+    } else if handler_changed {
+        crate::grpc::check_large_site_targets(txn, &state.agents, &updated).await?;
     }
-    crate::models::site_handler::check_redirects(&txn).await.map_err(|e| match e {
+    crate::models::site_handler::check_redirects(txn).await.map_err(|e| match e {
         DbErr::Custom(message) => ApiError::BadRequest(message),
         other => ApiError::from(other),
     })?;
-    crate::config_history::record_site_change(&txn, id, Some(&current.email)).await?;
-    txn.commit().await.map_err(map_site_domain_conflict)?;
-    tracing::info!(%id, "site updated");
-    notify_config_changed(&state, id, Some(&current.email)).await;
-
-    Ok(Json(updated.into()))
+    crate::config_history::record_site_change(txn, id, Some(&current.email)).await?;
+    Ok(updated)
 }
 
 /// `DELETE /api/v1/sites/{site_id}`
@@ -2972,11 +3043,21 @@ async fn remove(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
+    if let Some(header) = headers.get(axum::http::header::IF_MATCH) {
+        let expected = header.to_str().map_err(ApiError::bad_request)?.trim_matches('"');
+        let operation = super::static_operations::delete_site(&state, &current, id, Some(expected)).await?;
+        return Ok(Json(serde_json::json!({"operation_id":operation})).into_response());
+    }
     // Verify ownership first so that the ON DELETE CASCADE rules never run for a
     // site the caller must not see.
-    load_site_write(&state.db, id, &current).await?;
+    let removing = load_site_write(&state.db, id, &current).await?;
+    if super::static_operations::is_static(&removing) {
+        super::static_operations::delete_site(&state,&current,id,None).await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     // Resolved before the delete: afterwards nothing links an agent to the
     // site, and the edge would keep serving it.
     let serving = agents_serving_site(&state.db, id).await?;
@@ -4772,7 +4853,7 @@ pub(crate) async fn check_ingress_writes(state: &AppState, owner: Uuid) {
     let args = |value| AppJson(serde_json::from_value(value).unwrap());
     let path = || Path(row.id.to_string());
     let updated =
-        update(state_arg(), admin(), path(), args(json!({"name":"edited"})))
+        update(state_arg(), admin(), path(), Default::default(), args(json!({"name":"edited"})))
             .await
             .unwrap();
     assert_eq!(updated.ingress_port, Some(81));
@@ -4780,6 +4861,7 @@ pub(crate) async fn check_ingress_writes(state: &AppState, owner: Uuid) {
         state_arg(),
         admin(),
         path(),
+        Default::default(),
         args(json!({"ingress_port":null})),
     )
     .await
@@ -4848,6 +4930,7 @@ pub(crate) async fn check_ingress_writes(state: &AppState, owner: Uuid) {
         state_arg(),
         AuthUser::new(owner, "owner@example.test", "viewer"),
         path(),
+        Default::default(),
         args(json!({"ingress_port":null,"ingress_protocol":null})),
     )
     .await
@@ -4857,6 +4940,7 @@ pub(crate) async fn check_ingress_writes(state: &AppState, owner: Uuid) {
         state_arg(),
         admin(),
         path(),
+        Default::default(),
         args(json!({"ingress_port":null,"ingress_protocol":null})),
     )
     .await

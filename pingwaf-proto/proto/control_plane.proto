@@ -31,6 +31,7 @@ service ControlPlane {
   // not authorize forwarding; a snapshot is not an ingress lease.
   rpc GetManagedSnapshot(GetManagedSnapshotRequest) returns (ManagedSnapshot);
   rpc ReadSiteContent(ReadSiteContentRequest) returns (SiteContentChunk);
+  rpc WriteDirectoryImport(DirectoryImportChunk) returns (google.protobuf.Empty);
   rpc ReadPageIntegrity(PageIntegrityRead) returns (PageIntegrityRules);
   rpc ObservePageIntegrity(PageIntegrityObservation) returns (PageIntegrityAck);
 
@@ -255,6 +256,8 @@ message IngressListeners {
   // Privileged inventory for node administrators; never serialize in site options.
   StaticRootRegistry static_root_registry = 7;
   PanelListenerReport panel = 8;
+  bool supports_directory_import = 9;
+  bool supports_large_site_archives = 10;
 }
 
 message PanelListenerReport {
@@ -283,6 +286,23 @@ message UpdateStaticRoot {
   string revision = 1;
   string identifier = 2;
   optional string path = 3;
+}
+
+message ExportStaticDirectory {
+  string directory_id = 1;
+  string tree_digest = 2;
+  string site_id = 3;
+  string session_id = 4;
+}
+
+message DirectoryImportChunk {
+  string agent_token = 1;
+  string job_id = 2;
+  string source_kind = 3;
+  uint32 offset = 4;
+  uint32 total_size = 5;
+  bytes data = 6;
+  string failure = 7;
 }
 
 // Backend health of one upstream, reported per heartbeat.
@@ -376,6 +396,7 @@ message ServerCommand {
     FlushLogsCommand flush_logs = 17;
     ManagedConfigChangedCommand managed_config_changed = 18;
     UpdateStaticRoot update_static_root = 19;
+    ExportStaticDirectory export_static_directory = 20;
   }
 }
 
@@ -391,6 +412,7 @@ enum CommandType {
   COMMAND_FLUSH_LOGS = 8;
   COMMAND_MANAGED_CONFIG_CHANGED = 9;
   COMMAND_UPDATE_STATIC_ROOT = 10;
+  COMMAND_EXPORT_STATIC_DIRECTORY = 11;
 }
 
 // An advisory pull hint. Carries neither configuration nor authorization.
@@ -1309,6 +1331,7 @@ message ReadSiteContentRequest {
   string site_id = 2;
   string digest = 3;
   uint32 offset = 4;
+  bool supports_large_site_archives = 5;
 }
 
 message PageIntegrityRead {
@@ -1401,6 +1424,7 @@ message GetManagedSnapshotRequest {
   bool supports_page_integrity = 4;
   bool supports_dynamic_pages = 5;
   bool supports_panel_listeners = 6;
+  bool supports_large_site_archives = 7;
 }
 
 // Hash the bytes exactly as transmitted, not a re-encoded protobuf with maps.

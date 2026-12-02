@@ -13,7 +13,9 @@ pub mod config;
 pub mod control_plane;
 mod managed;
 pub(crate) use managed::{
-    check_agent_site, check_assigned_ingress, check_site_ingress,
+    static_site_revision,
+    current_session,
+    check_agent_site, check_assigned_ingress, check_site_ingress, check_large_site_targets,
     node_summaries, NodeSummary, node_site_entries, NodeSiteEntries, ingress_agent_options, deployment_summaries, EntrySummary, site_deployment, IngressAgentOption, SiteDeployment,
 };
 pub mod registry;

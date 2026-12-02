@@ -8,6 +8,8 @@ minutes: 7
 
 ## REST
 
+「静态站点」提供私有文件草稿、精确修订预览、按站点发布和节点目录导入。管理员可用 `GET /api/v1/static-site-operations/{id}` 查看各节点的发布或撤站回执，离线节点重连后仍可追踪。
+
 所有端点都在控制面地址的 `/api/v1` 下：`https://<host>:9080/api/v1`。认证使用 Bearer access token：
 
 ```bash

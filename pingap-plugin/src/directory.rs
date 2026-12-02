@@ -478,6 +478,7 @@ impl Directory {
     ) -> pingora::Result<RequestPluginResult> {
         let mut resp = HttpChunkResponse::new(&mut reader);
         resp.chunk_size = opt.chunk_size;
+        resp.status = opt.status;
 
         if opt.cacheable {
             resp.max_age = self.max_age;

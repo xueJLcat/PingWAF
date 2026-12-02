@@ -50,6 +50,9 @@ pub mod site_failover;
 pub mod site_oidc;
 pub mod sites;
 mod static_drafts;
+pub(crate) mod static_operations;
+pub(crate) mod static_workspaces;
+pub(crate) mod static_directory_imports;
 mod page_integrity;
 pub(crate) mod reports;
 pub mod ssl;
@@ -188,6 +191,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(auth::routes())
         .merge(sites::routes())
         .merge(static_drafts::routes())
+        .merge(static_operations::routes())
+        .merge(static_workspaces::routes())
+        .merge(static_directory_imports::routes())
         .merge(page_integrity::routes())
         .merge(reports::routes())
         .merge(ai_crawl::routes())

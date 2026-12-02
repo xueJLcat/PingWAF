@@ -513,6 +513,8 @@ Only `paused` changes how traffic is handled.
 
 ### GET /sites
 
+For the static inventory use `site_type=static`. Optional `content_source=zip|directory` and `agent_id=<uuid>|unassigned` narrow the query before pagination and counting. Existing search, status, page and page_size filters still apply. The deployment summaries endpoint returns `nodes_total` and `nodes_applied` alongside per-listener counters. A node counts as applied when all of its expected listeners report the desired version.
+
 List sites (paginated).
 
 **Query Parameters:**
@@ -640,6 +642,126 @@ page's integrity baseline.
 ### POST /sites/{id}/dynamic/disable
 
 Disable all dynamic text transformations of the authorized site in one update.
+
+### GET /static-workspaces
+
+Lists the signed-in administrator’s unexpired editing workspaces. Up to four are available per administrator and sixteen per installation.
+
+### POST /static-workspaces
+
+Creates a private workspace. Send an empty object to start with no files, or supply a new-site form in `site`. An existing `site_id` opens its current managed ZIP. Choose at most one of `source_digest` (a published version belonging to that site), `upload_id` or `import_id`. Confirm a rescan with `confirm_current_source`. The response contains `id`, `revision`, source, site metadata and expiration.
+
+### GET /static-workspaces/{id}
+
+Returns metadata for an owned workspace. An unknown, expired or another administrator’s workspace returns 404.
+
+### PUT /static-workspaces/{id}
+
+Saves the new-site form as `{site: {...}}` with the current revision in `If-Match`. File and metadata edits invalidate preview tickets and extend the workspace lifetime to 24 hours.
+
+### DELETE /static-workspaces/{id}
+
+Discards the owned workspace at the revision in `If-Match`. Published services continue serving their current release.
+
+### GET /static-workspaces/{id}/entries
+
+Returns the revision, sorted entries and changes since the base. File entries carry a relative path, size and SHA-256.
+
+### GET /static-workspaces/{id}/file
+
+Use the `path` query parameter to download the exact file bytes from a private workspace.
+
+### PUT /static-workspaces/{id}/file
+
+Set `path`, `mode=create|replace`, and `If-Match`. Send up to 96 KiB of raw bytes. Larger files use the upload endpoints below. The response supplies the new workspace revision.
+
+### DELETE /static-workspaces/{id}/file
+
+Deletes the relative `path` at `If-Match`. A nonempty directory requires an explicit `recursive=true`. A draft may temporarily have no root index.
+
+### POST /static-workspaces/{id}/directories
+
+Creates a directory with `{path}` and `If-Match`. Empty directories are represented in the workspace.
+
+### POST /static-workspaces/{id}/moves
+
+Atomically renames or moves `{from,to}` at `If-Match`. Moving into a conflicting path returns 409.
+
+### POST /static-workspaces/{id}/uploads
+
+Begins an upload with `{path,mode,size}` and `If-Match`. Only one unfinished upload is retained for each workspace. The existing file stays readable until completion.
+
+### PUT /static-workspaces/{id}/uploads/{upload}
+
+Sends binary data at query `offset` with `If-Match`. Each chunk is at most 96 KiB. Non-final chunks are at least 8 KiB. The returned offset permits resumption.
+
+### DELETE /static-workspaces/{id}/uploads/{upload}
+
+Cancels the pending upload at the current workspace revision.
+
+### POST /static-workspaces/{id}/uploads/{upload}/complete
+
+Checks the expected byte count and workspace revision, then replaces or creates the file atomically. Reads see the complete file.
+
+### GET /static-workspaces/{id}/rebase
+
+With the draft revision in `If-Match`, returns the current site token and paths with competing changes.
+
+### POST /static-workspaces/{id}/rebase
+
+Submit `{site_token,resolutions}` and `If-Match`. Map each conflicting path to `ours` (draft) or `theirs` (current release). Nonconflicting changes are merged and the resulting workspace can be previewed again.
+
+### POST /static-workspaces/{id}/preview-session
+
+Preflights the site, assignments and final archive at `If-Match`. Returns a short-lived sandbox URL, the exact revision and a site token required by publish. A final bundle must contain a regular `index.html` at its root.
+
+### GET /workspace-preview/{id}/{ticket}/{*path}
+
+Serves one validated asset for the current preview ticket. It expires after ten minutes and is invalidated when the draft changes. The sandbox restricts scripts, forms and embedding.
+
+### POST /static-workspaces/{id}/publish
+
+Send the previewed revision in `If-Match`, its `site_token` and a new UUID `request_id`. Successful retries of the same request return the original `{site_id,operation_id,digest}`. A stale workspace returns 412 and a changed site baseline requires review. Site creation or conversion, release bytes and operation targets commit together.
+
+### GET /sites/{id}/static-versions/{digest}/entries
+
+Administrators can inspect the file inventory of a ZIP release stored for this site, including a paused site. Import a registered-directory snapshot to inspect its files.
+
+### GET /sites/{id}/static-versions/{digest}/file
+
+Reads a published file by relative `path`. Both site and digest scope the lookup and administrator access is required.
+
+### GET /sites/{id}/static-versions/{digest}/archive
+
+Downloads a managed release as an archive. SHA-256 of the downloaded bytes identifies the release.
+
+### POST /static-directory-imports
+
+Queues a private import with `{agent_id,directory_id,tree_digest,site_id?}`. The node must support export. A known matching site snapshot is preferred. An operator confirming a rescan can import the current source when its file tree still matches. Importing does not write to the registered directory.
+
+### GET /static-directory-imports/{id}
+
+Returns the job state, origin, expiration and any error. A ready job provides an archive digest and size. The directory tree digest and ZIP byte digest identify different objects.
+
+### DELETE /static-directory-imports/{id}
+
+Cancels or discards an owned import. Its partial content cannot be published.
+
+### GET /sites/{id}/static-write-token
+
+Returns `{token}` for the current site settings and node assignments. Supply the token in `If-Match` when updating via `PUT /sites/{id}`.
+
+### GET /sites/{id}/static-delete-preview
+
+Returns `{token,versions,drafts,targets}`. The two counts describe the releases and workspaces that deletion will remove. Send the token in `If-Match` on `DELETE /sites/{id}` to receive `{operation_id}`. Changed impact requires a fresh confirmation.
+
+### GET /static-site-operations
+
+Lists recent site publications, pauses and deletions for administrators, using `page` and `page_size`. Each record retains its original site UUID, domain and target nodes after site deletion.
+
+### GET /static-site-operations/{id}
+
+Returns the operation and per-node receipts. Both a pause and a deletion require each target to acknowledge a later snapshot that excludes the original site UUID. A disconnected target stays pending. Saving files on an already paused site records a publication for activation later. A subsequent active publication can supersede an unobserved revision.
 
 ### DELETE /static-drafts/{id}
 

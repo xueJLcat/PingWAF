@@ -219,7 +219,9 @@ pub(super) async fn run(
             }
         }
         let (static_directories, prepared_directories, static_root_registry) = directories.borrow().clone();
-        let mut report = IngressListeners { panel: None, dynamic_bind: host.is_some(), supports_site_handlers: host.is_some(), supports_site_archives: host.is_some(), listeners: Vec::new(), static_directories, prepared_directories, static_root_registry };
+        let mut report = IngressListeners { panel: None, dynamic_bind: host.is_some(), supports_site_handlers: host.is_some(),
+            supports_site_archives: host.is_some(), supports_large_site_archives: host.is_some(), supports_directory_import: host.is_some(),
+            listeners: Vec::new(), static_directories, prepared_directories, static_root_registry };
         let mut by_port = BTreeMap::new();
         for (addr, endpoint) in desired {
             let port = addr.port();

@@ -1,6 +1,7 @@
 //! Bounded ZIP validation shared by the static draft API and release installer.
 pub mod protection;
 pub mod dynamic;
+pub mod directory_import;
 use std::{
     collections::BTreeMap,
     io::{self, Cursor, Read},
@@ -9,6 +10,7 @@ use std::{
 use zip::ZipArchive;
 
 pub const MAX_UPLOAD: usize = 8 * 1024 * 1024;
+pub const MAX_MANAGED_ARCHIVE: usize = 40 * 1024 * 1024;
 pub const MAX_EXPANDED: u64 = 32 * 1024 * 1024;
 const MAX_FILES: usize = 2048;
 
@@ -19,7 +21,16 @@ fn invalid(message: &str) -> io::Error {
 /// Validate a draft, or materialize it in a newly created private staging tree.
 /// The caller publishes the tree only after this function succeeds.
 pub fn inspect(input: &[u8], stage: Option<&Path>) -> io::Result<Vec<String>> {
-    if input.len() > MAX_UPLOAD {
+    inspect_with_limit(input, stage, MAX_UPLOAD)
+}
+
+/// Control-plane releases may contain a full-size registered directory.
+pub fn inspect_managed(input: &[u8], stage: Option<&Path>) -> io::Result<Vec<String>> {
+    inspect_with_limit(input, stage, MAX_MANAGED_ARCHIVE)
+}
+
+fn inspect_with_limit(input: &[u8], stage: Option<&Path>, limit: usize) -> io::Result<Vec<String>> {
+    if input.len() > limit {
         return Err(invalid("archive exceeds upload limit"));
     }
     if let Some(root) = stage {

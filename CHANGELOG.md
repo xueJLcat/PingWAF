@@ -8,6 +8,10 @@ PingWAF entries are listed first. The `pingap` history below the divider is
 inherited from the upstream proxy that provides PingWAF's data plane; it is kept
 verbatim for reference and attribution, and is not maintained here.
 
+## Local changes based on PingWAF 0.33.15
+
+- Add a static-site inventory, private file editing and preview, atomic version publication, registered-directory import, and per-node publication and withdrawal receipts. Managed sites can retain their existing identity when converting from a node directory.
+
 ## Local changes based on PingWAF 0.33.14
 
 - Retain the ZIP releases of sites removed by a deployment restore with the local pre-restore backup. Undo reinstates their release history. Downloaded configuration envelopes still reference ZIPs by digest.

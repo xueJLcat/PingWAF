@@ -1171,6 +1171,10 @@ impl ControlPlaneClient {
         let _stop_sender = AbortOnDrop(sender_task.abort_handle());
         let response = client.heartbeat(outbound).await?;
         let mut inbound = response.into_inner();
+        #[cfg(target_os = "linux")]
+        let mut imports = tokio::task::JoinSet::new();
+        #[cfg(target_os = "linux")]
+        let import_worker = Arc::new(tokio::sync::Semaphore::new(1));
 
         // Process incoming server commands
         let rule_cache = Arc::clone(&self.rule_cache);
@@ -1186,6 +1190,27 @@ impl ControlPlaneClient {
                 msg = inbound.message() => {
                     match msg {
                         Ok(Some(command)) => {
+                            #[cfg(target_os = "linux")]
+                            if let Some(proto::server_command::Payload::ExportStaticDirectory(export)) = &command.payload {
+                                if managed_hint.is_some() && export.session_id == reg_response.managed_session_id {
+                                    while imports.try_join_next().is_some() {}
+                                    let token = reg_response.agent_token.clone();
+                                    if imports.len() < 2 {
+                                        // Queue the next command while the previous final acknowledgement is in flight.
+                                        let worker = import_worker.clone();
+                                        let transfer = Self::export_static_directory(client.clone(), token, command.command_id.clone(), export.clone());
+                                        imports.spawn(async move {
+                                            let Ok(_slot) = worker.acquire().await else { return };
+                                            transfer.await;
+                                        });
+                                    } else {
+                                        let error = proto::DirectoryImportChunk { job_id: command.command_id.clone(), agent_token: token,
+                                            failure: "node_busy".into(), ..Default::default() };
+                                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2),client.write_directory_import(error)).await;
+                                    }
+                                }
+                                continue;
+                            }
                             if let Some(hint) = managed_hint {
                                 if is_managed_hint(&command) {
                                     hint.notify_one();
@@ -1333,7 +1358,7 @@ impl ControlPlaneClient {
                 // heartbeat's pending-log counters.
                 flush_notify.notify_one();
             },
-            Some(proto::server_command::Payload::ManagedConfigChanged(_)) => {
+            Some(proto::server_command::Payload::ManagedConfigChanged(_) | proto::server_command::Payload::ExportStaticDirectory(_)) => {
                 // This client has not negotiated the managed protocol.
             },
             None => {
@@ -1750,6 +1775,74 @@ impl ControlPlaneClient {
     }
 
     #[cfg(target_os = "linux")]
+    async fn export_static_directory(
+        mut client: ProtoClient<Channel>,
+        token: String,
+        job: String,
+        command: proto::ExportStaticDirectory,
+    ) {
+        let result = tokio::task::spawn_blocking(move || {
+            crate::static_dirs::export_registered(&command)
+        })
+        .await;
+        let (source_kind, data) = match result {
+            Ok(Ok(export)) => export,
+            _ => {
+                let request = proto::DirectoryImportChunk {
+                    agent_token: token,
+                    job_id: job,
+                    failure: "source_unavailable_or_changed".into(),
+                    ..Default::default()
+                };
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    client.write_directory_import(request),
+                )
+                .await;
+                return;
+            },
+        };
+        for (index, chunk) in data.chunks(262144).enumerate() {
+            let request = proto::DirectoryImportChunk {
+                agent_token: token.clone(),
+                job_id: job.clone(),
+                source_kind: source_kind.into(),
+                offset: (index * 262144) as u32,
+                total_size: data.len() as u32,
+                data: chunk.to_vec(),
+                failure: String::new(),
+            };
+            let mut delivered = false;
+            for _ in 0..3 {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    client.write_directory_import(request.clone()),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {
+                        delivered = true;
+                        break;
+                    },
+                    Ok(Err(status))
+                        if !matches!(
+                            status.code(),
+                            tonic::Code::Unavailable
+                                | tonic::Code::DeadlineExceeded
+                        ) =>
+                    {
+                        return;
+                    },
+                    _ => continue,
+                }
+            }
+            if !delivered {
+                break;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub async fn download_site_archive(&self, site_id: uuid::Uuid, digest: &str) -> anyhow::Result<Vec<u8>> {
         let token = self.require_agent_token()?;
         let mut client = ProtoClient::new(self.create_channel().await?);
@@ -1759,10 +1852,11 @@ impl ControlPlaneClient {
             let request = proto::ReadSiteContentRequest {
                 agent_token: token.clone(), site_id: site_id.to_string(),
                 digest: digest.to_owned(), offset: archive.len() as u32,
+                supports_large_site_archives: true,
             };
             let chunk = tokio::time::timeout(std::time::Duration::from_secs(8), client.read_site_content(request)).await??.into_inner();
             let size = chunk.total_size as usize;
-            anyhow::ensure!(size <= pingwaf_content::MAX_UPLOAD && !chunk.data.is_empty() &&
+            anyhow::ensure!(size <= pingwaf_content::MAX_MANAGED_ARCHIVE && !chunk.data.is_empty() &&
                 chunk.data.len() <= 262144 && archive.len() + chunk.data.len() <= size &&
                 expected.is_none_or(|old| old == size), "invalid content chunk");
             expected = Some(size);

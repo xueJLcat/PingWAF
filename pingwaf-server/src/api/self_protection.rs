@@ -81,6 +81,20 @@ fn body_inspection_skipped(path: &str) -> bool {
             && path.ends_with("/upload"))
 }
 
+// Authenticated editing accepts arbitrary file bytes in bounded, revision-checked
+// chunks. Match only the two binary routes; all other workspace calls are inspected.
+fn workspace_file_upload(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/static-workspaces/") else { return false };
+    let mut parts = rest.split('/');
+    let valid_id = |s: Option<&str>| s.is_some_and(|v| uuid::Uuid::parse_str(v).is_ok());
+    if !valid_id(parts.next()) { return false; }
+    match parts.next() {
+        Some("file") => parts.next().is_none(),
+        Some("uploads") => valid_id(parts.next()) && parts.next().is_none(),
+        _ => false,
+    }
+}
+
 /// Queue depth of the access-log writer. Logging never blocks the request
 /// path: a full queue drops records (with a warning) instead.
 const LOG_QUEUE_CAPACITY: usize = 4096;
@@ -616,7 +630,9 @@ pub async fn purge_access_logs(
 /// `is_health_probe` decides exemption; shared so the middlewares agree with
 /// the redirect layer.
 pub(super) fn log_path(path: &str) -> &str {
-    if path.starts_with("/api/v1/draft-preview/") { "/api/v1/draft-preview/[redacted]" } else { path }
+    if path.starts_with("/api/v1/draft-preview/") { "/api/v1/draft-preview/[redacted]" }
+    else if path.starts_with("/api/v1/workspace-preview/") { "/api/v1/workspace-preview/[redacted]" }
+    else { path }
 }
 
 fn exempt(path: &str) -> bool {
@@ -916,7 +932,8 @@ pub async fn waf_guard(
     // Upload routes accept bodies far larger than `WAF_BODY_LIMIT`; reading
     // one here would answer 413 before the handler ever runs. Inspect their
     // metadata only and hand the untouched body back to the handler.
-    let metadata_only = body_inspection_skipped(parts.uri.path());
+    let metadata_only = body_inspection_skipped(parts.uri.path())
+        || (parts.method == axum::http::Method::PUT && workspace_file_upload(parts.uri.path()));
     let (bytes, replay) = if metadata_only {
         (None, Some(body))
     } else {

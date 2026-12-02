@@ -118,6 +118,18 @@ certificate the source had *shared in* from another site is not cloned, so
 such a selection is dropped until you link the certificate and choose it
 again.
 
+### Manage static sites and their files
+
+Open **Security assets → Static sites** to see managed ZIP and registered-directory sites across the nodes of this control plane. Filter by node, domain, status or content source. Expand a deployment to check its individual listeners.
+
+1. Choose **New static site**, enter a domain and explicit listeners, and select the eligible nodes. Start with files, upload a ZIP, or use an operator-registered directory.
+2. In **Files**, create `index.html` and its resources. Edit text, upload or replace binary files, move paths and remove entries. **My drafts** lets you resume after closing the tab. Saving a file updates only the draft.
+3. Preview the changes and review the targets before publishing. The sandbox limits scripts. Verify script-dependent pages on an isolated service. If someone published while you were editing, review the conflicting paths and choose the content to keep before previewing again.
+4. To edit a registered directory site, import its matching snapshot from a named node. Confirm the source when only a current-directory rescan is available. The first managed publication retains a downloadable baseline. The node’s original files and other sites using that directory remain under their existing management.
+5. **Versions** lets an administrator inspect or roll back a managed release. **Operations** keeps the receipt for each node, including after site deletion. Pausing a site preserves its versions. Before permanent deletion, review the affected releases, drafts and nodes.
+
+Published content has a 32 MiB expanded limit and at most 2,048 entries. Standard ZIP uploads accept 8 MiB. A generated managed bundle up to 40 MiB requires compatible target nodes. Editing workspaces are private to their creator and expire 24 hours after their last change.
+
 ## Origin Pools & Routes
 
 Open **Sites → [your site] → Basic** to manage origin pools, load balancing,

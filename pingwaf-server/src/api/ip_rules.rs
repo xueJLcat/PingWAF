@@ -624,9 +624,9 @@ mod tests {
                VALUES ('{owner}','ip-page@example.test','unused',now(),now());
              INSERT INTO sites(id,user_id,name,domain,created_at,updated_at)
                VALUES ('{site}','{owner}','IP page','page.example.test',now(),now());
-             INSERT INTO ip_groups(id,name,ip_ranges,action,is_global,created_at,updated_at)
-               VALUES ('{global}','public',ARRAY['192.0.2.1'],'block',true,now(),now()),
-                      ('{local}','private',ARRAY['192.0.2.2'],'block',false,now(),now());
+             INSERT INTO ip_groups(id,name,group_key,ip_ranges,action,is_global,created_at,updated_at)
+               VALUES ('{global}','public','public-test',ARRAY['192.0.2.1'],'block',true,now(),now()),
+                      ('{local}','private','private-test',ARRAY['192.0.2.2'],'block',false,now(),now());
              INSERT INTO ip_access_rules(id,site_id,name,ip_ranges,action,group_id,enabled,created_at,updated_at)
                SELECT gen_random_uuid(),'{site}','same',ARRAY[]::text[],'block','{global}',i <= 100,now(),now()
                  FROM generate_series(1,201) AS i"

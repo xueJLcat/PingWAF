@@ -399,6 +399,8 @@ mod set_cookie_tests {
 ///
 /// This is used when the response body is too large to fit in memory or is generated on-the-fly.
 pub struct HttpChunkResponse<'r, R> {
+    /// HTTP response status, including 206 when streaming a byte range.
+    pub status: StatusCode,
     /// A pinned, mutable reference to an async reader that provides the body data.
     pub reader: Pin<&'r mut R>,
     /// The suggested size for each data chunk. Defaults to `DEFAULT_BUF_SIZE`.
@@ -423,6 +425,7 @@ where
     pub fn new(r: &'r mut R) -> Self {
         Self {
             reader: Pin::new(r),
+            status: StatusCode::OK,
             chunk_size: DEFAULT_BUF_SIZE,
             max_age: None,
             headers: None,
@@ -430,12 +433,9 @@ where
         }
     }
 
-    /// Builds the `ResponseHeader` for the chunked response.
-    ///
-    /// This will include a `Transfer-Encoding: chunked` header.
+    /// Builds the response header, using chunked framing only for an unknown length.
     pub fn get_response_header(&self) -> pingora::Result<ResponseHeader> {
-        // Start building a 200 OK response header.
-        let mut resp = ResponseHeader::build(StatusCode::OK, Some(4))?;
+        let mut resp = ResponseHeader::build(self.status, Some(4))?;
         // Add any custom headers.
         if let Some(headers) = &self.headers {
             for (name, value) in headers {
@@ -443,9 +443,12 @@ where
             }
         }
 
-        // Add the mandatory `Transfer-Encoding: chunked` header.
-        let chunked = HTTP_HEADER_TRANSFER_CHUNKED.clone();
-        resp.insert_header(chunked.0, chunked.1)?;
+        if resp.headers.contains_key(header::CONTENT_LENGTH) {
+            resp.remove_header(&header::TRANSFER_ENCODING);
+        } else {
+            let chunked = HTTP_HEADER_TRANSFER_CHUNKED.clone();
+            resp.insert_header(chunked.0, chunked.1)?;
+        }
 
         // Add the `Cache-Control` header.
         let cache_control =
@@ -644,6 +647,23 @@ mod tests {
             r###"ResponseHeader { base: Parts { status: 200, version: HTTP/1.1, headers: {"contont-type": "text/html", "transfer-encoding": "chunked", "cache-control": "public, max-age=3600"} }, header_name_map: Some({"contont-type": CaseHeaderName(b"contont-type"), "transfer-encoding": CaseHeaderName(b"Transfer-Encoding"), "cache-control": CaseHeaderName(b"Cache-Control")}), reason_phrase: None }"###,
             format!("{header:?}")
         );
+    }
+
+    #[test]
+    fn known_length_streams_keep_their_status_and_single_framing() {
+        let mut reader = tokio::io::empty();
+        let mut resp = HttpChunkResponse::new(&mut reader);
+        resp.headers = Some(vec![
+            (header::CONTENT_LENGTH, HeaderValue::from_static("8192")),
+            HTTP_HEADER_TRANSFER_CHUNKED.clone(),
+        ]);
+        for status in [StatusCode::OK, StatusCode::PARTIAL_CONTENT] {
+            resp.status = status;
+            let response = resp.get_response_header().unwrap();
+            assert_eq!(response.status, status);
+            assert_eq!(response.headers[header::CONTENT_LENGTH], "8192");
+            assert!(!response.headers.contains_key(header::TRANSFER_ENCODING));
+        }
     }
 
     #[tokio::test]

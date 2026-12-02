@@ -370,7 +370,7 @@ async fn preview_asset(
     render_asset(row.try_get("", "archive")?, path, permit).await
 }
 
-async fn render_asset(
+pub(super) async fn render_asset(
     bytes: Vec<u8>,
     path: String,
     permit: tokio::sync::SemaphorePermit<'static>,

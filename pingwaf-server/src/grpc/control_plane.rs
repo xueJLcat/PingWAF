@@ -669,6 +669,16 @@ impl ControlPlaneTrait for ControlPlaneService {
         }))
     }
 
+    async fn write_directory_import(&self, request: Request<pingwaf_proto::DirectoryImportChunk>) -> Result<Response<()>, Status> {
+        let chunk = request.into_inner();
+        let claims = self.agent_claims(&chunk.agent_token)?;
+        let session = managed_session_id(&claims)?.ok_or_else(||Status::permission_denied("managed session required"))?;
+        let agent = claims.subject_id().map_err(|_|Status::unauthenticated(INVALID_CREDENTIALS))?;
+        managed::authorize_session(&self.db,agent,session).await?;
+        crate::api::static_directory_imports::write_chunk(&self.db,agent,session,chunk).await?;
+        Ok(Response::new(()))
+    }
+
     async fn read_site_content(
         &self,
         request: Request<pingwaf_proto::ReadSiteContentRequest>,
@@ -678,10 +688,10 @@ impl ControlPlaneTrait for ControlPlaneService {
         let agent = claims.subject_id().map_err(|_| Status::unauthenticated(INVALID_CREDENTIALS))?;
         let session = managed_session_id(&claims)?.ok_or_else(|| Status::permission_denied("managed session required"))?;
         let site = Uuid::parse_str(&request.site_id).map_err(|_| Status::invalid_argument("invalid site id"))?;
-        if request.offset >= pingwaf_content::MAX_UPLOAD as u32 || request.digest.len() != 64 {
+        if request.offset >= pingwaf_content::MAX_MANAGED_ARCHIVE as u32 || request.digest.len() != 64 {
             return Err(Status::invalid_argument("invalid content range or digest"));
         }
-        managed::content_chunk(&self.db, agent, session, site, request.digest, request.offset)
+        managed::content_chunk(&self.db, agent, session, site, request.digest, request.offset, request.supports_large_site_archives)
             .await.map(Response::new)
     }
 
@@ -718,7 +728,7 @@ impl ControlPlaneTrait for ControlPlaneService {
         })?;
         let manual_request = self.agents.manual_request(agent_id, session_id).await;
         let mut snapshot =
-            managed::build_snapshot(&self.db, agent_id, session_id, request.supports_site_handlers, request.supports_site_archives, request.supports_page_integrity, request.supports_dynamic_pages, request.supports_panel_listeners).await?;
+            managed::build_snapshot(&self.db, agent_id, session_id, request.supports_site_handlers, request.supports_site_archives, request.supports_page_integrity, request.supports_dynamic_pages, request.supports_panel_listeners, request.supports_large_site_archives).await?;
         // Never grant a lease beyond the issuing credential's expiry. Client
         // time spent in transit is charged against, not added to, this bound.
         let remaining = claims
@@ -3952,6 +3962,7 @@ async fn persist_snapshot_sync(
                     WHERE g.agent_id=$1 AND g.session_id=$3 AND g.generation=$4 AND a.id=1 AND a.epoch=$5)",
                 [agent.into(), report.applied_config_hash.clone().into(), session.into(), generation.into(), epoch.into()])).await?;
         }
+        crate::api::static_operations::snapshot_applied(&tx,agent,session,epoch,generation,report).await?;
         tx.commit().await
     }.await;
     if let Err(error) = result {

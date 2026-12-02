@@ -6270,7 +6270,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-content"
-version = "0.33.14"
+version = "0.33.15"
 dependencies = [
  "brotli 9.1.3",
  "flate2",

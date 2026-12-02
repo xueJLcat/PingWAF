@@ -747,6 +747,94 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires a fresh disposable PostgreSQL database"]
+    async fn restores_large_managed_archive_from_its_backup_attachment_postgres() {
+        use crate::config_restore::{
+            RestoreOptions, apply_restore, prepare_restore,
+        };
+        use sea_orm::TransactionTrait;
+        use sea_orm_migration::MigratorTrait;
+        use sha2::{Digest, Sha256};
+        use std::io::{Cursor, Write};
+        let db = sea_orm::Database::connect(
+            std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        let fresh = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT to_regclass('sites') IS NULL AS fresh",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(fresh.try_get::<bool>("", "fresh").unwrap());
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let user = Uuid::new_v4();
+        let site = Uuid::new_v4();
+        let mut pack = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        pack.start_file("index.html", opts).unwrap();
+        pack.write_all(&vec![b'z'; pingwaf_content::MAX_UPLOAD])
+            .unwrap();
+        let archive = pack.finish().unwrap().into_inner();
+        assert!(archive.len() > pingwaf_content::MAX_UPLOAD);
+        let digest = hex::encode(Sha256::digest(&archive));
+        db.execute_unprepared(&format!("INSERT INTO users(id,email,password_hash,created_at,updated_at)
+            VALUES('{user}','large-zip@example.test','unused',now(),now());
+            INSERT INTO sites(id,user_id,name,domain,ingress_port,ingress_protocol,status,site_handler,created_at,updated_at)
+            VALUES('{site}','{user}','large','large.example.test',18088,'http','paused',jsonb_build_object('kind','zip','digest','{digest}'),now(),now());")).await.unwrap();
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO static_releases(site_id,digest,archive) VALUES($1,$2,$3)",
+            [site.into(), digest.clone().into(), archive.clone().into()],
+        ))
+        .await
+        .unwrap();
+        let scope = VersionScope::Site(site);
+        let snapshot = crate::config_history::capture_site_snapshot(&db, site)
+            .await
+            .unwrap();
+        let tx = db.begin().await.unwrap();
+        let backup = create_pre_restore_record_in_transaction(
+            &tx,
+            scope,
+            &Uuid::new_v4().to_string(),
+            None,
+            &[site],
+        )
+        .await
+        .unwrap();
+        tx.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM static_releases WHERE site_id=$1",
+            [site.into()],
+        ))
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let tx = db.begin().await.unwrap();
+        let plan = prepare_restore(
+            &tx,
+            scope,
+            &snapshot,
+            RestoreOptions {
+                source_backup_id: Some(backup.id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        apply_restore(&tx, plan).await.unwrap();
+        tx.commit().await.unwrap();
+        let row=db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+            "SELECT archive FROM static_releases WHERE site_id=$1 AND digest=$2",[site.into(),digest.into()])).await.unwrap().unwrap();
+        assert_eq!(row.try_get::<Vec<u8>>("", "archive").unwrap(), archive);
+    }
+
+    #[tokio::test]
     #[ignore = "requires an isolated PostgreSQL database"]
     async fn backup_upload_lease_postgres() {
         use sea_orm::PaginatorTrait;

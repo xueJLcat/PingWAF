@@ -670,8 +670,13 @@ async fn directory_users(state: &AppState, id: Uuid) -> Result<std::collections:
 }
 
 async fn static_roots(State(state): State<AppState>, current: AuthUser, Path(id): Path<Uuid>) -> Result<Json<serde_json::Value>, ApiError> {
-    let report = root_report(&state, id, &current).await?;
+    current.require_admin().map_err(ApiError::from)?;
+    load_agent(&state, id, &current).await?;
+    let inventory = state.agents.ingress_listeners(id, std::time::Duration::from_secs(90)).await
+        .ok_or_else(|| ApiError::Conflict("节点离线或缺少目录清单".into()))?;
+    let report = inventory.static_root_registry.ok_or_else(|| ApiError::Conflict("节点尚未启用静态目录管理".into()))?;
     Ok(Json(serde_json::json!({"revision":report.revision,"paths":report.paths,"public_root":report.public_root,
+        "digests":inventory.static_directories,"supports_directory_import":inventory.supports_directory_import,
         "last_command":report.last_command,"last_error":report.last_error,"sites":directory_users(&state,id).await?})))
 }
 

@@ -307,7 +307,7 @@ async fn verify_ip_group_key_migration(db: &sea_orm::DatabaseConnection) {
     migration.up(&SchemaManager::new(&txn)).await.unwrap();
 
     let keys = txn
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Postgres,
             "SELECT group_key FROM ip_groups ORDER BY id".to_string(),
         ))

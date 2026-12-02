@@ -829,7 +829,7 @@ impl AgentRegistry {
             .collect()
     }
 
-    pub(super) async fn session_ingress(&self, id: Uuid, session: Uuid) -> Option<IngressListeners> {
+    pub(crate) async fn session_ingress(&self, id: Uuid, session: Uuid) -> Option<IngressListeners> {
         let inner = self.inner.read().await;
         let (at, report) = inner.connected.get(&id)
             .filter(|connection| connection.session == Some(session))?
@@ -1624,6 +1624,8 @@ mod tests {
         let (stream, _) =
             registry.connect_session(agent, sender, Some(session)).await;
         let bound = IngressListeners {
+            supports_directory_import: false,
+            supports_large_site_archives: false,
             panel: None,
             supports_site_handlers: false,
                 supports_site_archives: false,
@@ -1694,6 +1696,8 @@ mod tests {
         let (sender, _receiver) = mpsc::channel(1);
         let (first, _) = registry.connect(agent, sender).await;
         let mut report = IngressListeners {
+            supports_directory_import: false,
+            supports_large_site_archives: false,
             panel: None,
             supports_site_handlers: false,
                 supports_site_archives: false,

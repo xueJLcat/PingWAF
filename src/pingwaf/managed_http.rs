@@ -1515,6 +1515,8 @@ mod tests {
                 }),
                 supports_site_handlers: false,
                 supports_site_archives: false,
+                supports_large_site_archives: false,
+                supports_directory_import: false,
                 static_directories: Default::default(),
             prepared_directories: Vec::new(),
             static_root_registry: None,

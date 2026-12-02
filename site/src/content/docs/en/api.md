@@ -8,6 +8,8 @@ Explicit ingress sites are identified by UUID. Site writes accept `ingress_port`
 
 ## REST
 
+The **Static sites** console uses site-scoped immutable releases, private file workspaces and node directory import jobs. Administrators preview an exact draft revision before publishing. Query `GET /api/v1/static-site-operations/{id}` to track individual node receipts after publication or withdrawal.
+
 Every endpoint lives under `/api/v1` on the control-plane address, `https://<host>:9080/api/v1`. Authentication is a bearer access token:
 
 ```bash

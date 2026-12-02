@@ -452,6 +452,11 @@ async fn merge_row<C: ConnectionTrait>(
             }
         },
         "ip_groups" => {
+            if merged.get("group_key").and_then(Value::as_str).is_none_or(str::is_empty) {
+                if let (Some(name),Some(id))=(merged["name"].as_str(),uuid_field(&merged,"id")) {
+                    merged["group_key"]=json!(crate::api::ip_groups::make_group_key(name,id));
+                }
+            }
             if let Some(base) = base {
                 for field in ["last_synced_at", "last_sync_error"] {
                     if base.get(field).is_some() {
@@ -932,6 +937,8 @@ async fn check_restore_ingress<C: ConnectionTrait>(
     }
     let mut claims = Vec::new();
     let mut zip_releases = Vec::new();
+    let mut static_content = std::collections::HashSet::<Uuid>::new();
+    let mut large_archives = std::collections::HashSet::<Uuid>::new();
     let mut assignments = Vec::new();
     for row in sites.into_iter().flat_map(|table| &table.rows) {
         let fields: crate::api::sites::IngressFields =
@@ -959,6 +966,9 @@ async fn check_restore_ingress<C: ConnectionTrait>(
             let owner = uuid_field(row, "user_id").ok_or_else(|| {
                 DbErr::Custom("invalid restored site owner".into())
             })?;
+            if matches!(handler, Some(crate::models::site_handler::SiteHandler::Static { .. } | crate::models::site_handler::SiteHandler::Zip { .. })) {
+                static_content.insert(id);
+            }
             assignments.push((
                 id,
                 owner,
@@ -990,6 +1000,14 @@ async fn check_restore_ingress<C: ConnectionTrait>(
                 "matching uploaded static release is unavailable for site {id}"
             ))));
         }
+        let rows = db.query_all_raw(statement(db, "
+            SELECT z.id FROM jsonb_to_recordset($1) AS z(id uuid,digest text)
+            WHERE EXISTS (SELECT FROM static_releases r WHERE r.site_id=z.id AND r.digest=z.digest
+                           AND octet_length(r.archive)>$3)
+               OR EXISTS (SELECT FROM backup_zip_releases b JOIN backup_zip_objects o USING(backup_id,digest)
+                           WHERE b.backup_id=$2 AND b.site_id=z.id AND b.digest=z.digest AND octet_length(o.archive)>$3)",
+            vec![json!(zip_releases).into(),plan.source_backup_id.into(),(pingwaf_content::MAX_UPLOAD as i32).into()])).await?;
+        for row in rows { large_archives.insert(row.try_get("", "id")?); }
     }
     let tls = plan
         .tables
@@ -1094,7 +1112,7 @@ async fn check_restore_ingress<C: ConnectionTrait>(
     }
     for (id, owner, port, protocol, active) in assignments {
         crate::grpc::check_assigned_ingress(
-            db, agents, id, owner, port, &protocol, active,
+            db, agents, id, owner, port, &protocol, active, static_content.contains(&id), large_archives.contains(&id),
         )
         .await
         .map_err(RestoreError::Ingress)?;
