@@ -92,7 +92,7 @@ export const staticApi = {
     page_size: number
   }) => apiClient.get<Page<Site>>('/sites', { query: { ...query, site_type: 'static' } }),
   counts: (ids: string[]) =>
-    apiClient.post<Record<string, { nodes_total: number; nodes_applied: number }>>(
+    apiClient.post<Record<string, { nodes_total: number; nodes_applied: number; nodes_withdrawn: number }>>(
       '/sites/deployment-summaries',
       ids,
     ),

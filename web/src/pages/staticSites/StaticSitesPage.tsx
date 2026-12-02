@@ -153,6 +153,8 @@ function SiteList() {
               const count = counts.data?.[s.id]
               const handler = s.site_handler
               const isDir = handler?.kind === 'static'
+              const paused = s.status === 'paused'
+              const waiting = paused && count && count.nodes_withdrawn < count.nodes_total
               return (
                 <li className="space-y-2 py-3" key={s.id}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -172,12 +174,12 @@ function SiteList() {
                     </div>
                     <div className="flex flex-wrap gap-3">
                       <span>
-                        {t('status.' + s.status)} ·{' '}
+                        {waiting ? t('staticSites.state.revoking') : t('status.' + s.status)} ·{' '}
                         {count?.nodes_total === 0
                           ? t('staticSites.unassigned')
                           : count
-                            ? t('staticSites.nodeCount', {
-                                applied: count.nodes_applied,
+                            ? t(paused ? 'staticSites.withdrawnCount' : 'staticSites.nodeCount', {
+                                applied: paused ? count.nodes_withdrawn : count.nodes_applied,
                                 total: count.nodes_total,
                               })
                             : '—'}
@@ -260,11 +262,12 @@ function MyDrafts() {
 function OperationRow({ row }: { row: Operation }) {
   const { t } = useTranslation()
   const isDelete = ['delete', 'withdraw', 'withdrawal'].includes(row.kind)
+  const label = isDelete ? 'deleteSite' : row.kind === 'pause' ? 'pauseSite' : 'publish'
   return (
     <article className="space-y-2 rounded border border-line p-3">
       <h3>
         <Link className={link} to={'/static-sites/operations/' + row.id}>
-          {row.domain} · {t('staticSites.' + (isDelete ? 'deleteSite' : 'publish'))}
+          {row.domain} · {t('staticSites.' + label)}
         </Link>
       </h3>
       <p className="text-sm">
@@ -279,7 +282,7 @@ function OperationRow({ row }: { row: Operation }) {
       <ul>
         {row.targets.map((n) => (
           <li key={n.node_id} className="break-all">
-            {n.name} · {n.node_id} · {t('staticSites.state.' + n.state, { defaultValue: n.state })} ·{' '}
+            {n.name} · {n.node_id} · {t('staticSites.state.' + (row.kind === 'pause' && n.state === 'pending' ? 'revoking' : n.state), { defaultValue: n.state })} ·{' '}
             {n.entries.map((e) => e.protocol + ':' + e.port).join(', ')}
             {n.observed_at && (
               <span>
