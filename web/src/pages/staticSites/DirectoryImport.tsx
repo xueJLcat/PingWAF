@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { staticApi, type DirectoryImport } from '@/api/staticSites'
@@ -91,6 +91,7 @@ export function ImportJob({
 }) {
   const { t } = useTranslation()
   const navigate = useNavigate()
+  const client = useQueryClient()
   const [confirmed, confirm] = useState(false)
   const job = useQuery({
     queryKey: ['static-import', jobId],
@@ -107,6 +108,7 @@ export function ImportJob({
         confirm_current_source: confirmed,
       }),
     onSuccess: (w) => {
+      void client.invalidateQueries({ queryKey: ['static-drafts-list'] })
       onComplete?.()
       navigate('/static-sites/workspaces/' + w.id, { replace: true })
     },

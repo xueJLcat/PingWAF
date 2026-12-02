@@ -4,7 +4,7 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { staticApi, releasePath, type Workspace } from '@/api/staticSites'
 import { apiClient } from '@/api/client'
-import { sitesApi } from '@/api/sites'
+import { siteKeys, sitesApi } from '@/api/sites'
 import type { CreateSiteRequest, Site } from '@/api/types'
 import { useCanWrite } from '@/hooks'
 import { SiteDeploymentPanel } from '@/components/SiteDeploymentPanel'
@@ -25,7 +25,7 @@ type Intent =
 export function StaticSitePage() {
   const { siteId = '' } = useParams()
   const { t } = useTranslation()
-  const site = useQuery({ queryKey: ['static-site', siteId], queryFn: () => sitesApi.get(siteId) })
+  const site = useQuery({ queryKey: siteKeys.detail(siteId), queryFn: () => sitesApi.get(siteId) })
   if (site.error) return <ErrorState error={site.error} />
   if (!site.data) return <p>{t('common.loading')}</p>
   const kind = site.data.site.site_handler?.kind
@@ -66,10 +66,11 @@ function Content({ site }: { site: Site }) {
   const options = useIngress(site.id, canWrite)
   const op = useMutation({ mutationFn: (fn: () => Promise<void>) => fn() })
   function opened(w: Workspace) {
+    void client.invalidateQueries({ queryKey: ['static-drafts-list'] })
     navigate('/static-sites/workspaces/' + w.id)
   }
   function invalidate() {
-    void client.invalidateQueries({ queryKey: ['static-site', site.id] })
+    void client.invalidateQueries({ queryKey: ['static-operations', 'list'] })
     void client.invalidateQueries({ queryKey: ['static-sites'] })
     void client.invalidateQueries({ queryKey: ['sites'] })
     void client.invalidateQueries({ queryKey: ['static-versions', site.id] })

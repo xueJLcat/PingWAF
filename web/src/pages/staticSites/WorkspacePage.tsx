@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { staticApi, type Workspace, type Preview } from '@/api/staticSites'
-import { sitesApi } from '@/api/sites'
+import { siteKeys, sitesApi } from '@/api/sites'
 import { PageHeader } from '@/components/PageHeader'
 import { Button } from '@/components/ui/Button'
 import { Select } from '@/components/ui/Select'
@@ -38,7 +38,7 @@ function Editor({ w }: { w: Workspace }) {
     return () => window.clearTimeout(timer)
   }, [approval])
   const site = useQuery({
-    queryKey: ['static-site', w.site_id],
+    queryKey: siteKeys.detail(w.site_id ?? ''),
     queryFn: () => sitesApi.get(w.site_id!),
     enabled: !!w.site_id,
   })
@@ -90,6 +90,8 @@ function Editor({ w }: { w: Workspace }) {
       void client.invalidateQueries({ queryKey: ['static-sites'] })
       void client.invalidateQueries({ queryKey: ['static-drafts-list'] })
       void client.invalidateQueries({ queryKey: ['sites'] })
+      void client.invalidateQueries({ queryKey: ['static-versions', result.site_id] })
+      void client.invalidateQueries({ queryKey: ['static-operations', 'list'] })
       navigate('/static-sites/operations/' + result.operation_id, { replace: true })
     },
   })

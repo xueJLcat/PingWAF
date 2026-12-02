@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useLocation, useNavigate, useSearchParams, Link } from 'react-router-dom'
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { PageHeader } from '@/components/PageHeader'
 import { Button } from '@/components/ui/Button'
@@ -18,6 +18,7 @@ export function NewSitePage() {
   const { t } = useTranslation()
   const [params] = useSearchParams()
   const navigate = useNavigate()
+  const client = useQueryClient()
   const [form, setForm] = useState(() => initialForm())
   const [mode, setMode] = useState(params.has('directory') ? 'directory' : 'files')
   const [file, setFile] = useState<File>()
@@ -38,6 +39,9 @@ export function NewSitePage() {
           ...site,
           site_handler: { kind: 'static', directory_id: source.directory, digest: source.digest },
         })
+        void client.invalidateQueries({ queryKey: ['sites'] })
+        void client.invalidateQueries({ queryKey: ['static-sites'] })
+        void client.invalidateQueries({ queryKey: ['static-operations', 'list'] })
         navigate('/static-sites/' + result.id)
         return
       }
@@ -54,6 +58,7 @@ export function NewSitePage() {
       try {
         if (file && mode === 'zip') uploadId = (await sitesApi.uploadArchive(file)).id
         const w = await staticApi.create({ site, upload_id: uploadId })
+        void client.invalidateQueries({ queryKey: ['static-drafts-list'] })
         navigate('/static-sites/workspaces/' + w.id)
       } finally {
         if (uploadId) void sitesApi.discardArchive(uploadId).catch(() => undefined)
