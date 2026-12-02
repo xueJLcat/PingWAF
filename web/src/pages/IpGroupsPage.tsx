@@ -27,6 +27,7 @@ import { useCanWrite, useSitesList } from '@/hooks'
 import { formatDateTime, formatRelative } from '@/lib/format'
 import type {
   CreateIpGroupRequest,
+  UpdateIpGroupRequest,
   IpGroupResponse,
   Site,
 } from '@/api/types'
@@ -446,24 +447,21 @@ function GroupDialog({ initial, sites, onClose, onSaved }: GroupDialogProps) {
   const [isGlobal, setIsGlobal] = useState(initial?.is_global ?? true)
   const [sourceUrl, setSourceUrl] = useState(initial?.source_url ?? '')
   const [syncInterval, setSyncInterval] = useState(
-    String(initial?.sync_interval_minutes ?? SYNC_INTERVAL_DEFAULT),
+    String(initial ? initial.sync_interval_minutes ?? 0 : SYNC_INTERVAL_DEFAULT),
   )
   const [enabled, setEnabled] = useState(initial?.enabled ?? true)
   const [ipText, setIpText] = useState(initial?.ip_ranges.join('\n') ?? '')
-  const [selectedSites, setSelectedSites] = useState<Set<string>>(
-    () => new Set(),
-  )
+  const [siteDraft, setSiteDraft] = useState<Set<string> | null>(null)
 
   // Load associated sites for edit mode
-  useQuery({
+  const associatedSites = useQuery({
     queryKey: ipGroupKeys.sites(initial?.id ?? ''),
     queryFn: () => ipGroupsApi.listSites(initial!.id),
     enabled: isEdit && !isGlobal,
-    select: (data) => {
-      setSelectedSites(new Set(data.map((s) => s.id)))
-      return data
-    },
   })
+  const savedSites = useMemo(() => new Set(associatedSites.data?.map((s) => s.id)), [associatedSites.data])
+  const selectedSites = siteDraft ?? savedSites
+  const associationsReady = !isEdit || associatedSites.data !== undefined
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -488,19 +486,27 @@ function GroupDialog({ initial, sites, onClose, onSaved }: GroupDialogProps) {
           : 0
       }
 
-      if (isEdit && initial) {
-        await ipGroupsApi.update(initial.id, payload)
-        if (!isGlobal) {
-          await ipGroupsApi.setSites(
-            initial.id,
-            Array.from(selectedSites),
-          )
-        }
+      if (!isGlobal && siteDraft && (
+        siteDraft.size !== savedSites.size || [...siteDraft].some((id) => !savedSites.has(id))
+      )) {
+        payload.site_ids = Array.from(siteDraft)
+      }
+      if (initial) {
+        // A rename must not write an older address list over a concurrent append.
+        const changes: UpdateIpGroupRequest = { ...payload }
+        if (name.trim() === initial.name) delete changes.name
+        if (description.trim() === (initial.description ?? '')) delete changes.description
+        else changes.description = description.trim()
+        if (JSON.stringify(ipRanges) === JSON.stringify(initial.ip_ranges)) delete changes.ip_ranges
+        if (action === initial.action) delete changes.action
+        if (isGlobal === initial.is_global) delete changes.is_global
+        if (enabled === initial.enabled) delete changes.enabled
+        if (sourceUrl.trim() === (initial.source_url ?? '')) delete changes.source_url
+        else if (!isBuiltin) changes.source_url = sourceUrl.trim()
+        if (changes.sync_interval_minutes === (initial.sync_interval_minutes ?? 0)) delete changes.sync_interval_minutes
+        if (Object.keys(changes).length) await ipGroupsApi.update(initial.id, changes)
       } else {
-        const created = await ipGroupsApi.create(payload)
-        if (!isGlobal) {
-          await ipGroupsApi.setSites(created.id, Array.from(selectedSites))
-        }
+        await ipGroupsApi.create(payload)
       }
     },
     onSuccess: () => {
@@ -535,8 +541,8 @@ function GroupDialog({ initial, sites, onClose, onSaved }: GroupDialogProps) {
     ipValidation.invalid.length === 0
 
   const toggleSite = (id: string) =>
-    setSelectedSites((prev) => {
-      const next = new Set(prev)
+    setSiteDraft((prev) => {
+      const next = new Set(prev ?? savedSites)
       if (next.has(id)) next.delete(id)
       else next.add(id)
       return next
@@ -545,7 +551,7 @@ function GroupDialog({ initial, sites, onClose, onSaved }: GroupDialogProps) {
   return (
     <Dialog
       open
-      onClose={onClose}
+      onClose={saveMutation.isPending ? () => undefined : onClose}
       title={
         isEdit
           ? t('pages.ipGroups.editTitle')
@@ -624,7 +630,14 @@ function GroupDialog({ initial, sites, onClose, onSaved }: GroupDialogProps) {
           </label>
         </div>
 
-        {!isGlobal && sites.length > 0 && (
+        {!isGlobal && associatedSites.isError && (
+          <ErrorState variant="inline" error={associatedSites.error}
+            onRetry={() => void associatedSites.refetch()} retrying={associatedSites.isFetching} />
+        )}
+        {!isGlobal && !associationsReady && associatedSites.isFetching && (
+          <p role="status">{t('common.loading')}</p>
+        )}
+        {!isGlobal && associationsReady && sites.length > 0 && (
           <div>
             <label className="mb-1 block text-sm font-medium text-fg">
               {t('pages.ipGroups.fieldSites')}
@@ -676,12 +689,13 @@ function GroupDialog({ initial, sites, onClose, onSaved }: GroupDialogProps) {
         )}
 
         <div className="flex justify-end gap-2 pt-2">
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" onClick={onClose} disabled={saveMutation.isPending}>
             {t('common.cancel')}
           </Button>
           <Button
             variant="primary"
-            disabled={!canSave}
+            disabled={!canSave || saveMutation.isPending || (Boolean(initial?.is_global) && !isGlobal && !associationsReady)}
+            loading={saveMutation.isPending}
             onClick={() => saveMutation.mutate()}
           >
             {isEdit ? t('common.save') : t('common.create')}

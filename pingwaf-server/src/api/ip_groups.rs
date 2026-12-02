@@ -7,14 +7,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, QueryTrait, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
+    TransactionTrait,
 };
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::api::common::{
-    load_site_write, non_empty, parse_uuid, require_write, Page, Pagination,
+    Page, Pagination, load_site_write, non_empty, parse_uuid, require_write,
 };
 use crate::api::error::ApiError;
 use crate::api::sites::touch_site;
@@ -74,6 +75,7 @@ pub struct ListQuery {
 #[derive(Debug, Deserialize)]
 pub struct CreateRequest {
     pub name: String,
+    pub site_ids: Option<Vec<String>>,
     #[serde(default)]
     pub description: Option<String>,
     pub ip_ranges: Vec<String>,
@@ -93,6 +95,7 @@ pub struct CreateRequest {
 
 #[derive(Debug, Deserialize, Default)]
 pub struct UpdateRequest {
+    pub site_ids: Option<Vec<String>>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -118,6 +121,11 @@ pub struct SetSitesRequest {
     pub site_ids: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct AppendRangeRequest {
+    range: String,
+}
+
 /// Routes contributed to `/api/v1`.
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -131,11 +139,14 @@ pub fn routes() -> Router<AppState> {
             get(list_sites).put(set_sites),
         )
         .route("/ip-groups/{group_id}/sync", post(sync_now))
+        .route("/ip-groups/{group_id}/ranges", post(append_range))
 }
+
+const MAX_IP_RANGES: usize = 10_000;
 
 /// Validates IP/CIDR ranges (basic format check).
 fn validate_ip_ranges(ranges: &[String]) -> Result<Vec<String>, ApiError> {
-    if ranges.len() > 10000 {
+    if ranges.len() > MAX_IP_RANGES {
         return Err(ApiError::BadRequest(
             "an IP group may contain at most 10000 IP ranges".to_string(),
         ));
@@ -292,6 +303,7 @@ async fn create(
     } else {
         None
     };
+    let txn = state.db.begin().await?;
     let model = ip_groups::ActiveModel {
         id: Set(Uuid::new_v4()),
         name: Set(payload.name.trim().to_string()),
@@ -311,8 +323,14 @@ async fn create(
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
     }
-    .insert(&state.db)
+    .insert(&txn)
     .await?;
+    if let Some(ids) = payload.site_ids {
+        replace_group_sites(&txn, &model, &ids, &_current).await?;
+    }
+    let affected = affected_sites(&txn, model.id, model.is_global).await?;
+    txn.commit().await?;
+    notify_group_sites(&state, affected, Some(&_current.email)).await;
 
     tracing::info!(group_id = %model.id, name = %model.name, "IP group created");
 
@@ -343,7 +361,8 @@ async fn update(
 ) -> Result<Json<ip_groups::Model>, ApiError> {
     require_write(&_current)?;
     let target = parse_uuid(&group_id, "IP group id")?;
-    let row = find_group(&state, target).await?;
+    let txn = state.db.begin().await?;
+    let row = lock_group(&txn, target).await?;
     if row.subscription_kind.as_deref() == Some(subscription_kind::BUILTIN)
         && payload.source_url.is_some()
     {
@@ -352,6 +371,7 @@ async fn update(
                 .to_string(),
         ));
     }
+    let was_global = row.is_global;
     let mut active: ip_groups::ActiveModel = row.into();
 
     if let Some(name) = non_empty(&payload.name) {
@@ -401,9 +421,19 @@ async fn update(
     }
     active.updated_at = Set(chrono::Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&txn).await?;
+    let mut affected = match payload.site_ids {
+        Some(ids) => {
+            replace_group_sites(&txn, &updated, &ids, &_current).await?
+        },
+        None => vec![],
+    };
+    affected.extend(
+        affected_sites(&txn, target, was_global || updated.is_global).await?,
+    );
+    txn.commit().await?;
     tracing::info!(group_id = %target, "IP group updated");
-    propagate_group_change(&state, target, Some(&_current.email)).await;
+    notify_group_sites(&state, affected, Some(&_current.email)).await;
 
     Ok(Json(updated))
 }
@@ -416,13 +446,14 @@ async fn remove(
 ) -> Result<Response, ApiError> {
     require_write(&_current)?;
     let target = parse_uuid(&group_id, "IP group id")?;
-    find_group(&state, target).await?;
+    let txn = state.db.begin().await?;
+    let group = lock_group(&txn, target).await?;
 
     // The foreign key would reject the delete as well; checking first turns
     // the raw constraint error into something the operator can act on.
     let gating_routes = site_routes::Entity::find()
         .filter(site_routes::Column::IpGroupId.eq(target))
-        .count(&state.db)
+        .count(&txn)
         .await?;
     if gating_routes > 0 {
         return Err(ApiError::BadRequest(format!(
@@ -430,12 +461,12 @@ async fn remove(
         )));
     }
 
-    ip_groups::Entity::delete_by_id(target)
-        .exec(&state.db)
-        .await?;
+    let affected = affected_sites(&txn, target, group.is_global).await?;
+    ip_groups::Entity::delete_by_id(target).exec(&txn).await?;
+    txn.commit().await?;
 
     tracing::info!(group_id = %target, "IP group deleted");
-    propagate_group_change(&state, target, Some(&_current.email)).await;
+    notify_group_sites(&state, affected, Some(&_current.email)).await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -446,9 +477,18 @@ async fn remove(
 /// as their verified-bot source. Used to push config updates after a group
 /// mutation.
 async fn affected_sites(
-    db: &sea_orm::DatabaseConnection,
+    db: &impl sea_orm::ConnectionTrait,
     group_id: Uuid,
+    global: bool,
 ) -> Result<Vec<Uuid>, sea_orm::DbErr> {
+    if global {
+        return site::Entity::find()
+            .select_only()
+            .column(site::Column::Id)
+            .into_tuple()
+            .all(db)
+            .await;
+    }
     let associated = ip_group_sites::Entity::find()
         .filter(ip_group_sites::Column::IpGroupId.eq(group_id))
         .select_only()
@@ -501,29 +541,18 @@ async fn affected_sites(
             .map(|(site_id, _)| site_id),
     );
 
-    ids.sort();
-    ids.dedup();
     Ok(ids)
 }
 
 /// Touches and notifies every site affected by a group change. Best-effort:
 /// the mutation itself already succeeded, so failures only warn.
-async fn propagate_group_change(
+async fn notify_group_sites(
     state: &AppState,
-    group_id: Uuid,
+    mut site_ids: Vec<Uuid>,
     actor: Option<&str>,
 ) {
-    let site_ids = match affected_sites(&state.db, group_id).await {
-        Ok(ids) => ids,
-        Err(err) => {
-            tracing::warn!(
-                group_id = %group_id,
-                error = %err,
-                "failed to resolve sites affected by IP group change"
-            );
-            return;
-        },
-    };
+    site_ids.sort_unstable();
+    site_ids.dedup();
     for sid in site_ids {
         if let Err(err) = touch_site(state, sid).await {
             tracing::warn!(
@@ -565,15 +594,32 @@ async fn list_sites(
 
 /// `PUT /api/v1/ip-groups/{group_id}/sites`
 async fn set_sites(
-    State(state): State<AppState>,
-    _current: AuthUser,
-    Path(group_id): Path<String>,
+    state: State<AppState>,
+    current: AuthUser,
+    group_id: Path<String>,
     Json(payload): Json<SetSitesRequest>,
 ) -> Result<Response, ApiError> {
-    require_write(&_current)?;
-    let target = parse_uuid(&group_id, "IP group id")?;
-    let group = find_group(&state, target).await?;
+    let _ = update(
+        state,
+        current,
+        group_id,
+        Json(UpdateRequest {
+            site_ids: Some(payload.site_ids),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
 
+/// The caller has inserted or locked the group within this transaction.
+/// Return the previous sites so removed associations also receive an update.
+async fn replace_group_sites(
+    txn: &DatabaseTransaction,
+    group: &ip_groups::Model,
+    ids: &[String],
+    current: &AuthUser,
+) -> Result<Vec<Uuid>, ApiError> {
     if group.is_global {
         return Err(ApiError::BadRequest(
             "global IP groups cannot be associated with specific sites"
@@ -581,57 +627,87 @@ async fn set_sites(
         ));
     }
 
-    let site_ids: Vec<Uuid> = payload
-        .site_ids
+    let mut site_ids: Vec<Uuid> = ids
         .iter()
         .map(|s| parse_uuid(s, "site id"))
         .collect::<Result<Vec<_>, _>>()?;
+    site_ids.sort_unstable();
+    site_ids.dedup();
 
     for sid in &site_ids {
-        load_site_write(&state.db, *sid, &_current).await?;
+        load_site_write(txn, *sid, current).await?;
     }
 
     let old_site_ids: Vec<Uuid> = ip_group_sites::Entity::find()
-        .filter(ip_group_sites::Column::IpGroupId.eq(target))
+        .filter(ip_group_sites::Column::IpGroupId.eq(group.id))
         .select_only()
         .column(ip_group_sites::Column::SiteId)
         .into_tuple()
-        .all(&state.db)
+        .all(txn)
         .await?;
 
     ip_group_sites::Entity::delete_many()
-        .filter(ip_group_sites::Column::IpGroupId.eq(target))
-        .exec(&state.db)
+        .filter(ip_group_sites::Column::IpGroupId.eq(group.id))
+        .exec(txn)
         .await?;
 
     let timestamp = chrono::Utc::now();
     for sid in &site_ids {
         let assoc = ip_group_sites::ActiveModel {
-            ip_group_id: Set(target),
+            ip_group_id: Set(group.id),
             site_id: Set(*sid),
             created_at: Set(timestamp),
         };
-        assoc.insert(&state.db).await?;
+        assoc.insert(txn).await?;
     }
 
-    tracing::info!(
-        group_id = %target,
-        site_count = payload.site_ids.len(),
-        "IP group sites updated"
-    );
+    Ok(old_site_ids)
+}
 
-    // Sites losing the association need the same push as the ones gaining
-    // it: their bundles change in both directions.
-    let mut affected = old_site_ids;
-    affected.extend_from_slice(&site_ids);
-    affected.sort();
-    affected.dedup();
-    for sid in affected {
-        touch_site(&state, sid).await?;
-        notify_config_changed(&state, sid, Some(&_current.email)).await;
+async fn lock_group(
+    txn: &DatabaseTransaction,
+    id: Uuid,
+) -> Result<ip_groups::Model, ApiError> {
+    ip_groups::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("IP group {id} not found")))
+}
+
+/// `POST /api/v1/ip-groups/{group_id}/ranges`
+async fn append_range(
+    State(state): State<AppState>,
+    current: AuthUser,
+    Path(group_id): Path<String>,
+    Json(payload): Json<AppendRangeRequest>,
+) -> Result<Json<ip_groups::Model>, ApiError> {
+    require_write(&current)?;
+    let target = parse_uuid(&group_id, "IP group id")?;
+    let range = validate_ip_ranges(&[payload.range])?
+        .pop()
+        .ok_or_else(|| ApiError::BadRequest("range is required".to_string()))?;
+    let txn = state.db.begin().await?;
+    let mut row = lock_group(&txn, target).await?;
+    if row.ip_ranges.contains(&range) {
+        txn.commit().await?;
+        return Ok(Json(row));
     }
-
-    Ok(StatusCode::NO_CONTENT.into_response())
+    if row.ip_ranges.len() >= MAX_IP_RANGES {
+        return Err(ApiError::BadRequest(
+            "an IP group may contain at most 10000 IP ranges".to_string(),
+        ));
+    }
+    let mut ranges = std::mem::take(&mut row.ip_ranges);
+    ranges.push(range);
+    let mut active: ip_groups::ActiveModel = row.into();
+    active.ip_ranges = Set(ranges);
+    active.updated_at = Set(chrono::Utc::now());
+    let updated = active.update(&txn).await?;
+    let affected = affected_sites(&txn, target, updated.is_global).await?;
+    txn.commit().await?;
+    notify_group_sites(&state, affected, Some(&current.email)).await;
+    Ok(Json(updated))
 }
 
 /// `POST /api/v1/ip-groups/{group_id}/sync` — trigger a manual sync from the
@@ -699,7 +775,7 @@ async fn sync_subscription(
                 None => {
                     return Err(
                         "IP group has no subscription source URL".to_string()
-                    )
+                    );
                 },
             };
             let client = crate::subscription::subscription_client();
@@ -721,7 +797,15 @@ async fn sync_subscription(
                 .await
                 .map_err(|err| err.to_string())?;
             if changed {
-                propagate_group_change(state, group.id, actor).await;
+                match affected_sites(&state.db, group.id, updated.is_global)
+                    .await
+                {
+                    Ok(ids) => notify_group_sites(state, ids, actor).await,
+                    Err(err) => {
+                        tracing::warn!(group_id = %group.id, error = %err,
+                        "failed to resolve sites affected by IP group change")
+                    },
+                }
             }
             tracing::info!(
                 group_id = %group.id,
@@ -810,7 +894,10 @@ async fn sync_due_groups(state: &AppState) -> Result<(), sea_orm::DbErr> {
         // subscription_kind is NULL) syncing after the upgrade.
         .filter(
             sea_orm::Condition::any()
-                .add(ip_groups::Column::SubscriptionKind.is_in([subscription_kind::BUILTIN, subscription_kind::URL]))
+                .add(ip_groups::Column::SubscriptionKind.is_in([
+                    subscription_kind::BUILTIN,
+                    subscription_kind::URL,
+                ]))
                 .add(ip_groups::Column::SourceUrl.is_not_null()),
         )
         .filter(ip_groups::Column::SyncIntervalMinutes.is_not_null())

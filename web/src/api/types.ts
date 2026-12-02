@@ -2777,6 +2777,8 @@ export interface IpGroupResponse extends IpGroup {
 
 export interface CreateIpGroupRequest {
   name: string
+  /** Non-global group associations; omitting this on update preserves them. */
+  site_ids?: string[]
   description?: string | null
   ip_ranges: string[]
   action?: IpGroupAction | string

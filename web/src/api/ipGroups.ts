@@ -28,6 +28,9 @@ export const ipGroupsApi = {
   update: (id: string, data: UpdateIpGroupRequest) =>
     apiClient.put<IpGroup>(`/ip-groups/${id}`, data),
 
+  appendRange: (id: string, range: string) =>
+    apiClient.post<IpGroup>(`/ip-groups/${id}/ranges`, { range }),
+
   delete: (id: string) =>
     apiClient.delete<void>(`/ip-groups/${id}`),
 

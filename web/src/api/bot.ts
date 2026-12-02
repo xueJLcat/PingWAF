@@ -6,32 +6,17 @@ import type { BotConfig, UpdateBotRequest } from './types'
  *
  * One per-site record: the toggle, the User-Agent analysis method, the action
  * for non-browser clients and a whitelist of verified-bot UA substrings. The
- * whole record is saved with a single PUT.
+ * API accepts partial updates. An explicit empty group ID clears the binding.
  */
 export const botApi = {
   get: (siteId: string) => apiClient.get<BotConfig>(`/sites/${siteId}/bot-protection`),
 
-  update: (siteId: string, data: UpdateBotRequest) =>
-    apiClient.put<BotConfig>(`/sites/${siteId}/bot-protection`, data),
-}
-
-/** Defaults matching the server-side `find_or_create` row. */
-export function defaultBotConfig(siteId: string): BotConfig {
-  return {
-    id: '',
-    site_id: siteId,
-    enabled: false,
-    ua_analysis: true,
-    js_detection: true,
-    tls_fingerprint: false,
-    behavioral_analysis: false,
-    action: 'challenge',
-    known_bots_whitelist: [],
-    ip_verification_enabled: false,
-    verified_ip_group_id: null,
-    dns_verification_enabled: false,
-    updated_at: '',
-  }
+  update: (siteId: string, changes: UpdateBotRequest) =>
+    apiClient.put<BotConfig>(`/sites/${siteId}/bot-protection`,
+      changes.verified_ip_group_id === null
+        ? { ...changes, verified_ip_group_id: '' }
+        : changes,
+    ),
 }
 
 /** Well-known good crawlers offered as one-click whitelist entries. */

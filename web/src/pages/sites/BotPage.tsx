@@ -23,7 +23,7 @@ import { Switch } from '@/components/ui/Switch'
 import { Badge } from '@/components/ui/Badge'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
-import { botApi, botKeys, defaultBotConfig, COMMON_KNOWN_BOTS } from '@/api/bot'
+import { botApi, botKeys, COMMON_KNOWN_BOTS } from '@/api/bot'
 import {
   aiCrawlApi,
   aiCrawlKeys,
@@ -40,19 +40,21 @@ import type {
   AiCrawlPolicyAction,
   AiCrawlPreview,
   AiCrawlSettings,
-  BotConfig,
+  UpdateBotRequest,
   UpdateAiCrawlSettingsRequest,
 } from '@/api/types'
 
 export function BotPage() {
+  const { siteId = '' } = useParams<{ siteId: string }>()
+  return <SiteBotSettings key={siteId} siteId={siteId} />
+}
+
+function SiteBotSettings({ siteId }: { siteId: string }) {
   const { t } = useTranslation()
   const toast = useToast()
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
-  const { siteId = '' } = useParams<{ siteId: string }>()
-
-  const [config, setConfig] = useState<BotConfig | null>(null)
-  const [dirty, setDirty] = useState(false)
+  const [draft, setDraft] = useState<UpdateBotRequest>({})
   const [newBot, setNewBot] = useState('')
 
   const configQuery = useQuery({
@@ -70,42 +72,25 @@ export function BotPage() {
   })
   const ipGroups = groupsQuery.data?.items ?? []
 
-  // Seed the form from the query (render-phase reset on new data / first
-  // failure), so nothing flashes stale values on the first paint.
   const serverConfig = configQuery.data
-  const loadFailed = configQuery.isError && Boolean(siteId)
-  // `null` until the first seed: cached query data present at mount must still
-  // reach the form.
-  const [sync, setSync] = useState<{ config: typeof serverConfig; failed: boolean } | null>(null)
-  if (!sync || sync.config !== serverConfig || sync.failed !== loadFailed) {
-    setSync({ config: serverConfig, failed: loadFailed })
-    if (serverConfig) {
-      setConfig(serverConfig)
-      setDirty(false)
-    } else if (loadFailed) {
-      setConfig(defaultBotConfig(siteId))
-    }
-  }
-
-  const patch = (part: Partial<BotConfig>) => {
-    setConfig((c) => (c ? { ...c, ...part } : c))
-    setDirty(true)
+  const config = serverConfig && { ...serverConfig, ...draft }
+  const dirty = Object.keys(draft).length > 0
+  const patch = (part: UpdateBotRequest) => {
+    if (!serverConfig) return
+    setDraft((previous) => {
+      const next = { ...previous, ...part }
+      for (const key of Object.keys(part) as (keyof UpdateBotRequest)[]) {
+        if (JSON.stringify(part[key]) === JSON.stringify(serverConfig[key])) delete next[key]
+      }
+      return next
+    })
   }
 
   const save = useMutation({
-    mutationFn: (payload: BotConfig) =>
-      botApi.update(siteId, {
-        enabled: payload.enabled,
-        ua_analysis: payload.ua_analysis,
-        action: payload.action,
-        known_bots_whitelist: payload.known_bots_whitelist,
-        ip_verification_enabled: payload.ip_verification_enabled,
-        verified_ip_group_id: payload.verified_ip_group_id,
-        dns_verification_enabled: payload.dns_verification_enabled,
-      }),
+    mutationFn: (changes: UpdateBotRequest) => botApi.update(siteId, changes),
     onSuccess: (saved) => {
-      setConfig(saved)
-      setDirty(false)
+      queryClient.setQueryData(botKeys.config(siteId), saved)
+      setDraft({})
       toast.success(t('pages.bot.saved'))
       void queryClient.invalidateQueries({ queryKey: botKeys.all(siteId) })
     },
@@ -166,9 +151,9 @@ export function BotPage() {
             {canWrite && (
               <Button
                 variant="primary"
-                disabled={!dirty || save.isPending}
+                disabled={!config || !dirty || save.isPending}
                 loading={save.isPending}
-                onClick={() => config && save.mutate(config)}
+                onClick={() => config && dirty && save.mutate(draft)}
               >
                 {t('common.save')}
               </Button>
@@ -185,6 +170,7 @@ export function BotPage() {
         />
       ) : config ? (
         <div className="flex flex-col gap-6">
+          <fieldset disabled={save.isPending} className="contents">
           <Card>
             <CardHeader title={t('pages.bot.detection')} description={t('pages.bot.detectionHint')} />
             <CardBody className="flex flex-col gap-5">
@@ -360,6 +346,7 @@ export function BotPage() {
             </CardBody>
           </Card>
 
+          </fieldset>
           <AiCrawlCard siteId={siteId} canWrite={canWrite} />
         </div>
       ) : null}

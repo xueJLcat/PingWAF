@@ -7,10 +7,7 @@ import { Select } from '@/components/ui/Select'
 import { useToast } from '@/components/ui/Toast'
 import { ipGroupsApi, ipGroupKeys } from '@/api/ipGroups'
 
-/**
- * Picks an IP group and appends one IP to its `ip_ranges` (read-append-PUT —
- * the API has no append endpoint, so the whole array round-trips).
- */
+/** Append just the selected address. The server merges concurrent additions. */
 export function IpGroupPickerDialog({
   open,
   ip,
@@ -35,12 +32,7 @@ export function IpGroupPickerDialog({
   const addMutation = useMutation({
     mutationFn: async () => {
       if (!ip || !groupId) throw new Error('missing target')
-      const group = groups.find((g) => g.id === groupId)
-      if (!group) throw new Error('group not found')
-      const ranges = group.ip_ranges.includes(ip)
-        ? group.ip_ranges
-        : [...group.ip_ranges, ip]
-      return ipGroupsApi.update(group.id, { ip_ranges: ranges })
+      return ipGroupsApi.appendRange(groupId, ip)
     },
     onSuccess: (group) => {
       toast.success(t('pages.logs.ipGroupAdded'), `${ip} → ${group.name}`)
