@@ -1938,7 +1938,8 @@ mod tests {
         let state = AppState::new(db.clone(), Default::default(), crate::grpc::AgentRegistry::new());
         let admin = AuthUser::new(owner, "local@example.test", "admin");
         let patch = serde_json::from_value(serde_json::json!({"tags":["east"]})).unwrap();
-        update(State(state), admin, Path(chosen.to_string()), Json(patch)).await.unwrap();
+        let updated = update(State(state), admin, Path(chosen.to_string()), Json(patch)).await.unwrap();
+        assert_eq!(updated.tags, ["east"]);
         let receipt = db.query_one_raw(query(format!("SELECT state FROM static_operation_targets WHERE operation_id='{prior_operation}'")))
             .await.unwrap().unwrap().try_get::<String>("","state").unwrap();
         assert_eq!(receipt, "superseded");

@@ -2999,7 +2999,7 @@ async fn update(
 ) -> Result<Json<SiteResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let mut retries = 2;
-    let (updated, previous_serving) = loop {
+    let (updated, removed_agents) = loop {
         match update_site_once(&state, &current, id, &headers, payload.clone()).await {
             // An agent ACK can update a pending publication after this snapshot was
             // taken. A new transaction rechecks the original user precondition.
@@ -3009,8 +3009,8 @@ async fn update(
     };
     tracing::info!(%id, "site updated");
     notify_config_changed(&state, id, Some(&current.email)).await;
-    if let Some(previous) = previous_serving {
-        crate::grpc::notify_site_retargeted(&state, id, &previous).await;
+    if !removed_agents.is_empty() {
+        crate::grpc::notify_site_retargeted(&state, id, &removed_agents).await;
     }
     Ok(Json(site_response_with_tls(&state.db, updated).await?))
 }
@@ -3021,7 +3021,7 @@ async fn update_site_once(
     id: Uuid,
     headers: &axum::http::HeaderMap,
     payload: UpdateSiteRequest,
-) -> Result<(site::Model, Option<Vec<Uuid>>), ApiError> {
+) -> Result<(site::Model, Vec<Uuid>), ApiError> {
     let txn = state
         .db
         .begin_with_config(Some(sea_orm::IsolationLevel::RepeatableRead), None)
@@ -3036,17 +3036,21 @@ async fn update_site_once(
     let pausing = previous.status == site_status::ACTIVE && payload.status.as_deref().map(str::trim) == Some(site_status::PAUSED)
         && super::static_operations::is_static(&previous);
     let prior_targets = if pausing { Some(super::static_operations::targets(&txn, id).await?) } else { None };
-    let previous_serving = if payload.target_tags.is_some() || payload.ingress_agent_ids.is_some() {
-        Some(agents_serving_site(&txn, id).await?)
-    } else { None };
+    let mut removed_agents = if payload.target_tags.is_some() || payload.ingress_agent_ids.is_some() {
+        agents_serving_site(&txn, id).await?
+    } else { Vec::new() };
     let updated = update_in_transaction(state, current, &txn, id, payload).await?;
     if let Some(nodes) = prior_targets {
         super::static_operations::record_pause(&txn, &updated, current.id, nodes).await?;
     } else if super::static_operations::is_static(&updated) {
         super::static_operations::record_publication(&txn,id,current.id).await?;
     }
+    if !removed_agents.is_empty() {
+        let remaining: std::collections::HashSet<_> = agents_serving_site(&txn, id).await?.into_iter().collect();
+        removed_agents.retain(|id| !remaining.contains(id));
+    }
     txn.commit().await.map_err(map_site_domain_conflict)?;
-    Ok((updated, previous_serving))
+    Ok((updated, removed_agents))
 }
 
 pub(super) async fn update_in_transaction(
