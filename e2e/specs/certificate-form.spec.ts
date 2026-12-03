@@ -35,9 +35,10 @@ test('selecting a site preserves the ACME application and its eligibility', asyn
   const challenge = dialog.getByLabel('Challenge type')
   await expect(challenge).toHaveValue('http-01')
   await challenge.selectOption('dns-01')
-  await dialog.getByRole('combobox', { name: 'Issuer agent' }).selectOption(issuerId)
+  const issuer = dialog.getByRole('combobox', { name: 'Issuer node', exact: true })
+  await issuer.selectOption(issuerId)
   await site.selectOption(sites[0].id)
-  await expect(dialog.getByRole('combobox', { name: 'Issuer agent' })).toHaveValue('')
+  await expect(issuer).toHaveValue('')
   await expect(acme).toHaveAttribute('aria-selected', 'true')
   await expect(dialog.getByRole('alert')).toContainText('HTTP 80 or HTTPS 443')
   await expect(apply).toBeDisabled()
@@ -51,7 +52,7 @@ test('selecting a site preserves the ACME application and its eligibility', asyn
   await expect(apply).toBeEnabled()
   await expect(email).toHaveValue('operator@example.test')
   await expect(challenge).toHaveValue('dns-01')
-  await dialog.getByRole('combobox', { name: 'Issuer agent' }).selectOption(issuerId)
+  await issuer.selectOption(issuerId)
   await expect(dialog.getByLabel('Domain', { exact: true })).toHaveValue(sites[1].domain)
   await page.route('**/api/v1/certificates', route => route.fulfill({
     status: 503, json: { error: { message: 'Isolated test' } },

@@ -93,8 +93,16 @@ async function createSite(
     await dialog.getByRole('switch', { name: /HTTPS to origin/ }).check()
   }
   await dialog.getByRole('button', { name: 'Create', exact: true }).click()
-  await expect(page).toHaveURL(/\/sites\/([0-9a-f-]{36})\/basic/, { timeout: 90_000 })
-  const match = page.url().match(/\/sites\/([0-9a-f-]{36})\/basic/)
+  const basic = /\/sites\/([0-9a-f-]{36})\/basic/
+  const created = page.getByRole('dialog', { name: 'Site created', exact: true })
+  // Sites with a self-signed certificate offer HTTPS setup before navigation.
+  // Sites already covered by a certificate can open their settings immediately.
+  await expect.poll(async () => basic.test(page.url()) || await created.isVisible(), { timeout: 90_000 }).toBe(true)
+  if (await created.isVisible()) {
+    await created.getByRole('button', { name: 'Later', exact: true }).click()
+  }
+  await expect(page).toHaveURL(basic)
+  const match = page.url().match(basic)
   if (!match) throw new Error(`site id missing from ${page.url()}`)
   return match[1]
 }
