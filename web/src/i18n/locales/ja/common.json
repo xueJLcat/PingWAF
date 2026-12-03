@@ -2288,7 +2288,10 @@
       "tagPlaceholder": "例: region:hk",
       "tagsSaved": "タグを更新しました",
       "tagsFailed": "タグを更新できませんでした",
-      "byTags": "タグで配信"
+      "byTags": "タグで配信",
+      "configDrift": "設定が未適用です。agent は前のバンドルを報告しています。agent ログ（メッセージ過大による同期失敗など）を確認してください。",
+      "configDriftDetail": "期待 {{expected}} / 実際 {{reported}}",
+      "expectedConfigHash": "期待設定ハッシュ"
     },
     "notifications": {
       "title": "通知",

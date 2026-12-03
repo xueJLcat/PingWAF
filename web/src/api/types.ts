@@ -1295,6 +1295,13 @@ export interface Agent {
   logs_dropped?: number
   api_key_id: string | null
   config_hash: string | null
+  /** Configuration hash this control plane last issued; null = unknown. */
+  expected_config_hash: string | null
+  /**
+   * `false` means the agent still runs a previous bundle: the pushed
+   * configuration was never applied (decode failure, failed reload, ...).
+   */
+  config_in_sync: boolean
   last_heartbeat: string | null
   registered_at: string
   /** When the agent last applied a full site config; null = never. */

@@ -2384,6 +2384,7 @@ cookie_secret = "test-secret"
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
                 server_header: None,
                 sites: vec![
                     proto::Site {

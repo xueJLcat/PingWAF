@@ -32,10 +32,11 @@ pub(super) async fn build_snapshot(
     supports_dynamic_pages: bool,
     supports_panel_listeners: bool,
     supports_large_site_archives: bool,
+    supports_compact_ip_groups: bool,
 ) -> Result<ManagedSnapshot, Status> {
     const MAX_ATTEMPTS: usize = 3;
     for _ in 0..MAX_ATTEMPTS {
-        match build_once(db, agent_id, session_id, supports_site_handlers, supports_site_archives, supports_page_integrity, supports_dynamic_pages, supports_panel_listeners, supports_large_site_archives).await {
+        match build_once(db, agent_id, session_id, supports_site_handlers, supports_site_archives, supports_page_integrity, supports_dynamic_pages, supports_panel_listeners, supports_large_site_archives, supports_compact_ip_groups).await {
             Ok(snapshot) => return Ok(snapshot),
             Err(BuildError::Forbidden) => {
                 return Err(Status::permission_denied(
@@ -234,11 +235,12 @@ async fn build_once(
     supports_dynamic_pages: bool,
     supports_panel_listeners: bool,
     supports_large_site_archives: bool,
+    supports_compact_ip_groups: bool,
 ) -> Result<ManagedSnapshot, BuildError> {
     let tx = db
         .begin_with_config(Some(IsolationLevel::RepeatableRead), None)
         .await?;
-    let snapshot = build_in_view(&tx, agent_id, session_id, supports_site_handlers, supports_site_archives, supports_page_integrity, supports_dynamic_pages, supports_panel_listeners, supports_large_site_archives).await?;
+    let snapshot = build_in_view(&tx, agent_id, session_id, supports_site_handlers, supports_site_archives, supports_page_integrity, supports_dynamic_pages, supports_panel_listeners, supports_large_site_archives, supports_compact_ip_groups).await?;
     tx.commit().await?;
     Ok(snapshot)
 }
@@ -253,6 +255,7 @@ async fn build_in_view(
     supports_dynamic_pages: bool,
     supports_panel_listeners: bool,
     supports_large_site_archives: bool,
+    supports_compact_ip_groups: bool,
 ) -> Result<ManagedSnapshot, BuildError> {
     require_session(tx, agent_id, session_id).await?;
     let (agent, owner_id) = authorize(tx, agent_id).await?;
@@ -266,10 +269,16 @@ async fn build_in_view(
         let large = large_archives(tx, &sites).await?;
         sites.retain(|site| !large.contains(&site.id));
     }
-    let mut config = assemble_managed_config(tx, &sites).await?;
+    let mut config = super::config::assemble_managed_config_for(tx, &sites, supports_compact_ip_groups).await?;
     super::scope_acme_sites(config.sites.iter_mut().filter_map(|entry| entry.site.as_mut()), agent_id, agent.acme_issuer);
     if !supports_dynamic_pages { config.sites.retain(|s| s.protected_pages.iter().all(|r| r.dynamic_stage == "off" || r.dynamic_stage.is_empty())); }
     if !supports_page_integrity { config.sites.retain(|site| site.protected_pages.is_empty()); }
+    if !config.ip_groups.is_empty() {
+        let keys: std::collections::HashSet<_> = config.sites.iter()
+            .filter_map(|s| s.site.as_ref()?.rules.as_ref())
+            .flat_map(|b| b.ip_group_keys.iter()).collect();
+        config.ip_groups.retain(|g| keys.contains(&g.group_key));
+    }
     if supports_panel_listeners {
         let mut listeners = pingwaf_proto::PanelListeners::for_sites(&config.sites);
         let mut policy = crate::listener_policy::read(tx, agent_id).await?;
@@ -281,7 +290,12 @@ async fn build_in_view(
         listeners.unmatched_pages = super::config::unmatched_host_pages(tx).await?;
         config.listeners = Some(listeners);
     }
-    if config.encoded_len() > pingwaf_proto::MAX_MANAGED_CONFIG_BYTES {
+    let limit = if supports_compact_ip_groups {
+        pingwaf_proto::MAX_COMPACT_MANAGED_CONFIG_BYTES
+    } else {
+        pingwaf_proto::MAX_MANAGED_CONFIG_BYTES
+    };
+    if config.encoded_len() > limit {
         return Err(BuildError::TooLarge);
     }
     let authority_epoch = authority_epoch(tx).await?;
@@ -1070,6 +1084,7 @@ pub(super) async fn check_postgres(
                 supports_dynamic_pages: false,
                 supports_panel_listeners: false,
                 supports_large_site_archives: false,
+                supports_compact_ip_groups: false,
                 agent_token: token,
             }))
             .await
@@ -1331,6 +1346,7 @@ pub(super) async fn check_postgres(
             true,
             true,
             supports_large,
+            false,
         )
         .await
         .unwrap();
@@ -1585,7 +1601,7 @@ pub(super) async fn check_postgres(
     )
     .await;
     let Err(BuildError::Storage(stale)) =
-        build_in_view(&ready, id, session, false, false, false, false, false, false).await
+        build_in_view(&ready, id, session, false, false, false, false, false, false, false).await
     else {
         panic!("a stale view must not get a generation after newer content");
     };

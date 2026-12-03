@@ -326,7 +326,7 @@ members = [
     "pingwaf-tunnel",
 ]
 [workspace.package]
-version = "0.33.18"
+version = "0.33.20"
 
 [workspace.dependencies]
 zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
@@ -412,25 +412,25 @@ opentelemetry_sdk = { version = "0.33.0", features = [
     "trace",
 ], default-features = false }
 path-absolutize = "4.0.1"
-pingap-acme = { version = "0.33.18", path = "pingap-acme", default-features = false }
-pingap-cache = { version = "0.33.18", path = "pingap-cache" }
-pingap-certificate = { version = "0.33.18", path = "pingap-certificate", default-features = false }
-pingap-config = { version = "0.33.18", path = "pingap-config" }
-pingap-core = { version = "0.33.18", path = "pingap-core" }
-pingap-discovery = { version = "0.33.18", path = "pingap-discovery" }
-pingap-health = { version = "0.33.18", path = "pingap-health" }
-pingap-imageoptim = { version = "0.33.18", path = "pingap-imageoptim", default-features = false }
-pingap-location = { version = "0.33.18", path = "pingap-location" }
-pingap-logger = { version = "0.33.18", path = "pingap-logger" }
-pingap-otel = { version = "0.33.18", path = "pingap-otel" }
-pingap-performance = { version = "0.33.18", path = "pingap-performance", default-features = false }
-pingap-plugin = { version = "0.33.18", path = "pingap-plugin", default-features = false }
-pingap-proxy = { version = "0.33.18", path = "pingap-proxy", default-features = false }
-pingap-pyroscope = { version = "0.33.18", path = "pingap-pyroscope" }
-pingap-sentry = { version = "0.33.18", path = "pingap-sentry" }
-pingap-upstream = { version = "0.33.18", path = "pingap-upstream", default-features = false }
-pingap-util = { version = "0.33.18", path = "pingap-util" }
-pingap-webhook = { version = "0.33.18", path = "pingap-webhook" }
+pingap-acme = { version = "0.33.20", path = "pingap-acme", default-features = false }
+pingap-cache = { version = "0.33.20", path = "pingap-cache" }
+pingap-certificate = { version = "0.33.20", path = "pingap-certificate", default-features = false }
+pingap-config = { version = "0.33.20", path = "pingap-config" }
+pingap-core = { version = "0.33.20", path = "pingap-core" }
+pingap-discovery = { version = "0.33.20", path = "pingap-discovery" }
+pingap-health = { version = "0.33.20", path = "pingap-health" }
+pingap-imageoptim = { version = "0.33.20", path = "pingap-imageoptim", default-features = false }
+pingap-location = { version = "0.33.20", path = "pingap-location" }
+pingap-logger = { version = "0.33.20", path = "pingap-logger" }
+pingap-otel = { version = "0.33.20", path = "pingap-otel" }
+pingap-performance = { version = "0.33.20", path = "pingap-performance", default-features = false }
+pingap-plugin = { version = "0.33.20", path = "pingap-plugin", default-features = false }
+pingap-proxy = { version = "0.33.20", path = "pingap-proxy", default-features = false }
+pingap-pyroscope = { version = "0.33.20", path = "pingap-pyroscope" }
+pingap-sentry = { version = "0.33.20", path = "pingap-sentry" }
+pingap-upstream = { version = "0.33.20", path = "pingap-upstream", default-features = false }
+pingap-util = { version = "0.33.20", path = "pingap-util" }
+pingap-webhook = { version = "0.33.20", path = "pingap-webhook" }
 # The edge half of the tunnel (acceptor + loopback bridge) is always compiled
 # into the data plane; the connector client is the crate's `connector` feature,
 # which only the `pingwaf-tunnel` binary enables.
@@ -514,7 +514,7 @@ tokio-util = { version = "0.7.20", features = ["compat"] }
 toml = "1.1.6"
 hcl-rs = "0.20"
 kdl = "6.7.1"
-tonic = "0.14.6"
+tonic = { version = "0.14.6", features = ["zstd"] }
 tonic-health = "0.14.6"
 # Referenced by the stubs `tonic-prost-build` generates (their codec path is
 # `tonic_prost::ProstCodec`), so any crate including generated protos needs it.

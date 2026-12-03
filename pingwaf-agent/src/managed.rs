@@ -6,14 +6,14 @@ use std::collections::HashMap;
 use anyhow::{ensure, Context};
 use pingwaf_proto::{
     FailoverMode, IngressProtocol, ManagedSite, ManagedSiteConfig,
-    ManagedSnapshot, SiteStatusEnum, MAX_MANAGED_CONFIG_BYTES,
+    ManagedSnapshot, SiteStatusEnum, MAX_COMPACT_MANAGED_CONFIG_BYTES,
 };
 use prost::Message;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::cache::{
-    self, lookup_with_wildcard, CachedRules, RuleCache, SiteRules,
+    self, lookup_with_wildcard, CachedRules, GroupTable, RuleCache, SiteRules,
 };
 use std::sync::Arc;
 
@@ -45,6 +45,7 @@ pub struct Candidate {
     pub policy_revision: i64,
     server_header: Option<pingwaf_proto::ServerHeaderConfig>,
     sites: HashMap<Uuid, ManagedSite>,
+    ip_groups: GroupTable,
     routes: HashMap<Listener, HashMap<String, Uuid>>,
 }
 
@@ -99,6 +100,7 @@ impl Candidate {
         }
         pingwaf_proto::SiteConfig {
             server_header: self.server_header.clone(),
+            ip_groups: self.ip_groups.project(rows.iter().filter_map(|(site, _)| site.rules.as_ref())),
             sites: rows.into_iter().map(|(site, _)| site).collect(),
             ..Default::default()
         }
@@ -107,7 +109,7 @@ impl Candidate {
     /// Compare decoded policy, not protobuf bytes or legacy fingerprints.
     #[cfg(target_os = "linux")]
     fn same_policy(&self, other: &Self) -> bool {
-        self.server_header == other.server_header && self.sites == other.sites && self.endpoints == other.endpoints && self.unmatched_pages == other.unmatched_pages && self.policy_revision == other.policy_revision
+        self.ip_groups == other.ip_groups && self.server_header == other.server_header && self.sites == other.sites && self.endpoints == other.endpoints && self.unmatched_pages == other.unmatched_pages && self.policy_revision == other.policy_revision
     }
 
     #[cfg(target_os = "linux")]
@@ -140,6 +142,9 @@ impl Candidate {
         if other.routes.get(&listener) != Some(routes) { return false; }
         routes.values().all(|id| {
             let (Some(before), Some(after)) = (self.sites.get(id), other.sites.get(id)) else { return false };
+            if let Some(bundle) = before.site.as_ref().and_then(|site| site.rules.as_ref()) {
+                if !self.ip_groups.matches(&other.ip_groups, bundle) { return false; }
+            }
             if before == after { return true; }
             use pingwaf_proto::managed_site::Handler;
             if !matches!((&before.handler, &after.handler), (Some(Handler::StaticRelease(_)), Some(Handler::StaticRelease(_)))) {
@@ -173,7 +178,7 @@ impl Candidate {
                 .rules
                 .as_ref()
                 .context("managed rule bundle is missing")?;
-            let rules = RuleCache::convert_site(site, bundle);
+            let rules = RuleCache::convert_site(site, bundle, &self.ip_groups);
             compiled.insert(
                 *id,
                 CompiledSite {
@@ -305,7 +310,7 @@ impl Receiver {
         ensure!(self.session == Some(session), "managed session mismatch");
         ensure!(snapshot.generation > 0, "invalid managed generation");
         ensure!(
-            snapshot.config.len() <= MAX_MANAGED_CONFIG_BYTES,
+            snapshot.config.len() <= MAX_COMPACT_MANAGED_CONFIG_BYTES,
             "managed snapshot too large"
         );
         let hash = Sha256::digest(&snapshot.config);
@@ -375,6 +380,7 @@ fn index(
         unmatched_pages: manifest.unmatched_pages,
         policy_revision: manifest.policy_revision,
         server_header: data.server_header,
+        ip_groups: GroupTable::from_snapshots(data.ip_groups)?,
         sites: HashMap::new(),
         routes: HashMap::new(),
     };
@@ -385,6 +391,7 @@ fn index(
             .rules
             .as_mut()
             .context("managed rule bundle is missing")?;
+        candidate.ip_groups.validate(bundle)?;
         let id = parse_uuid(&site.id)?;
         ensure!(
             site.id == bundle.site_id,
@@ -584,6 +591,72 @@ mod tests {
     }
 
     #[test]
+    fn compact_dictionary_is_validated_projected_and_shared_by_managed_sites() {
+        use pingwaf_proto::{IpAccessRule, IpGroupSnapshot};
+        let (a, mut default) = managed("shared.example", None);
+        let (b, mut custom) = managed("shared.example", Some((81, IngressProtocol::Http)));
+        for item in [&mut default, &mut custom] {
+            let bundle = item.site.as_mut().unwrap().rules.as_mut().unwrap();
+            bundle.ip_group_keys.push("shared".into());
+            bundle.ip_access_rules.push(IpAccessRule {
+                group_key: "shared".into(), ..Default::default()
+            });
+        }
+        custom.site.as_mut().unwrap().rules.as_mut().unwrap().ip_group_keys.push("custom".into());
+        let session = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let mut receiver = Receiver::default();
+        receiver.set_session(Some(session));
+        let mut envelope = snapshot(session, epoch, 1, vec![default, custom]);
+        let mut config = ManagedSiteConfig::decode(envelope.config.as_slice()).unwrap();
+        let shared = IpGroupSnapshot {
+            group_key: "shared".into(),
+            ip_ranges: (0..220_000).map(|n| format!("2001:db8:{:x}:{:x}::/64", n >> 16, n & 0xffff)).collect(),
+        };
+        let local = IpGroupSnapshot { group_key: "custom".into(), ip_ranges: vec!["192.0.2.1".into()] };
+        config.ip_groups = vec![local.clone()];
+        envelope.config = config.encode_to_vec();
+        seal(&mut envelope);
+        assert!(receiver.receive(envelope.clone()).is_err());
+        config.ip_groups.extend([local, shared]);
+        envelope.config = config.encode_to_vec();
+        seal(&mut envelope);
+        assert!(receiver.receive(envelope.clone()).is_err());
+        config.ip_groups.remove(0);
+        envelope.config = config.encode_to_vec();
+        assert!(envelope.config.len() > pingwaf_proto::MAX_MANAGED_CONFIG_BYTES);
+        seal(&mut envelope);
+        let candidate = receiver.receive(envelope.clone()).unwrap().unwrap();
+        let compiled = candidate.compile().unwrap();
+        let ra = &compiled.site(a).unwrap().rules;
+        let rb = &compiled.site(b).unwrap().rules;
+        assert_eq!(ra.ip_groups[0].ip_ranges.len(), 220_000);
+        assert!(Arc::ptr_eq(&ra.ip_groups[0].ip_ranges, &rb.ip_groups[0].ip_ranges));
+        assert!(Arc::ptr_eq(&ra.ip_groups[0].ip_ranges, &rb.ip_access_rules[0].ip_ranges));
+        let projected = candidate.default_config();
+        assert_eq!(projected.ip_groups.len(), 1);
+        assert_eq!(projected.ip_groups[0], config.ip_groups[1]);
+
+        #[cfg(target_os = "linux")]
+        {
+            config.ip_groups[0].ip_ranges.clear();
+            envelope.generation += 1;
+            envelope.config = config.encode_to_vec();
+            seal(&mut envelope);
+            let custom_changed = receiver.receive(envelope.clone()).unwrap().unwrap();
+            assert!(!candidate.same_policy(&custom_changed));
+            assert!(candidate.can_prepare_content(&custom_changed, Listener::Default));
+            assert!(!candidate.can_prepare_content(&custom_changed, Listener::Custom { port: 81, protocol: IngressProtocol::Http }));
+            config.ip_groups[1].ip_ranges.clear();
+            envelope.generation += 1;
+            envelope.config = config.encode_to_vec();
+            seal(&mut envelope);
+            let both_changed = receiver.receive(envelope).unwrap().unwrap();
+            assert!(!candidate.can_prepare_content(&both_changed, Listener::Default));
+        }
+    }
+
+    #[test]
     fn standard_pair_and_custom_port_share_one_site() {
         use IngressProtocol::{Http, Https};
         let (id, mut site) = managed("combo.example", Some((18085, Http)));
@@ -760,7 +833,7 @@ mod tests {
         assert!(receiver.receive(corrupt).is_err());
         let mut large = valid.clone();
         large.generation = 2;
-        large.config.resize(MAX_MANAGED_CONFIG_BYTES + 1, 0);
+        large.config.resize(MAX_COMPACT_MANAGED_CONFIG_BYTES + 1, 0);
         assert!(receiver.receive(large).is_err());
         let mut unknown_field = valid;
         // An unknown field is covered by the raw-byte hash even if decoding drops it.

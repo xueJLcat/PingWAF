@@ -1,3 +1,11 @@
+/// Upper bound for one gRPC message on the control-plane channel.
+///
+/// A full `SiteConfig` carries every site's rules; a deployment with a large
+/// global IP group (hundreds of thousands of CIDRs) used to exceed tonic's
+/// 4 MiB default and the agent could never sync. Both the server and the
+/// agent client must raise their limits to this value.
+pub const MAX_GRPC_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+
 /// Generated gRPC code for PingWAF control plane protocol
 #[allow(clippy::all)]
 #[allow(warnings)]
@@ -180,6 +188,7 @@ impl ManagedSiteConfig {
             listeners: Some(PanelListeners::for_sites(&sites)),
             server_header: None,
             sites,
+            ip_groups: Vec::new(),
         }
     }
 }
@@ -191,6 +200,8 @@ pub const MAX_MANAGED_LEASE_SECONDS: u32 = 90;
 
 /// Leave room for the managed envelope inside tonic's 4 MiB decoding limit.
 pub const MAX_MANAGED_CONFIG_BYTES: usize = 4 * 1024 * 1024 - 1024;
+/// Negotiated compact snapshots leave the same envelope allowance on the larger channel.
+pub const MAX_COMPACT_MANAGED_CONFIG_BYTES: usize = MAX_GRPC_MESSAGE_SIZE - 1024;
 
 #[cfg(test)]
 mod heartbeat_compatibility {

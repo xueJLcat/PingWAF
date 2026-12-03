@@ -139,6 +139,8 @@ message RegisterAgentResponse {
   SiteConfig initial_config = 4; // Legacy only
   uint32 managed_protocol_version = 5; // 0 = not negotiated
   string managed_session_id = 6; // Empty in legacy mode
+  // The registration itself is uncompressed for compatibility with older servers.
+  bool supports_zstd_requests = 7;
 }
 
 message AgentHeartbeat {
@@ -588,8 +590,12 @@ message RuleBundle {
   // Deployment-wide response Server header policy.
   optional ServerHeaderConfig server_header = 36;
 
-  // Enabled named IP groups available to every expression in this site.
+  // Deprecated for new agents: per-site snapshots (ranges). Kept for agents
+  // that predate the top-level map.
   repeated IpGroupSnapshot ip_groups = 37;
+  // Keys this site may reference; ranges resolve against
+  // `SiteConfig.ip_groups`. Empty on legacy bundles, which carry `ip_groups`.
+  repeated string ip_group_keys = 38;
 }
 
 // One whitelisted request path and the protection layers it skips.
@@ -1005,6 +1011,9 @@ message IpAccessRule {
   // matching `match_type`.
   string path = 7;
   PathMatchType match_type = 8;
+  // Set for a group action: the ranges resolve against
+  // `SiteConfig.ip_groups[group_key]`; `ip_ranges` is empty.
+  string group_key = 9;
 }
 
 enum IpAccessAction {
@@ -1286,6 +1295,10 @@ message SiteConfig {
   string config_hash = 3;
   // Also carried at top level so agents with zero sites receive the policy.
   optional ServerHeaderConfig server_header = 4;
+  // Enabled IP groups used by at least one site in this bundle, deduplicated
+  // by group_key. New agents resolve `RuleBundle.ip_group_keys` against it;
+  // legacy bundles carry the ranges per site instead.
+  repeated IpGroupSnapshot ip_groups = 5;
 }
 
 // mode is default, custom, or hidden; value is used only for custom.
@@ -1382,6 +1395,7 @@ message ManagedSiteConfig {
   PanelListeners listeners = 2;
   // Deployment-wide policy, including snapshots with no default sites.
   ServerHeaderConfig server_header = 3;
+  repeated IpGroupSnapshot ip_groups = 4;
 }
 
 message PanelListeners {
@@ -1425,6 +1439,7 @@ message GetManagedSnapshotRequest {
   bool supports_dynamic_pages = 5;
   bool supports_panel_listeners = 6;
   bool supports_large_site_archives = 7;
+  bool supports_compact_ip_groups = 8;
 }
 
 // Hash the bytes exactly as transmitted, not a re-encoded protobuf with maps.

@@ -62,6 +62,7 @@ struct Connection {
     ingress: Option<(Instant, IngressListeners)>,
     application: Option<(Instant, ApplicationObservation)>,
     manual_sync: Option<ManualSync>,
+    issued_snapshot: Option<(i64, String)>,
 }
 
 /// Lives only as long as the authenticated stream to which the request was sent.
@@ -351,6 +352,7 @@ impl AgentRegistry {
                 ingress: None,
                 application: None,
                 manual_sync: None,
+                issued_snapshot: None,
             },
         );
         // Counters belong to the stream that reported them: a reconnect starts
@@ -924,6 +926,32 @@ impl AgentRegistry {
         inner.config.insert(agent_id, ConfigSync::default());
     }
 
+    /// The configuration hash last issued to the agent, when this process has
+    /// issued one.
+    ///
+    /// The console compares it with the hash the agent reports in its
+    /// heartbeat: a mismatch means the pushed bundle was never applied (a
+    /// decode failure, a crashed reload, ...), which is otherwise only
+    /// visible in the agent's own log.
+    pub async fn config_target(&self, agent_id: Uuid) -> Option<String> {
+        let inner = self.inner.read().await;
+        if let Some(stream) = inner.connected.get(&agent_id).filter(|s| s.session.is_some()) {
+            return stream.issued_snapshot.as_ref().map(|(_, hash)| hash.clone());
+        }
+        inner.config.get(&agent_id).and_then(|sync| sync.target.clone())
+    }
+
+    /// Concurrent pulls may finish out of order. Only the latest issued generation
+    /// on the current authenticated stream is the target for the dashboard.
+    pub(super) async fn note_managed_snapshot(&self, id: Uuid, session: Uuid, generation: i64, hash: &str) {
+        let mut inner = self.inner.write().await;
+        if let Some(stream) = inner.connected.get_mut(&id).filter(|s| s.session == Some(session)) {
+            if stream.issued_snapshot.as_ref().is_none_or(|(issued, _)| generation > *issued) {
+                stream.issued_snapshot = Some((generation, hash.to_string()));
+            }
+        }
+    }
+
     /// Records the hash of the configuration handed out at registration.
     /// A push issued since [`Self::begin_registration`] is newer and keeps
     /// its place as the target.
@@ -1156,6 +1184,22 @@ impl AgentRegistry {
 mod tests {
     use super::*;
     use pingwaf_proto::control_plane::RestartAgentCommand;
+
+    #[tokio::test]
+    async fn current_session_reports_only_the_newest_issued_snapshot() {
+        let registry = AgentRegistry::new();
+        let id = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let (sender, _receiver) = mpsc::channel(1);
+        registry.connect_session(id, sender.clone(), Some(session)).await;
+        registry.note_managed_snapshot(id, session, 4, "latest").await;
+        registry.note_managed_snapshot(id, session, 3, "late").await;
+        assert_eq!(registry.config_target(id).await.as_deref(), Some("latest"));
+        let next_session = Uuid::new_v4();
+        registry.connect_session(id, sender, Some(next_session)).await;
+        registry.note_managed_snapshot(id, session, 5, "old session").await;
+        assert!(registry.config_target(id).await.is_none());
+    }
 
     #[tokio::test]
     async fn managed_stream_discards_queued_configs_and_only_gets_live_hints() {

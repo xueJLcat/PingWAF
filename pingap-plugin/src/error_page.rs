@@ -960,6 +960,7 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
             agent
                 .rule_cache
                 .update_from_site_config(&proto::SiteConfig {
+                    ip_groups: Vec::new(),
                     server_header: None,
                     sites: vec![proto::Site {
                         id: "site-1".to_string(),
@@ -1033,6 +1034,7 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
             agent
                 .rule_cache
                 .update_from_site_config(&proto::SiteConfig {
+                    ip_groups: Vec::new(),
                     server_header: None,
                     sites: vec![proto::Site {
                         id: "site-1".to_string(),

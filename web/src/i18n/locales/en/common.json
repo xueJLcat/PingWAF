@@ -2288,7 +2288,10 @@
       "tagPlaceholder": "e.g. region:hk",
       "tagsSaved": "Tags updated",
       "tagsFailed": "Could not update tags",
-      "byTags": "Delivered by tag"
+      "byTags": "Delivered by tag",
+      "configDrift": "Configuration not applied: the agent still reports the previous bundle. Check the agent log (e.g. a sync that failed because the message was too large).",
+      "configDriftDetail": "expected {{expected}}, reported {{reported}}",
+      "expectedConfigHash": "Expected config hash"
     },
     "notifications": {
       "title": "Notifications",

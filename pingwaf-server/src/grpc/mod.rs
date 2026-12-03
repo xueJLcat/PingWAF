@@ -143,6 +143,18 @@ fn scope_ssl_for_agent(ssl: &mut pingwaf_proto::control_plane::SslConfig, agent_
     ssl.acme_dns_config.clear();
 }
 
+/// Whether an agent understands the compact IP-group bundle
+/// (`SiteConfig.ip_groups` + `RuleBundle.ip_group_keys`).
+pub(crate) fn agent_wants_compact_ip_groups(version: Option<&str>) -> bool {
+    version.is_some_and(|version| {
+        crate::api::capabilities::version_supports(
+            version,
+            crate::api::capabilities::MIN_AGENT_COMPACT_IP_GROUPS,
+        )
+    })
+
+}
+
 /// The command that replaces an agent's configuration with `site_config`.
 fn update_site_command(site_config: SiteConfig) -> ServerCommand {
     ServerCommand {
@@ -181,7 +193,7 @@ pub(crate) async fn repush_agent_config(
 
 async fn legacy_agent_command(db: &DatabaseConnection, row: &agent::Model) -> Result<ServerCommand, DbErr> {
     let visible = agent_visible_site_ids(db, row).await?;
-    let mut config = build_site_config(db, Some(&visible)).await?;
+    let mut config = build_site_config(db, Some(&visible), agent_wants_compact_ip_groups(row.version.as_deref())).await?;
     scope_acme_for_agent(&mut config, row.id, row.acme_issuer);
     Ok(update_site_command(config))
 }
@@ -248,7 +260,7 @@ pub(crate) async fn notify_config_changed_for(
         }
         // Even for a single binding use the legacy builder: moving the site
         // to custom ingress must send an empty replacement, not its history.
-        let mut payload = match build_site_config(db, Some(&visible)).await {
+        let mut payload = match build_site_config(db, Some(&visible), agent_wants_compact_ip_groups(row.version.as_deref())).await {
             Ok(payload) => payload,
             Err(err) => {
                 tracing::warn!(
@@ -313,7 +325,8 @@ pub async fn push_config_to_all(
             return 0;
         },
     };
-    let mut bundle_cache: HashMap<Vec<Uuid>, SiteConfig> = HashMap::new();
+    let mut bundle_cache: HashMap<(Vec<Uuid>, bool), SiteConfig> =
+        HashMap::new();
     let mut delivered = 0usize;
     for row in &agents {
         let visible = match agent_visible_site_ids(db, row).await {
@@ -395,26 +408,29 @@ async fn push_visible_bundle(
     registry: &AgentRegistry,
     row: &agent::Model,
     visible: &[Uuid],
-    bundle_cache: &mut HashMap<Vec<Uuid>, SiteConfig>,
+    bundle_cache: &mut HashMap<(Vec<Uuid>, bool), SiteConfig>,
 ) -> bool {
     if let Some(delivered) = registry.hint_managed_config(&row.id).await {
         return delivered;
     }
-    let mut payload = match bundle_cache.get(visible) {
+    let compact = agent_wants_compact_ip_groups(row.version.as_deref());
+    let cache_key = (visible.to_vec(), compact);
+    let mut payload = match bundle_cache.get(&cache_key) {
         Some(config) => config.clone(),
         None => {
-            let config = match build_site_config(db, Some(visible)).await {
-                Ok(config) => config,
-                Err(err) => {
-                    tracing::warn!(
-                        agent_id = %row.id,
-                        error = %err,
-                        "failed to build the config payload for an agent"
-                    );
-                    return false;
-                },
-            };
-            bundle_cache.insert(visible.to_vec(), config.clone());
+            let config =
+                match build_site_config(db, Some(visible), compact).await {
+                    Ok(config) => config,
+                    Err(err) => {
+                        tracing::warn!(
+                            agent_id = %row.id,
+                            error = %err,
+                            "failed to build the config payload for an agent"
+                        );
+                        return false;
+                    },
+                };
+            bundle_cache.insert(cache_key, config.clone());
             config
         },
     };
@@ -512,7 +528,8 @@ async fn push_current_bundles(
         },
     };
 
-    let mut bundle_cache: HashMap<Vec<Uuid>, SiteConfig> = HashMap::new();
+    let mut bundle_cache: HashMap<(Vec<Uuid>, bool), SiteConfig> =
+        HashMap::new();
     let mut delivered = 0usize;
     for row in &agents {
         let visible = match agent_visible_site_ids(&state.db, row).await {
@@ -570,7 +587,7 @@ pub(crate) async fn check_legacy_ingress_delivery(
         assert_eq!(rules.site_policies.len(), 1);
         assert_eq!(rules.site_policies[0].domain, default.domain);
     };
-    assert_legacy(&build_site_config(db, Some(&ids)).await.unwrap());
+    assert_legacy(&build_site_config(db, Some(&ids), false).await.unwrap());
     let snapshot = crate::config_catalog::capture(
         db,
         VersionScope::Site(custom.id),
@@ -705,6 +722,19 @@ pub(crate) async fn check_legacy_ingress_delivery(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The compact bundle must only go to agents that understand it: an old
+    /// agent ignores the top-level map and would silently lose the group
+    /// ranges (a security regression), so it keeps the legacy form.
+    #[test]
+    fn compact_ip_groups_require_the_new_agent() {
+        assert!(agent_wants_compact_ip_groups(Some("0.33.20")));
+        assert!(agent_wants_compact_ip_groups(Some("0.34.0")));
+        assert!(!agent_wants_compact_ip_groups(Some("0.33.19")));
+        assert!(!agent_wants_compact_ip_groups(Some("0.33.18")));
+        assert!(!agent_wants_compact_ip_groups(None));
+        assert!(!agent_wants_compact_ip_groups(Some("")));
+    }
 
     /// A tag-targeted site follows the tag match and nothing else; a site
     /// without target tags keeps the legacy scope decision.

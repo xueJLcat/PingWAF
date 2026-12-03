@@ -2288,7 +2288,10 @@
       "tagPlaceholder": "例如 region:hk",
       "tagsSaved": "标签已更新",
       "tagsFailed": "更新标签失败",
-      "byTags": "由标签下发"
+      "byTags": "由标签下发",
+      "configDrift": "配置未应用：agent 仍在上报上一版配置，请检查 agent 日志（例如消息过大导致同步失败）。",
+      "configDriftDetail": "期望 {{expected}}，实际 {{reported}}",
+      "expectedConfigHash": "期望配置 Hash"
     },
     "notifications": {
       "title": "通知",

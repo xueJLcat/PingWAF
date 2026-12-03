@@ -2179,6 +2179,9 @@ List registered agents.
       "process_rss_bytes": 268435456,
       "status": "online",
       "status_reason": null,
+      "config_hash": "0123456789abcdef",
+      "expected_config_hash": "0123456789abcdef",
+      "config_in_sync": true,
       "logs_dropped": 0,
       "last_heartbeat": "2024-01-01T12:00:00Z",
       "last_seen": "2024-01-01T12:00:00Z",
@@ -2192,6 +2195,13 @@ List registered agents.
   "total": 1
 }
 ```
+
+`config_in_sync` compares the hash the agent reports (`config_hash`) with the
+one this control plane last issued (`expected_config_hash`). `false` means the
+pushed bundle was never applied — for example the agent could not decode it —
+and the node keeps serving its previous configuration; the Agents page shows
+this as **Configuration not applied**. `expected_config_hash` is `null` right
+after a control-plane restart, before a bundle is issued.
 
 `status` is `online`, `degraded` or `offline`. A node is `degraded` while its
 data plane could not apply the configuration it last received: it keeps

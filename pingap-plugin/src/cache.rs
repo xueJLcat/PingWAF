@@ -269,7 +269,7 @@ fn build_site_cache_rules(site: &AgentSiteRules) -> SiteCacheRules {
     let ip_groups: HashMap<String, Vec<String>> = site
         .ip_groups
         .iter()
-        .map(|group| (group.group_key.clone(), group.ip_ranges.clone()))
+        .map(|group| (group.group_key.clone(), group.ip_ranges.as_ref().clone()))
         .collect();
     let mut requirements = Requirements::default();
     let mut rules = Vec::new();
@@ -1294,6 +1294,7 @@ mod tests {
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
                 server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
@@ -1367,6 +1368,7 @@ purge_ip_list = ["127.0.0.1"]
         agent
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
+                ip_groups: Vec::new(),
                 server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
@@ -1835,7 +1837,7 @@ purge_ip_list = ["192.168.1.1"]
         )]);
         site.ip_groups.push(pingwaf_agent::cache::SiteIpGroup {
             group_key: "trusted_networks".to_string(),
-            ip_ranges: vec!["203.0.113.0/24".to_string()],
+            ip_ranges: vec!["203.0.113.0/24".to_string()].into(),
         });
         let compiled = build_site_cache_rules(&site);
         assert_eq!(1, compiled.rules.len());

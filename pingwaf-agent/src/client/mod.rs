@@ -252,6 +252,7 @@ pub struct ControlPlaneClient {
     agent_token: ArcSwapOption<String>,
     /// Whether we are currently connected to the server
     connected: AtomicBool,
+    zstd_requests: AtomicBool,
     /// Shutdown signal
     shutdown_signal: Arc<AtomicBool>,
     /// Shared rule cache
@@ -341,6 +342,7 @@ impl ControlPlaneClient {
             config,
             agent_token: ArcSwapOption::empty(),
             connected: AtomicBool::new(false),
+            zstd_requests: AtomicBool::new(false),
             shutdown_signal: Arc::new(AtomicBool::new(false)),
             rule_cache,
             metrics,
@@ -442,6 +444,28 @@ impl ControlPlaneClient {
         Some(entry)
     }
 
+    /// Builds a control-plane client with the message limits and compression
+    /// a full-site bundle needs.
+    ///
+    /// The generated client's 4 MiB default rejected a bundle carrying a large
+    /// global IP group, so the agent never synced and kept serving its old
+    /// cache. The server side enables the same limits and Zstd.
+    fn new_proto_client(&self, channel: Channel) -> ProtoClient<Channel> {
+        Self::configure_client(channel, self.zstd_requests.load(Ordering::Relaxed))
+    }
+
+    fn configure_client(channel: Channel, send_zstd: bool) -> ProtoClient<Channel> {
+        let client = ProtoClient::new(channel)
+            .max_decoding_message_size(pingwaf_proto::MAX_GRPC_MESSAGE_SIZE)
+            .max_encoding_message_size(pingwaf_proto::MAX_GRPC_MESSAGE_SIZE)
+            .accept_compressed(tonic::codec::CompressionEncoding::Zstd);
+        if send_zstd {
+            client.send_compressed(tonic::codec::CompressionEncoding::Zstd)
+        } else {
+            client
+        }
+    }
+
     /// Establish the gRPC channel to the control plane server.
     async fn create_channel(&self) -> anyhow::Result<Channel> {
         let endpoint = Endpoint::from_shared(self.config.server_url.clone())
@@ -470,7 +494,8 @@ impl ControlPlaneClient {
         &self,
         channel: Channel,
     ) -> anyhow::Result<proto::RegisterAgentResponse> {
-        let mut client = ProtoClient::new(channel);
+        // Registration must also succeed after a reconnect to a downgraded controller.
+        let mut client = Self::configure_client(channel, false);
 
         let hostname = get_hostname();
         let (cpu_cores, memory_bytes, os_info) = get_system_info();
@@ -495,6 +520,7 @@ impl ControlPlaneClient {
 
         let response = client.register_agent(request).await?.into_inner();
         validate_registration(&response, self.wants_managed())?;
+        self.zstd_requests.store(response.supports_zstd_requests, Ordering::Relaxed);
 
         // Store the agent token
         self.agent_token
@@ -689,7 +715,7 @@ impl ControlPlaneClient {
                 (&mut managed_session, &managed_hint)
             {
                 return session
-                    .pull(channel.clone(), &reg_response.agent_token, hint)
+                    .pull(self.new_proto_client(channel.clone()), &reg_response.agent_token, hint)
                     .await;
             }
             std::future::pending::<anyhow::Result<()>>().await
@@ -844,7 +870,7 @@ impl ControlPlaneClient {
         key_pem: &str,
     ) -> anyhow::Result<proto::PublishCertificateResponse> {
         let token = self.require_agent_token()?;
-        let mut client = ProtoClient::new(channel);
+        let mut client = self.new_proto_client(channel);
         let response = tokio::time::timeout(
             Duration::from_secs(30),
             client.publish_certificate(proto::PublishCertificateRequest {
@@ -880,7 +906,7 @@ impl ControlPlaneClient {
             debug!("Metric shipping disabled; idling shipper for the session");
             return metric_shipper_disabled().await;
         }
-        let mut client = ProtoClient::new(channel);
+        let mut client = self.new_proto_client(channel);
         let agent_token = self.agent_token.load_full();
 
         let mut interval =
@@ -974,7 +1000,7 @@ impl ControlPlaneClient {
         reg_response: &proto::RegisterAgentResponse,
         managed_hint: Option<&tokio::sync::Notify>,
     ) -> anyhow::Result<()> {
-        let mut client = ProtoClient::new(channel);
+        let mut client = self.new_proto_client(channel);
 
         // The control plane decides the heartbeat cadence — its staleness
         // thresholds are derived from the same value — so the interval it
@@ -1377,7 +1403,7 @@ impl ControlPlaneClient {
         agent_id: &str,
     ) -> anyhow::Result<()> {
         let mut sink = GrpcLogSink {
-            client: ProtoClient::new(channel),
+            client: self.new_proto_client(channel),
             agent_token: self.agent_token.load_full(),
         };
         let mut state = self.log_state.lock().await;
@@ -1496,7 +1522,7 @@ impl ControlPlaneClient {
         channel: Channel,
         agent_id: &str,
     ) -> anyhow::Result<()> {
-        let mut client = ProtoClient::new(channel);
+        let mut client = self.new_proto_client(channel);
         let agent_token = self.agent_token.load_full();
 
         let flush_interval =
@@ -1735,7 +1761,7 @@ impl ControlPlaneClient {
         &self,
     ) -> anyhow::Result<ProtoClient<Channel>> {
         let channel = self.create_channel().await?;
-        Ok(ProtoClient::new(channel))
+        Ok(self.new_proto_client(channel))
     }
 
     /// The agent token, or an error when the agent has not registered yet.
@@ -1755,7 +1781,7 @@ impl ControlPlaneClient {
 
     #[cfg(target_os = "linux")]
     pub async fn approved_page(&self, site: uuid::Uuid, rule: &proto::PageIntegrityRule) -> anyhow::Result<Vec<u8>> {
-        let mut client = ProtoClient::new(self.create_channel().await?);
+        let mut client = self.new_proto_client(self.create_channel().await?);
         let req = proto::PageIntegrityRead { agent_token: self.require_agent_token()?, site_id: site.to_string(), rule_id: rule.id.clone() };
         let rules = tokio::time::timeout(std::time::Duration::from_secs(8), client.read_page_integrity(req)).await??.into_inner().rules;
         let current = rules.into_iter().next().ok_or_else(|| anyhow::anyhow!("approved page revoked"))?;
@@ -1767,7 +1793,7 @@ impl ControlPlaneClient {
 
     #[cfg(target_os = "linux")]
     pub async fn report_page(&self, site: uuid::Uuid, event: pingwaf_content::protection::Observation, count:u32) -> anyhow::Result<()> {
-        let mut client=ProtoClient::new(self.create_channel().await?);
+        let mut client=self.new_proto_client(self.create_channel().await?);
         let request=proto::PageIntegrityObservation { agent_token:self.require_agent_token()?,site_id:site.to_string(),rule_id:event.rule,
             category:event.category.into(),detail:event.detail,content_type:event.media_type,candidate:event.candidate,count };
         tokio::time::timeout(std::time::Duration::from_secs(5),client.observe_page_integrity(request)).await??;
@@ -1845,7 +1871,7 @@ impl ControlPlaneClient {
     #[cfg(target_os = "linux")]
     pub async fn download_site_archive(&self, site_id: uuid::Uuid, digest: &str) -> anyhow::Result<Vec<u8>> {
         let token = self.require_agent_token()?;
-        let mut client = ProtoClient::new(self.create_channel().await?);
+        let mut client = self.new_proto_client(self.create_channel().await?);
         let mut archive = Vec::new();
         let mut expected = None;
         loop {

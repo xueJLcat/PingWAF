@@ -440,9 +440,13 @@ impl ControlPlaneService {
     ) -> Result<SiteConfig, Status> {
         let sites = self.visible_sites(row).await?;
         let ids: Vec<Uuid> = sites.iter().map(|site| site.id).collect();
-        let mut config = build_site_config(&self.db, Some(&ids))
-            .await
-            .map_err(db_status)?;
+        let mut config = build_site_config(
+            &self.db,
+            Some(&ids),
+            crate::grpc::agent_wants_compact_ip_groups(row.version.as_deref()),
+        )
+        .await
+        .map_err(db_status)?;
         crate::grpc::scope_acme_for_agent(&mut config, row.id, row.acme_issuer);
         Ok(config)
     }
@@ -660,6 +664,7 @@ impl ControlPlaneTrait for ControlPlaneService {
         self.warn_scope_capability_gaps(&row).await;
 
         Ok(Response::new(RegisterAgentResponse {
+            supports_zstd_requests: true,
             agent_id: row.id.to_string(),
             agent_token: token,
             heartbeat_interval_seconds: self.config.heartbeat_interval_seconds,
@@ -731,7 +736,7 @@ impl ControlPlaneTrait for ControlPlaneService {
         })?;
         let manual_request = self.agents.manual_request(agent_id, session_id).await;
         let mut snapshot =
-            managed::build_snapshot(&self.db, agent_id, session_id, request.supports_site_handlers, request.supports_site_archives, request.supports_page_integrity, request.supports_dynamic_pages, request.supports_panel_listeners, request.supports_large_site_archives).await?;
+            managed::build_snapshot(&self.db, agent_id, session_id, request.supports_site_handlers, request.supports_site_archives, request.supports_page_integrity, request.supports_dynamic_pages, request.supports_panel_listeners, request.supports_large_site_archives, request.supports_compact_ip_groups).await?;
         // Never grant a lease beyond the issuing credential's expiry. Client
         // time spent in transit is charged against, not added to, this bound.
         let remaining = claims
@@ -743,6 +748,7 @@ impl ControlPlaneTrait for ControlPlaneService {
         }
         snapshot.lease_seconds = pingwaf_proto::MAX_MANAGED_LEASE_SECONDS
             .min(u32::try_from(remaining).unwrap_or(u32::MAX));
+        self.agents.note_managed_snapshot(agent_id, session_id, snapshot.generation, &snapshot.config_hash).await;
         if let Some(request) = manual_request {
             self.agents.manual_snapshot(agent_id, request, &snapshot.authority_epoch, snapshot.generation).await;
         }
@@ -1900,9 +1906,15 @@ impl ControlPlaneTrait for ControlPlaneService {
                     "agent is not allowed to read this site",
                 ));
             }
-            let mut config = build_site_config(&self.db, Some(&[id]))
-                .await
-                .map_err(db_status)?;
+            let mut config = build_site_config(
+                &self.db,
+                Some(&[id]),
+                crate::grpc::agent_wants_compact_ip_groups(
+                    row.version.as_deref(),
+                ),
+            )
+            .await
+            .map_err(db_status)?;
             crate::grpc::scope_acme_for_agent(
                 &mut config,
                 row.id,

@@ -71,11 +71,10 @@ impl Drop for Session<'_> {
 impl Session<'_> {
     pub(super) async fn pull(
         &mut self,
-        channel: Channel,
+        mut client: ProtoClient<Channel>,
         token: &str,
         hint: &Notify,
     ) -> anyhow::Result<()> {
-        let mut client = ProtoClient::new(channel);
         loop {
             match self.pull_once(&mut client, token).await {
                 Ok(()) => {},
@@ -121,6 +120,7 @@ impl Session<'_> {
         let response = tokio::time::timeout(
             PULL_TIMEOUT,
             client.get_managed_snapshot(proto::GetManagedSnapshotRequest {
+                supports_compact_ip_groups: true,
                 supports_site_handlers: true,
                 supports_site_archives: true,
                 supports_page_integrity: true,

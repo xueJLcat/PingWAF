@@ -140,6 +140,14 @@ pub struct AgentResponse {
     pub logs_dropped: u64,
     pub api_key_id: Option<Uuid>,
     pub config_hash: Option<String>,
+    /// The configuration hash this control plane last issued to the agent.
+    /// `None` when this process never issued one (for example right after a
+    /// restart).
+    pub expected_config_hash: Option<String>,
+    /// Whether the agent reports the configuration that was last issued to it.
+    /// `false` means the push was never applied; the agent's log carries the
+    /// reason (the bundle may have failed to decode).
+    pub config_in_sync: bool,
     pub last_heartbeat: Option<DateTime<Utc>>,
     /// Same instant as `last_heartbeat`, under the name the node view
     /// (`GET /system/nodes`) uses. `null` = the agent has never heartbeated.
@@ -1634,6 +1642,10 @@ async fn enrich(
             }
             receipt.failures = visible;
         }
+        let expected_config_hash = state.agents.config_target(row.id).await;
+        let config_in_sync = expected_config_hash
+            .as_deref()
+            .is_none_or(|target| row.config_hash.as_deref() == Some(target));
         out.push(AgentResponse {
             id: row.id,
             site_domain: row.site_id.and_then(|id| domains.get(&id).cloned()),
@@ -1667,6 +1679,8 @@ async fn enrich(
             logs_dropped: state.agents.log_drops(&row.id).await,
             api_key_id: row.api_key_id,
             config_hash: row.config_hash,
+            expected_config_hash,
+            config_in_sync,
             last_heartbeat: row.last_heartbeat,
             last_seen: row.last_heartbeat,
             last_config_sync_at: row.last_config_sync_at,

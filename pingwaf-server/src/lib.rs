@@ -461,7 +461,14 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
         cache_status,
     );
     control_plane_service.syslog = Some(syslog);
-    let grpc_server = ControlPlaneServer::new(control_plane_service);
+    // A full-site bundle can exceed tonic's 4 MiB defaults (a large global IP
+    // group alone is ~1.5 MB per copy); raise both directions and negotiate
+    // Zstd, which the agent client also enables.
+    let grpc_server = ControlPlaneServer::new(control_plane_service)
+        .max_decoding_message_size(pingwaf_proto::MAX_GRPC_MESSAGE_SIZE)
+        .max_encoding_message_size(pingwaf_proto::MAX_GRPC_MESSAGE_SIZE)
+        .accept_compressed(tonic::codec::CompressionEncoding::Zstd)
+        .send_compressed(tonic::codec::CompressionEncoding::Zstd);
 
     // ── 9. Start agent health monitor ───────────────────────────────────────
     let monitor_config =

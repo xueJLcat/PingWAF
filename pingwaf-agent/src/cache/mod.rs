@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -730,11 +730,59 @@ pub struct RuleOverride {
 
 // ─── Rate Limiting ──────────────────────────────────────────
 
+/// One immutable set of ranges per dictionary entry, shared by every referring site.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GroupTable(BTreeMap<String, Arc<Vec<String>>>);
+
+impl GroupTable {
+    pub(crate) fn from_snapshots(
+        entries: impl IntoIterator<Item = proto::IpGroupSnapshot>,
+    ) -> anyhow::Result<Self> {
+        let mut groups = BTreeMap::new();
+        for group in entries {
+            anyhow::ensure!(!group.group_key.is_empty(), "empty IP group key");
+            anyhow::ensure!(
+                groups.insert(group.group_key, Arc::new(group.ip_ranges)).is_none(),
+                "duplicate IP group key"
+            );
+        }
+        Ok(Self(groups))
+    }
+
+    fn keys(bundle: &proto::RuleBundle) -> impl Iterator<Item = &String> {
+        bundle.ip_group_keys.iter().chain(
+            bundle.ip_access_rules.iter()
+                .filter(|rule| rule.ip_ranges.is_empty() && !rule.group_key.is_empty())
+                .map(|rule| &rule.group_key),
+        )
+    }
+
+    pub(crate) fn validate(&self, bundle: &proto::RuleBundle) -> anyhow::Result<()> {
+        for key in Self::keys(bundle) {
+            anyhow::ensure!(self.0.contains_key(key), "unknown IP group {key}");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn project<'a>(&self, bundles: impl Iterator<Item = &'a proto::RuleBundle>) -> Vec<proto::IpGroupSnapshot> {
+        let keys: BTreeSet<_> = bundles.flat_map(Self::keys).collect();
+        keys.into_iter().filter_map(|key| self.0.get(key).map(|ranges| proto::IpGroupSnapshot {
+            group_key: key.clone(),
+            ip_ranges: ranges.as_ref().clone(),
+        })).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches(&self, other: &Self, bundle: &proto::RuleBundle) -> bool {
+        Self::keys(bundle).all(|key| self.0.get(key) == other.0.get(key))
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SiteIpGroup {
     pub group_key: String,
     #[serde(default)]
-    pub ip_ranges: Vec<String>,
+    pub ip_ranges: Arc<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -786,7 +834,7 @@ impl RateLimitRule {
 pub struct IpAccessRule {
     pub id: String,
     pub name: String,
-    pub ip_ranges: Vec<String>,
+    pub ip_ranges: Arc<Vec<String>>,
     pub action: IpAccessAction,
     pub note: String,
     pub enabled: bool,
@@ -1904,7 +1952,9 @@ impl RuleCache {
         let _sync =
             pingwaf_profiler::timed_method(pingwaf_profiler::Method::AgentSync);
         let site_id = bundle.site_id.clone();
-        let mut site_rules = Arc::new(Self::convert_bundle(bundle));
+        let groups = GroupTable::default();
+        groups.validate(bundle)?;
+        let mut site_rules = Arc::new(Self::convert_bundle(bundle, &groups));
 
         // Capture the pre-sync enforcement state: leaving it (block mode,
         // observation off) invalidates the site's WAF auto-blocks.
@@ -2090,6 +2140,7 @@ impl RuleCache {
             max_streams: s.max_streams, idle_timeout_secs: s.idle_timeout_secs,
             heartbeat_secs: s.heartbeat_secs, session_token_ttl_secs: s.session_token_ttl_secs,
         });
+        let top_level_groups = GroupTable::from_snapshots(config.ip_groups.iter().cloned())?;
         let mut prepared_sites: HashMap<Arc<str>, Arc<SiteRules>> =
             HashMap::with_capacity(config.sites.len());
         let mut prepared_domain_index: HashMap<Arc<str>, Arc<str>> =
@@ -2119,7 +2170,8 @@ impl RuleCache {
                     .map(|ls| Arc::new(Self::convert_log_settings(ls)));
             }
 
-            let site_rules = Self::convert_site(site, bundle);
+            top_level_groups.validate(bundle)?;
+            let site_rules = Self::convert_site(site, bundle, &top_level_groups);
 
             // The domain index shares the site id Arc across all of the
             // site's domains instead of duplicating it per entry.
@@ -3237,8 +3289,9 @@ impl RuleCache {
     pub(crate) fn convert_site(
         site: &proto::Site,
         bundle: &proto::RuleBundle,
+        groups: &GroupTable,
     ) -> SiteRules {
-        let mut rules = Self::convert_bundle(bundle);
+        let mut rules = Self::convert_bundle(bundle, groups);
         rules.domain = Arc::from(site.domain.as_str());
         rules.site_id = Arc::from(site.id.as_str());
         rules.alternate_domains = site
@@ -3269,7 +3322,36 @@ impl RuleCache {
     }
 
     /// Convert a proto RuleBundle into local SiteRules.
-    fn convert_bundle(bundle: &proto::RuleBundle) -> SiteRules {
+    ///
+    /// `top_level_groups` carries the deduplicated `SiteConfig.ip_groups` of a
+    /// compact bundle; a legacy bundle carries its own `ip_groups` and leaves
+    /// the map empty.
+    fn convert_bundle(
+        bundle: &proto::RuleBundle,
+        top_level_groups: &GroupTable,
+    ) -> SiteRules {
+        let resolved_groups = if bundle.ip_group_keys.is_empty() {
+            bundle
+                .ip_groups
+                .iter()
+                .map(|group| SiteIpGroup {
+                    group_key: group.group_key.clone(),
+                    ip_ranges: Arc::new(group.ip_ranges.clone()),
+                })
+                .collect()
+        } else {
+            bundle
+                .ip_group_keys
+                .iter()
+                .map(|key| SiteIpGroup {
+                    group_key: key.clone(),
+                    ip_ranges: top_level_groups.0
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_default(),
+                })
+                .collect()
+        };
         SiteRules {
             site_id: Arc::from(bundle.site_id.as_str()),
             domain: Arc::from(""), // Will be set from Site if available
@@ -3278,14 +3360,7 @@ impl RuleCache {
             status: default_site_status(),
             downstream_timeout_secs: default_downstream_timeout_secs(),
             waf_config: bundle.waf.as_ref().map(Self::convert_waf_config),
-            ip_groups: bundle
-                .ip_groups
-                .iter()
-                .map(|group| SiteIpGroup {
-                    group_key: group.group_key.clone(),
-                    ip_ranges: group.ip_ranges.clone(),
-                })
-                .collect(),
+            ip_groups: resolved_groups,
             rate_limit_rules: bundle
                 .rate_limit_rules
                 .iter()
@@ -3294,7 +3369,9 @@ impl RuleCache {
             ip_access_rules: bundle
                 .ip_access_rules
                 .iter()
-                .map(Self::convert_ip_access_rule)
+                .map(|rule| {
+                    Self::convert_ip_access_rule(rule, top_level_groups)
+                })
                 .collect(),
             geo_config: bundle.geo.as_ref().map(Self::convert_geo_config),
             cache_rules: bundle
@@ -3534,11 +3611,22 @@ impl RuleCache {
         }
     }
 
-    fn convert_ip_access_rule(r: &proto::IpAccessRule) -> IpAccessRule {
+    fn convert_ip_access_rule(
+        r: &proto::IpAccessRule,
+        top_level_groups: &GroupTable,
+    ) -> IpAccessRule {
+        let ip_ranges = if r.ip_ranges.is_empty() && !r.group_key.is_empty() {
+            top_level_groups.0
+                .get(&r.group_key)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Arc::new(r.ip_ranges.clone())
+        };
         IpAccessRule {
             id: r.id.clone(),
             name: r.name.clone(),
-            ip_ranges: r.ip_ranges.clone(),
+            ip_ranges,
             action: IpAccessAction::from(r.action),
             note: r.note.clone(),
             enabled: r.enabled,
@@ -5214,6 +5302,55 @@ mod tests {
         assert_eq!(quota::configured_quota_mb(DOMAIN), None);
     }
 
+    /// Compact bundles carry the group ranges once in `SiteConfig.ip_groups`
+    /// and reference them by key from the site and its access rules.
+    #[test]
+    fn compact_bundle_resolves_top_level_ip_groups() {
+        let groups = GroupTable::from_snapshots([proto::IpGroupSnapshot {
+            group_key: "shield".into(),
+            ip_ranges: vec!["10.0.0.0/8".into()],
+        }]).unwrap();
+        let bundle = proto::RuleBundle {
+            ip_group_keys: vec!["shield".to_string()],
+            ip_access_rules: vec![proto::IpAccessRule {
+                id: "rule".to_string(),
+                name: "rule".to_string(),
+                group_key: "shield".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rules = RuleCache::convert_bundle(&bundle, &groups);
+        assert_eq!(rules.ip_groups.len(), 1);
+        assert_eq!(rules.ip_groups[0].group_key, "shield");
+        assert_eq!(
+            rules.ip_groups[0].ip_ranges.as_slice(),
+            vec!["10.0.0.0/8".to_string()]
+        );
+        assert_eq!(
+            rules.ip_access_rules[0].ip_ranges.as_slice(),
+            vec!["10.0.0.0/8".to_string()]
+        );
+    }
+
+    /// Legacy bundles keep their per-site ranges and are unaffected by the
+    /// (empty) top-level map.
+    #[test]
+    fn legacy_bundle_keeps_per_site_ip_groups() {
+        let bundle = proto::RuleBundle {
+            ip_groups: vec![proto::IpGroupSnapshot {
+                group_key: "old".to_string(),
+                ip_ranges: vec!["10.1.0.0/16".to_string()],
+            }],
+            ..Default::default()
+        };
+        let rules = RuleCache::convert_bundle(&bundle, &GroupTable::default());
+        assert_eq!(
+            rules.ip_groups[0].ip_ranges.as_slice(),
+            vec!["10.1.0.0/16".to_string()]
+        );
+    }
+
     #[test]
     fn proto_conversion_carries_status_and_new_fields() {
         let site = proto::Site {
@@ -5244,8 +5381,10 @@ mod tests {
             forwarded_headers: 0,
         };
         assert_eq!(SiteStatus::from_proto(site.status), SiteStatus::Paused);
-        let rules =
-            RuleCache::convert_bundle(site.rules.as_ref().expect("bundle"));
+        let rules = RuleCache::convert_bundle(
+            site.rules.as_ref().expect("bundle"),
+            &GroupTable::default(),
+        );
         let ssl = rules.ssl_config.as_ref().expect("ssl config");
         assert_eq!(ssl.mtls_revoked_fingerprints, vec!["ab".to_string()]);
         assert_eq!(ssl.mtls_organization, "acme");
@@ -5280,8 +5419,10 @@ mod tests {
             downstream_timeout_secs: 60,
             forwarded_headers: 0,
         };
-        let rules =
-            RuleCache::convert_bundle(site.rules.as_ref().expect("bundle"));
+        let rules = RuleCache::convert_bundle(
+            site.rules.as_ref().expect("bundle"),
+            &GroupTable::default(),
+        );
         let ssl = rules.ssl_config.as_ref().expect("ssl config");
         assert!(ssl.mtls_enabled);
         assert!(!ssl.mtls_requires_cert());
