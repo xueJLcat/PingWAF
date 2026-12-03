@@ -242,6 +242,13 @@ pub trait LocationInstance: Send + Sync {
     fn standard_proxy_headers(&self) -> bool {
         false
     }
+    /// How the proxy forwards client-identity headers upstream.
+    ///
+    /// `None` keeps the legacy behaviour (`standard_proxy_headers` decides
+    /// between append and passthrough); a value is the site's explicit mode.
+    fn forwarded_headers(&self) -> Option<crate::ForwardedHeadersMode> {
+        None
+    }
     /// Returns the proxy header to upstream
     fn headers(&self) -> Option<&Vec<(HeaderName, HeaderValue, bool)>>;
     /// Host header to send upstream. `None` (the default) keeps the client's

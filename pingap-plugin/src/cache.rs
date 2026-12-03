@@ -1767,6 +1767,7 @@ purge_ip_list = ["192.168.1.1"]
             bot_protection: None,
             basic_auth: None,
             observation_mode: false,
+            forwarded_headers: None,
             proxy_trust: pingwaf_agent::cache::ProxyTrustConfig::default(),
             cache_settings: None,
             response_replace: None,

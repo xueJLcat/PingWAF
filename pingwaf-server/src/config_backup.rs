@@ -794,9 +794,13 @@ mod tests {
         .await
         .unwrap();
         let scope = VersionScope::Site(site);
-        let snapshot = crate::config_history::capture_site_snapshot(&db, site)
+        let mut snapshot = crate::config_history::capture_site_snapshot(&db, site)
             .await
             .unwrap();
+        let legacy = snapshot["tables"]["sites"][0].as_object_mut().unwrap();
+        assert!(legacy.remove("target_tags").is_some());
+        assert!(legacy.remove("forwarded_headers").is_some());
+        db.execute_unprepared(&format!("UPDATE sites SET target_tags=ARRAY['west'],forwarded_headers='off' WHERE id='{site}'")).await.unwrap();
         let tx = db.begin().await.unwrap();
         let backup = create_pre_restore_record_in_transaction(
             &tx,
@@ -832,6 +836,9 @@ mod tests {
         let row=db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
             "SELECT archive FROM static_releases WHERE site_id=$1 AND digest=$2",[site.into(),digest.into()])).await.unwrap().unwrap();
         assert_eq!(row.try_get::<Vec<u8>>("", "archive").unwrap(), archive);
+        let restored = crate::models::site::Entity::find_by_id(site).one(&db).await.unwrap().unwrap();
+        assert!(restored.target_tags.is_empty());
+        assert_eq!(restored.forwarded_headers, "append");
     }
 
     #[tokio::test]

@@ -57,7 +57,7 @@ pub(crate) async fn site_token(
 ) -> Result<String, ApiError> {
     let row = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
         "SELECT jsonb_build_array(s.id,s.user_id,s.name,s.domain,s.alternate_domains,s.status,
-         s.ingress_port,s.ingress_protocol,s.additional_ingresses,s.site_handler,
+         s.ingress_port,s.ingress_protocol,s.additional_ingresses,s.site_handler,s.target_tags,s.forwarded_headers,
          (SELECT jsonb_agg(jsonb_build_array(b.id,b.updated_at) ORDER BY b.id) FROM site_certificates b WHERE b.site_id=s.id),
          (SELECT jsonb_agg(jsonb_build_array(b.certificate_id,c.updated_at) ORDER BY b.certificate_id)
           FROM site_certificate_links b JOIN site_certificates c ON c.id=b.certificate_id WHERE b.site_id=s.id),

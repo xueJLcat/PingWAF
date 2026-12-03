@@ -1125,10 +1125,9 @@ impl Server {
             None
         };
         let policy = managed.as_ref().map(|site| &site.trust).or(default_policy.as_ref());
-        // Resolve the legacy client IP first. The per-site forwarded identity
-        // is only computed for a location that actually opts into the standard
-        // reverse-proxy headers, so turning that feature on for one site no
-        // longer changes the WAF/rate-limit identity of every other site.
+        // A managed listener owns its trust policy even if another listener
+        // serves the same hostname. Origin header mode is independent.
+        let trust_enabled = policy.is_some_and(|p| p.enabled);
         let mut forwarded = None;
         let client_ip = ensure_client_ip(session, ctx).parse::<IpAddr>().ok();
 
@@ -1145,7 +1144,11 @@ impl Server {
                 if !matched {
                     return None;
                 }
-                let candidate_ip = if location.enable_reverse_proxy_headers {
+                // An explicit forwarding mode uses the site trust boundary
+                // even when headers are off. Old snapshots retain their env default.
+                let needs_identity = trust_enabled || location.forwarded_headers.is_some()
+                    || location.needs_forwarded_identity();
+                let candidate_ip = if needs_identity {
                     if forwarded.is_none() {
                         forwarded = pingap_core::forwarded_identity(
                             session,
@@ -1161,21 +1164,19 @@ impl Server {
                     client_ip
                 };
                 if location.match_conditions(header, candidate_ip) {
-                    Some((location, captures))
+                    Some((location, captures, needs_identity))
                 } else {
                     None
                 }
             });
 
-        let Some((location, captures)) = matched_info else {
+        let Some((location, captures, needs_identity)) = matched_info else {
             return Ok(());
         };
 
         // The name is all the access log and the per-location metrics
         // need; they pair their own counters by it.
-        if location.enable_reverse_proxy_headers
-            && let Some(identity) = forwarded
-        {
+        if needs_identity && let Some(identity) = forwarded {
             ctx.conn.client_ip = Some(identity.client.clone());
             ctx.conn.forwarded = Some(identity);
         }
@@ -3704,7 +3705,7 @@ value = 'proxy_set_headers = ["name:value"]'
     #[tokio::test]
     async fn managed_proxy_uses_only_the_selected_sites_providers_on_real_sockets()
      {
-        use pingora::protocols::l4::stream::Stream;
+        use pingora::protocols::{GetSocketDigest, SocketDigest, l4::stream::Stream};
         use pingora::proxy::HttpProxy;
         use pingora::services::listening::Service;
         use tokio::net::{TcpListener, TcpStream};
@@ -3735,13 +3736,22 @@ value = 'proxy_set_headers = ["name:value"]'
         let legacy_plugins = Arc::new(CountingPluginProvider {
             plugin: Arc::new(legacy_plugin),
         });
-        for body in ["site-a", "site-b"] {
+        let cases = [
+            ("site-a", "replace", true),
+            ("site-b", "off", false),
+            ("site-c", "off", true),
+            ("site-d", "append", true),
+        ];
+        for (body, mode, trusts_peer) in cases {
             let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let conf = TEST_TOML.replace(
                 "127.0.0.1:5000",
                 &origin.local_addr().unwrap().to_string(),
-            );
-            let selected_plugin = CountingPlugin::default();
+            ).replace("[locations.lo]", &format!("[locations.lo]\nforwarded_headers = \"{mode}\""));
+            let selected_plugin = CountingPlugin {
+                expected_client: Some(if trusts_peer { "203.0.113.7" } else { "127.0.0.1" }),
+                ..Default::default()
+            };
             plugin_calls.push(selected_plugin.request_calls.clone());
             let selected = new_server_from(
                 &conf.replace("name:value", &format!("X-Test-Site:{body}")),
@@ -3763,7 +3773,7 @@ value = 'proxy_set_headers = ["name:value"]'
                     .server_locations_provider
                     .get(&selected.name)
                     .unwrap(),
-                trust: ProxyTrust::new(false, "", false, &[]),
+                trust: ProxyTrust::new(trusts_peer, "x-forwarded-for", false, &["127.0.0.0/8".to_owned()]),
                 locations: selected.location_provider,
                 plugins: selected.plugin_provider,
                 upstreams: selected.upstream_provider,
@@ -3779,8 +3789,16 @@ value = 'proxy_set_headers = ["name:value"]'
             ports.push(socket.local_addr().unwrap());
             tasks.spawn(async move {
                 let (tcp, _) = socket.accept().await.unwrap();
+                // Service::handle_event takes an accepted stream. Supply the
+                // peer information installed by both production accept paths.
+                #[cfg(unix)]
+                let digest = SocketDigest::from_raw_fd(std::os::fd::AsRawFd::as_raw_fd(&tcp));
+                #[cfg(windows)]
+                let digest = SocketDigest::from_raw_socket(std::os::windows::io::AsRawSocket::as_raw_socket(&tcp));
+                let mut stream = Stream::from(tcp);
+                stream.set_socket_digest(digest);
                 let (_shutdown, watch) = tokio::sync::watch::channel(false);
-                Service::handle_event(Box::new(Stream::from(tcp)), app, watch)
+                Service::handle_event(Box::new(stream), app, watch)
                     .await;
             });
             tasks.spawn(async move {
@@ -3801,7 +3819,19 @@ value = 'proxy_set_headers = ["name:value"]'
                         }
                     };
                     if real_request {
-                        assert!(String::from_utf8(request).unwrap().to_ascii_lowercase().lines().any(|line| line.strip_prefix("x-test-site:").is_some_and(|value| value.trim() == body)));
+                        let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                        let header = |name: &str| request.lines().find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            (key == name).then(|| value.trim())
+                        });
+                        assert_eq!(header("x-test-site"), Some(body));
+                        let chain = match mode {
+                            "replace" => Some("203.0.113.7"),
+                            "append" => Some("203.0.113.7, 127.0.0.1"),
+                            _ => None,
+                        };
+                        assert_eq!(header("x-forwarded-for"), chain);
+                        assert_eq!(header("x-real-ip"), (mode != "off").then_some("203.0.113.7"));
                         let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                         conn.write_all(response.as_bytes()).await.unwrap();
                         return;
@@ -3810,10 +3840,10 @@ value = 'proxy_set_headers = ["name:value"]'
             });
         }
         tokio::time::timeout(Duration::from_secs(5), async {
-            for (i, expected) in ["site-a", "site-b"].into_iter().enumerate() {
+            for (i, (expected, _, _)) in cases.into_iter().enumerate() {
                 let mut client = TcpStream::connect(ports[i]).await.unwrap();
-                let other_port = ports[1 - i].port();
-                client.write_all(format!("GET / HTTP/1.1\r\nHost: shared.example:{other_port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                let other_port = ports[(i + 1) % ports.len()].port();
+                client.write_all(format!("GET / HTTP/1.1\r\nHost: shared.example:{other_port}\r\nX-Forwarded-For: 203.0.113.7\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
                 let mut response = String::new();
                 client.read_to_string(&mut response).await.unwrap();
                 assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -4015,6 +4045,7 @@ value = 'proxy_set_headers = ["name:value"]'
     struct CountingPlugin {
         request_calls: Arc<AtomicUsize>,
         body_calls: Arc<AtomicUsize>,
+        expected_client: Option<&'static str>,
     }
 
     #[async_trait::async_trait]
@@ -4023,8 +4054,11 @@ value = 'proxy_set_headers = ["name:value"]'
             &self,
             _step: PluginStep,
             _session: &mut Session,
-            _ctx: &mut Ctx,
+            ctx: &mut Ctx,
         ) -> pingora::Result<RequestPluginResult> {
+            if let Some(expected) = self.expected_client {
+                assert_eq!(ctx.conn.client_ip.as_deref(), Some(expected));
+            }
             self.request_calls.fetch_add(1, Ordering::SeqCst);
             Ok(RequestPluginResult::Continue)
         }

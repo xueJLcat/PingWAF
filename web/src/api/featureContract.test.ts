@@ -274,6 +274,11 @@ describe('certificate unbound / multi-site binding contract', () => {
     // ACME 无站点：提交按钮禁用 + 就地提示。
     // The browser regression covers missing, mixed-port and eligible sites.
     expect(src).toContain("if (form.mode === 'acme' && !siteId)")
+    // ACME 无站点 / 无邮箱 / 无签发节点：提交按钮禁用 + 就地提示。
+    expect(src).toContain("form.mode === 'acme' &&")
+    expect(src).toContain('!form.siteId ||')
+    expect(src).toContain('!form.acmeEmail.trim()')
+    expect(src).toContain('!readinessReady && !submitAnyway')
     expect(src).toContain("t('pages.sslGlobal.acmeNeedsSite')")
     // 未绑定徽标（warning tone）。
     expect(src).toContain("t('pages.sslGlobal.unbound')")
@@ -312,5 +317,85 @@ describe('pool SNI $host contract', () => {
     expect(src).toContain("t('pages.origin.sniHostHint')")
     // 快捷按钮存在。
     expect(src).toContain("sni: '$host'")
+  })
+})
+
+/** 站点侧 Agent 绑定契约：与 Agent 页「管理站点」写同一组 agent_sites 行。 */
+describe('site-side agent binding', () => {
+  it('SslPage binds agents through the same endpoint as the agent page', () => {
+    const src = read('src/pages/sites/SslPage.tsx')
+    // 勾选/取消勾选 => PUT /agents/{id}/sites，scope=selected + 新的 site_ids。
+    expect(src).toContain('agentsApi.updateSites(agent.id')
+    expect(src).toContain("scope: 'selected'")
+    expect(src).toContain('site_ids: next')
+    // 证书签发节点 => PUT /sites/{id}/certificates/{cert} 的 acme_issuer_agent_id。
+    expect(src).toContain(
+      'sslApi.update(siteId, certId, { acme_issuer_agent_id: agentId })',
+    )
+    // 「全部站点」的节点不能从站点侧单独移除；无节点服务时给出告警。
+    expect(src).toContain("agent.site_scope === 'all'")
+    expect(src).toContain("t('pages.ssl.noServingAgents')")
+    expect(src).toContain("t('pages.ssl.noIssuerAgents')")
+  })
+})
+
+/** 标签下发契约：站点 target_tags 与 Agent tags 走同一套可见性。 */
+describe('tag delivery contract', () => {
+  it('exposes and writes the tag fields the visibility rule reads', () => {
+    const types = read('src/api/types.ts')
+    // 两个实体都带标签字段；站点用 target_tags，Agent 用 tags。
+    expect(types).toContain('target_tags: string[]')
+    expect(types).toMatch(/export interface Agent \{[\s\S]*?tags: string\[\]/)
+    // Agent 编辑器写 tags。
+    const agents = read('src/api/agents.ts')
+    expect(agents).toContain('tags?: string[]')
+    // 站点 Basic 页写下发范围。
+    const card = read('src/pages/sites/basic/DeliveryScopeCard.tsx')
+    expect(card).toContain("target_tags: draft.mode === 'tags' ? draft.tags : []")
+    expect(card).toContain('matchedAgentsForTags')
+    // 站点 SSL 页在标签模式下改为只读，并过滤签发节点。
+    const ssl = read('src/pages/sites/SslPage.tsx')
+    expect(ssl).toContain("siteDeliveryMode(targetTags) === 'tags'")
+    expect(ssl).toContain("t('pages.ssl.deliveryByTags'")
+    // 管理站点弹窗：标签下发的站点不可勾选。
+    const agentsPage = read('src/pages/AgentsPage.tsx')
+    expect(agentsPage).toContain('const byTags = site.target_tags.length > 0')
+    expect(agentsPage).toContain('disabled={byTags}')
+  })
+})
+
+/** 出站代理头三模式：append / replace / off。 */
+describe('forwarded headers contract', () => {
+  it('exposes the three modes and writes them through the site API', () => {
+    const types = read('src/api/types.ts')
+    expect(types).toContain(
+      "export type ForwardedHeadersMode = 'append' | 'replace' | 'off'",
+    )
+    expect(types).toContain('forwarded_headers: ForwardedHeadersMode')
+    const card = read('src/pages/sites/basic/ForwardedHeadersCard.tsx')
+    expect(card).toContain(
+      "const MODES: ForwardedHeadersMode[] = ['append', 'replace', 'off']",
+    )
+    expect(card).toContain('forwarded_headers: mode')
+    for (const lang of ['en', 'zh', 'ja']) {
+      const parsed = JSON.parse(
+        read(`src/i18n/locales/${lang}/common.json`),
+      ) as { pages: { forwardedHeaders: Record<string, string> } }
+      for (const key of [
+        'title',
+        'mode_append',
+        'mode_replace',
+        'mode_off',
+        'hint_append',
+        'hint_replace',
+        'hint_off',
+        'trustNote',
+      ]) {
+        expect(
+          parsed.pages.forwardedHeaders[key],
+          `${lang}.forwardedHeaders.${key}`,
+        ).toBeTruthy()
+      }
+    }
   })
 })

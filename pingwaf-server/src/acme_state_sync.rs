@@ -64,6 +64,10 @@ struct CertificateMeta {
     issuer: String,
     not_before: DateTime<Utc>,
     expires_at: DateTime<Utc>,
+    /// Subject DN equals issuer DN. The control plane's generated fallback
+    /// leaf is self-signed; importing it would mark an ACME order `active`
+    /// with material no browser trusts.
+    self_signed: bool,
 }
 
 /// Starts the periodic sync. `path` is the embedded data plane's
@@ -311,7 +315,7 @@ pub(crate) async fn import_certificate(
     }
     if let Err(reason) = validate_imported_certificate(
         &meta,
-        row.expires_at,
+        current_expiry_for_comparison(row.cert_pem.as_deref(), row.expires_at),
         Utc::now(),
         staging_allowed(),
     ) {
@@ -335,7 +339,14 @@ pub(crate) async fn import_certificate(
     // over an ACME order — so the site would serve the wrong certificate
     // forever. Point the posture at this row and drop our generated material.
     if let Some(ssl) = posture_row {
-        if ssl.self_signed || site_cert::is_generated(ssl.issuer.as_deref()) {
+        // Update the posture whenever this row is the site's selected
+        // certificate, not only when it still carries our generated leaf:
+        // a row poisoned by an earlier fallback import has a foreign issuer
+        // but is still the selection, and its stale expiry must not stick.
+        if ssl.certificate_id == Some(certificate_id)
+            || ssl.self_signed
+            || site_cert::is_generated(ssl.issuer.as_deref())
+        {
             let mut posture: site_ssl::ActiveModel = ssl.into();
             posture.self_signed = Set(false);
             posture.certificate_id = Set(Some(certificate_id));
@@ -402,6 +413,27 @@ fn is_staging_issuer(issuer: &str) -> bool {
     upper.contains("(STAGING)") || upper.contains("FAKE LE")
 }
 
+/// The expiry the import guard should compare against.
+///
+/// A generated self-signed leaf lives a year, while a real ACME certificate
+/// lives about 90 days, so the leaf's later expiry must not make the issued
+/// certificate look "older" and block its import. Any other stored material
+/// keeps the guard (it protects against a stale backup overwriting a newer
+/// certificate).
+fn current_expiry_for_comparison(
+    current_cert_pem: Option<&str>,
+    current_expires_at: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    let stored_self_signed = current_cert_pem
+        .and_then(parse_certificate_meta)
+        .is_some_and(|meta| meta.self_signed);
+    if stored_self_signed {
+        None
+    } else {
+        current_expires_at
+    }
+}
+
 /// Refuses an ACME state entry that must not become the site's certificate.
 ///
 /// The file is written by the issuer, but it can be stale, restored from a
@@ -427,6 +459,13 @@ fn validate_imported_certificate(
     if !staging_allowed && is_staging_issuer(&meta.issuer) {
         return Err("the certificate was issued by an ACME staging CA");
     }
+    // A self-signed certificate is the control plane's generated fallback
+    // leaf, not an issued one. The data plane keeps serving it (issue #132)
+    // but the order has to stay pending; promoting it here is what made a
+    // site serve a self-signed certificate until it expired.
+    if meta.self_signed {
+        return Err("the certificate is self-signed");
+    }
     Ok(())
 }
 
@@ -441,6 +480,7 @@ fn parse_certificate_meta(cert_pem: &str) -> Option<CertificateMeta> {
         // `site_certificates.issuer` is varchar(200); a pathological DN must
         // not make the PEM update fail.
         issuer: cert.issuer().to_string().chars().take(200).collect(),
+        self_signed: cert.subject().to_string() == cert.issuer().to_string(),
         not_before: DateTime::<Utc>::from_timestamp(
             not_before.unix_timestamp(),
             0,
@@ -465,6 +505,7 @@ mod tests {
             issuer: issuer.to_string(),
             not_before,
             expires_at,
+            self_signed: false,
         }
     }
 
@@ -523,6 +564,52 @@ mod tests {
             assert!(validate_imported_certificate(&staging, None, now, true)
                 .is_ok());
         }
+
+        // The control plane's generated fallback leaf is self-signed; the
+        // ACME order must stay pending instead of being promoted to active.
+        let mut self_signed = meta(
+            now - day,
+            now + chrono::Duration::days(365),
+            "CN=ti.pingwaf.com",
+        );
+        self_signed.self_signed = true;
+        assert_eq!(
+            validate_imported_certificate(&self_signed, None, now, false),
+            Err("the certificate is self-signed")
+        );
+    }
+
+    /// A generated self-signed leaf lives a year; a real ACME certificate
+    /// lives ~90 days. The leaf's later expiry must not make the issued
+    /// certificate look "older" and block its import.
+    #[test]
+    fn a_generated_leaf_does_not_block_a_shorter_lived_certificate() {
+        let now = Utc::now();
+        let stored_expiry = Some(now + chrono::Duration::days(365));
+        let leaf = crate::pki::tls::generate_self_signed(
+            "example.com",
+            &["example.com".to_string()],
+            30,
+        )
+        .expect("generate a self-signed leaf");
+        assert_eq!(
+            current_expiry_for_comparison(Some(&leaf.cert_pem), stored_expiry),
+            None
+        );
+
+        // Anything that is not the generated leaf keeps the guard, including
+        // unparsable material (which cannot prove it is ours).
+        assert_eq!(
+            current_expiry_for_comparison(
+                Some("-----BEGIN CERTIFICATE-----\nnot-a-cert"),
+                stored_expiry
+            ),
+            stored_expiry
+        );
+        assert_eq!(
+            current_expiry_for_comparison(None, stored_expiry),
+            stored_expiry
+        );
     }
 
     #[test]

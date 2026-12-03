@@ -35,7 +35,9 @@ import { formatSiteAddress } from '@/lib/format'
 import { useCanWrite, useSiteDetail } from '@/hooks'
 import { useAnyUnsaved, useUnsavedGuard } from '@/hooks/useUnsavedGuard'
 import { useSiteStore } from '@/stores/siteStore'
+import { allowsCertificateIssuance, hasHttpsIngress } from './sites/ingressForm'
 import { centeredTabScrollLeft } from './siteDetailTabs'
+import { shouldWarnSelfSigned } from './siteDetailBanners'
 import type { SiteStatus } from '@/api/types'
 
 const STATUS_TONE: Record<SiteStatus, 'success' | 'warning' | 'neutral'> = {
@@ -64,6 +66,7 @@ export function SiteDetailPage() {
   // drop edits (the Basic page's timeout/trust cards included).
   const unsavedDialog = useUnsavedGuard(useAnyUnsaved())
   const site = detail.data?.site
+  const warnsSelfSigned = site && hasHttpsIngress(site) && shouldWarnSelfSigned(detail.data?.ssl)
   const scheme = site?.ingress_protocol ?? (detail.data?.ssl?.has_certificate ? 'https' : 'http')
   const visitTitle = scheme === 'https'
     ? t('pages.siteDetail.visitSite')
@@ -304,6 +307,32 @@ export function SiteDetailPage() {
       {site && (site.site_handler?.kind === 'zip' || site.site_handler?.kind === 'static') &&
         <Link className="mb-3 inline-block text-link underline" to={'/static-sites/' + site.id}>{t(canWrite ? 'staticSites.files' : 'staticSites.title')}</Link>}
       {site && <SiteDeploymentPanel key={site.id} siteId={site.id} />}
+      {/* The edge presents a generated self-signed leaf: every browser warns
+          until ACME completes or a real certificate is uploaded/selected. */}
+      {!paused && warnsSelfSigned && (
+        <div className="mb-4 flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-[13px] text-fg">
+          <Warning weight="duotone" className="mt-0.5 h-4 w-4 shrink-0 text-fg" />
+          <div className="flex flex-col gap-1.5">
+            <p>{t('common.siteBanners.selfSignedCertificate')}</p>
+            <div className="flex flex-wrap items-center gap-3">
+                {canWrite && allowsCertificateIssuance(site) && <Link
+                to={`/ssl?site=${siteId}&new=1&mode=acme`}
+                className="font-medium underline underline-offset-2"
+              >
+                {t('pages.siteDetail.applyCertificate')}
+                </Link>}
+              <Link
+                to={`/sites/${siteId}/ssl`}
+                className="font-medium underline underline-offset-2"
+              >
+                {t('common.siteBanners.selfSignedCertificateAction')}
+              </Link>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Z5: offline/degraded agents mean config changes may lag. */}
       <AgentStatusBanner siteId={siteId} />
 
       {/* Tab nav — sticky on phones so the nine tabs stay reachable (UX-19). */}

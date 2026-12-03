@@ -588,6 +588,9 @@ impl ControlPlaneTrait for ControlPlaneService {
                     site_id: Set(site_id),
                     site_scope: Set("all".to_string()),
                     acme_issuer: Set(acme_issuer),
+                    // Operator-assigned labels: a registering agent never
+                    // supplies them.
+                    tags: Set(Vec::new()),
                     hostname: Set(payload.hostname.clone()),
                     // The label is the operator's: a registering agent never
                     // supplies or clears it.

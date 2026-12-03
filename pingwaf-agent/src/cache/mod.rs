@@ -9,7 +9,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use chrono::{DateTime, TimeZone, Utc};
 use dashmap::DashMap;
 use pingap_cache::quota;
-use pingap_core::normalize_host;
+use pingap_core::{normalize_host, ForwardedHeadersMode};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
@@ -277,6 +277,10 @@ pub struct SiteRules {
     /// CDN / reverse proxy in front of it.
     #[serde(default)]
     pub proxy_trust: ProxyTrustConfig,
+    /// Outbound client-identity header mode. `None` for snapshots written
+    /// before the field existed: the legacy env default applies.
+    #[serde(default)]
+    pub forwarded_headers: Option<ForwardedHeadersMode>,
     /// Response body replacement policy, compiled into the site's
     /// `sub_filter` plugin. `None` when the site replaces nothing — and for
     /// every snapshot written before the policy existed.
@@ -1900,22 +1904,7 @@ impl RuleCache {
         let _sync =
             pingwaf_profiler::timed_method(pingwaf_profiler::Method::AgentSync);
         let site_id = bundle.site_id.clone();
-        let previous_timeout = self
-            .inner
-            .load()
-            .sites
-            .get(site_id.as_str())
-            .map(|site| site.downstream_timeout_secs);
-        let mut converted = Self::convert_bundle(bundle);
-        // A rule bundle does not carry site-level fields. Preserve the value
-        // learned from the full SiteConfig instead of resetting it to 60 on
-        // every incremental rule sync.
-        if let Some(timeout) = previous_timeout {
-            converted.downstream_timeout_secs = timeout;
-        }
-        let site_rules = Arc::new(converted);
-        let domain = site_rules.domain.clone();
-        let alternate_domains = site_rules.alternate_domains.clone();
+        let mut site_rules = Arc::new(Self::convert_bundle(bundle));
 
         // Capture the pre-sync enforcement state: leaving it (block mode,
         // observation off) invalidates the site's WAF auto-blocks.
@@ -1941,43 +1930,24 @@ impl RuleCache {
         // Swap in updated rules
         self.inner.rcu(|current| {
             let mut updated = (**current).clone();
-            // Remove old domain index entries for this site. Removal keys
-            // are normalised the same way as insertion keys below, so an
-            // entry written as `EXAMPLE.com` is still findable for cleanup.
-            if let Some(old_site) = updated.sites.get(site_id.as_str()) {
-                // A domain can be shared by several sites; only drop the
-                // index entry when it still points at *this* site, otherwise
-                // updating one site silently unhooks the other.
-                let domains = std::iter::once(&old_site.domain)
-                    .chain(old_site.alternate_domains.iter());
-                for domain in domains {
-                    let key = normalize_host(domain);
-                    if updated
-                        .domain_index
-                        .get(key.as_str())
-                        .is_some_and(|id| id.as_ref() == site_id.as_str())
-                    {
-                        updated.domain_index.remove(key.as_str());
-                    }
-                }
-            }
-            // Insert new site. The site id is shared between the index
-            // entries instead of duplicated per domain, and domain keys
-            // are moved in from their Strings without a heap copy.
-            let site_id_key: Arc<str> = Arc::from(site_id.as_str());
-            updated.domain_index.insert(
-                Arc::from(normalize_host(&domain)),
-                Arc::clone(&site_id_key),
-            );
-            for alt in &alternate_domains {
-                updated.domain_index.insert(
-                    Arc::from(normalize_host(alt)),
-                    Arc::clone(&site_id_key),
-                );
-            }
+            // Only a full SiteConfig can change domains, status, timeouts
+            // and forwarding. Inherit them from the snapshot we actually
+            // replace, including after an RCU retry, and keep its index.
+            let old = current.sites.get(site_id.as_str());
+            let rules = Arc::make_mut(&mut site_rules);
+            rules.domain = old.map(|s| s.domain.clone()).unwrap_or_default();
+            rules.alternate_domains =
+                old.map(|s| s.alternate_domains.clone()).unwrap_or_default();
+            rules.status = old.map(|s| s.status).unwrap_or_default();
+            rules.downstream_timeout_secs = old
+                .map_or_else(default_downstream_timeout_secs, |s| {
+                    s.downstream_timeout_secs
+                });
+            rules.proxy_trust = old.map(|s| s.proxy_trust.clone()).unwrap_or_default();
+            rules.forwarded_headers = old.and_then(|s| s.forwarded_headers);
             updated
                 .sites
-                .insert(Arc::clone(&site_id_key), Arc::clone(&site_rules));
+                .insert(site_rules.site_id.clone(), Arc::clone(&site_rules));
             // Every bundle carries the complete failover registry, so one
             // push refreshes it wholesale — including wholesale deletions
             // (an empty registry must replace a stale non-empty one).
@@ -2027,7 +1997,7 @@ impl RuleCache {
             Arc::new(updated)
         });
 
-        info!(site_id = %site_id, domain = %domain, "Updated rule cache from bundle");
+        info!(site_id = %site_id, domain = %site_rules.domain, "Updated rule cache from bundle");
 
         // The bundle may have changed a site's cache rules, so the per-domain
         // ceilings have to follow before the next write is accounted.
@@ -3288,6 +3258,13 @@ impl RuleCache {
             last_hop_only: site.trust_last_hop,
             trusted_ranges: site.trusted_proxy_ranges.clone(),
         };
+        rules.forwarded_headers = match site.forwarded_headers {
+            1 => Some(ForwardedHeadersMode::Append),
+            2 => Some(ForwardedHeadersMode::Replace),
+            3 => Some(ForwardedHeadersMode::Off),
+            // Older control planes omit the field and use the env setting.
+            _ => None,
+        };
         rules
     }
 
@@ -3360,6 +3337,7 @@ impl RuleCache {
                 .map(Self::convert_basic_auth),
             observation_mode: bundle.observation_mode,
             proxy_trust: ProxyTrustConfig::default(),
+            forwarded_headers: None,
             cache_settings: bundle
                 .cache_settings
                 .as_ref()
@@ -4606,6 +4584,7 @@ mod tests {
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 0,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash".to_string(),
                 ..Default::default()
@@ -4713,6 +4692,7 @@ mod tests {
             // Old control planes omit the field; prost decodes it as 0 and
             // the agent must resolve that to 60 rather than 0/1.
             downstream_timeout_secs: 0,
+            forwarded_headers: 0,
         };
         cache
             .update_from_site_config(&proto::SiteConfig {
@@ -4769,7 +4749,7 @@ mod tests {
     }
 
     #[test]
-    fn incremental_bundle_preserves_site_timeout() {
+    fn incremental_bundle_preserves_site_configuration_and_domain_index() {
         let dir = tempfile::tempdir().unwrap();
         let cache =
             RuleCache::new(dir.path().to_path_buf(), "test".to_string())
@@ -4781,18 +4761,19 @@ mod tests {
                     id: "site-1".to_string(),
                     name: "example".to_string(),
                     domain: "example.com".to_string(),
-                    alternate_domains: Vec::new(),
-                    status: 0,
+                    alternate_domains: vec!["other.example.com".into()],
+                    status: 1,
                     rules: Some(proto::RuleBundle {
                         site_id: "site-1".to_string(),
                         config_hash: "hash-1".to_string(),
                         ..Default::default()
                     }),
-                    trust_proxy_headers: false,
-                    trusted_header: String::new(),
-                    trust_last_hop: false,
-                    trusted_proxy_ranges: Vec::new(),
+                    trust_proxy_headers: true,
+                    trusted_header: "x-forwarded-for".into(),
+                    trust_last_hop: true,
+                    trusted_proxy_ranges: vec!["127.0.0.0/8".into()],
                     downstream_timeout_secs: 180,
+                    forwarded_headers: 3,
                 }],
                 ..Default::default()
             })
@@ -4812,6 +4793,13 @@ mod tests {
             180,
             "a rule-only sync must not reset the site-level timeout"
         );
+        for host in ["example.com", "other.example.com"] {
+            let rules = cache.get_site_rules(host).unwrap();
+            assert_eq!(rules.status, SiteStatus::Paused);
+            assert!(rules.proxy_trust.enabled && rules.proxy_trust.last_hop_only);
+            assert_eq!(rules.proxy_trust.trusted_ranges, ["127.0.0.0/8"]);
+            assert_eq!(rules.forwarded_headers, Some(ForwardedHeadersMode::Off));
+        }
     }
 
     #[test]
@@ -4898,6 +4886,7 @@ mod tests {
             trust_last_hop: false,
             trusted_proxy_ranges: Vec::new(),
             downstream_timeout_secs: 60,
+            forwarded_headers: 0,
         };
         cache
             .update_from_site_config(&proto::SiteConfig {
@@ -4987,6 +4976,7 @@ mod tests {
                     oidc: None,
                     observation_mode: false,
                     proxy_trust: ProxyTrustConfig::default(),
+                    forwarded_headers: None,
                     cache_settings: None,
                     ssl_config: None,
                     path_exceptions: Vec::new(),
@@ -5174,6 +5164,7 @@ mod tests {
                 oidc: None,
                 observation_mode: false,
                 proxy_trust: ProxyTrustConfig::default(),
+                forwarded_headers: None,
                 cache_settings: None,
                 response_replace: None,
                 ai_crawl: None,
@@ -5250,6 +5241,7 @@ mod tests {
             trust_last_hop: false,
             trusted_proxy_ranges: Vec::new(),
             downstream_timeout_secs: 60,
+            forwarded_headers: 0,
         };
         assert_eq!(SiteStatus::from_proto(site.status), SiteStatus::Paused);
         let rules =
@@ -5286,6 +5278,7 @@ mod tests {
             trust_last_hop: false,
             trusted_proxy_ranges: Vec::new(),
             downstream_timeout_secs: 60,
+            forwarded_headers: 0,
         };
         let rules =
             RuleCache::convert_bundle(site.rules.as_ref().expect("bundle"));

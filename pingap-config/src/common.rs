@@ -973,6 +973,13 @@ pub struct LocationConf {
     /// Whether to enable reverse proxy headers
     pub enable_reverse_proxy_headers: Option<bool>,
 
+    /// How the standard reverse-proxy headers are forwarded to the upstream.
+    ///
+    /// `None` keeps the legacy behaviour: `enable_reverse_proxy_headers`
+    /// decides (true = append, false = pass the client's headers through
+    /// untouched). A value here wins over that flag.
+    pub forwarded_headers: Option<pingap_core::ForwardedHeadersMode>,
+
     /// Maximum number of retries for failed connections
     pub max_retries: Option<u8>,
 

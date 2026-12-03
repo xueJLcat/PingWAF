@@ -10,6 +10,11 @@ export interface IngressDraft {
 
 export const defaultIngress: IngressDraft = { listener: '', agents: null, paused: false }
 
+export function hasHttpsIngress(site: Pick<Site, 'ingress_port' | 'ingress_protocol' | 'additional_ingresses'>) {
+  return !site.ingress_port || site.ingress_protocol === 'https'
+    || (site.additional_ingresses ?? []).some(entry => entry.startsWith('https:'))
+}
+
 export function allowsCertificateIssuance(site: Pick<Site, 'ingress_port' | 'ingress_protocol' | 'additional_ingresses'> | null | undefined) {
   if (!site) return false
   const primary = (site.ingress_port == null && site.ingress_protocol == null)

@@ -26,13 +26,14 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { Pagination } from '@/components/ui/Pagination'
 import { SkeletonRows } from '@/components/ui/Skeleton'
 import { EmptyState } from '@/components/ui/EmptyState'
+import { TlsBadge } from '@/components/ssl/TlsBadge'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
 import { sitesApi, siteKeys } from '@/api/sites'
 import { sslApi } from '@/api/ssl'
 import { useAuthStore } from '@/stores/authStore'
 import { Select } from '@/components/ui/Select'
-import { ingressPortError } from './sites/ingressForm'
+import { allowsCertificateIssuance, hasHttpsIngress, ingressPortError } from './sites/ingressForm'
 import { SiteArchiveField } from './sites/SiteArchiveField'
 import { SiteIngressFields } from './sites/SiteIngressFields'
 import { defaultIngress, ingressRequest, siteListener, type IngressDraft } from './sites/ingressForm'
@@ -316,13 +317,34 @@ export function SitesListPage() {
     }
   }
 
+  /** The site just created, while the HTTPS prompt is open. */
+  const [createdSite, setCreatedSite] = useState<Site | null>(null)
+
+  const dismissCreated = () => {
+    const site = createdSite
+    setCreatedSite(null)
+    if (site) navigate(`/sites/${site.id}/basic`)
+  }
+
+  const goToCertificate = (mode: 'acme' | 'manual') => {
+    const site = createdSite
+    setCreatedSite(null)
+    if (site) navigate(`/ssl?site=${site.id}&new=1&mode=${mode}`)
+  }
+
   const createSite = useMutation({
     mutationFn: (data: CreateSiteRequest) => sitesApi.create(data),
     onSuccess: (site) => {
       toast.success(t('pages.sites.created'), site.domain)
       closeDialog()
       invalidate()
-      navigate(`/sites/${site.id}/basic`)
+      // A new site always starts on a self-signed leaf. Say so where the
+      // operator lands instead of letting them discover it in a browser.
+      if (hasHttpsIngress(site) && site.tls?.serving_self_signed !== false) {
+        setCreatedSite(site)
+      } else {
+        navigate(`/sites/${site.id}/basic`)
+      }
     },
     onError: (err) => {
       refreshPortClaims(err)
@@ -798,6 +820,16 @@ export function SitesListPage() {
               )}
             </p>
             <p className="truncate text-xs text-fg-subtle">{r.name}</p>
+            {(r.target_tags?.length ?? 0) > 0 && (
+              <p
+                className="truncate text-xs text-fg-subtle"
+                title={r.target_tags.join(', ')}
+              >
+                {t('pages.sites.deliveryTagsShort', {
+                  tags: r.target_tags.join(', '),
+                })}
+              </p>
+            )}
           </div>
         </div>
       ),
@@ -814,6 +846,26 @@ export function SitesListPage() {
       width: '120px',
       cell: (r) => (
         statusCell(r)
+      ),
+    },
+    {
+      key: 'tls',
+      header: t('pages.sites.https'),
+      // Self-signed first: the sites a browser warns about are the ones the
+      // operator needs to see at a glance.
+      accessor: (r) => (r.tls?.serving_self_signed ? 0 : 1),
+      width: '1%',
+      cell: (r) => (
+        <button
+          type="button"
+          className="cursor-pointer"
+          onClick={(e) => {
+            e.stopPropagation()
+            navigate(`/sites/${r.id}/ssl`)
+          }}
+        >
+          <TlsBadge tls={r.tls} />
+        </button>
       ),
     },
     {
@@ -1431,6 +1483,32 @@ export function SitesListPage() {
             <p className="text-xs text-fg-subtle">{t('pages.sites.alternateDomainsHint')}</p>
           </div>
         </div>
+      </Dialog>
+
+      {/* Post-create HTTPS prompt: every new site starts on a self-signed
+          leaf, so say it here instead of letting the browser do it later. */}
+      <Dialog
+        open={createdSite !== null}
+        onClose={dismissCreated}
+        title={t('pages.siteDetail.createdTitle')}
+        description={createdSite?.domain}
+        footer={
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button variant="ghost" onClick={dismissCreated}>
+              {t('pages.siteDetail.configureLater')}
+            </Button>
+            <Button variant="secondary" onClick={() => goToCertificate('manual')}>
+              {t('pages.siteDetail.uploadCertificate')}
+            </Button>
+            <Button variant="primary" disabled={!allowsCertificateIssuance(createdSite)} onClick={() => goToCertificate('acme')}>
+              {t('pages.siteDetail.applyCertificate')}
+            </Button>
+          </div>
+        }
+      >
+        <p className="text-[13px] leading-relaxed text-fg">
+          {t('pages.siteDetail.createdBody')}
+        </p>
       </Dialog>
 
       {/* Pause / resume confirmation */}

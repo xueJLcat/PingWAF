@@ -257,7 +257,9 @@ async fn build_in_view(
     require_session(tx, agent_id, session_id).await?;
     let (agent, owner_id) = authorize(tx, agent_id).await?;
     let mut sites = visible_sites(tx, &agent, owner_id).await?;
-    if agent.site_scope == "all" && !supports_panel_listeners { sites.retain(|site| site.ingress_port.is_none()); }
+    if !supports_panel_listeners {
+        sites.retain(|site| site.ingress_port.is_none() || (agent.site_scope == "selected" && site.target_tags.is_empty()));
+    }
     if !supports_site_archives { sites.retain(|site| site.site_handler.as_ref().and_then(|v| v["kind"].as_str()) != Some("zip")); }
     if !supports_site_handlers { sites.retain(|site| site.site_handler.is_none()); }
     if !supports_large_site_archives {
@@ -457,6 +459,11 @@ pub(crate) async fn ingress_agent_options(
     owner: Uuid,
     site_id: Option<Uuid>,
 ) -> Result<Vec<IngressAgentOption>, DbErr> {
+    let target_tags = match site_id {
+        Some(id) => site::Entity::find_by_id(id).filter(site::Column::UserId.eq(owner))
+            .one(db).await?.map(|s| s.target_tags).unwrap_or_default(),
+        None => Vec::new(),
+    };
     let mut options = Vec::new();
     for id in registry.managed_stream_ids().await {
         let Some(session) = current_session(db, id).await? else {
@@ -487,10 +494,12 @@ pub(crate) async fn ingress_agent_options(
         }
         match authorize(db, id).await {
             Ok((agent, key_owner))
-                if key_owner == owner && (agent.site_scope == "selected" || (agent.site_scope == "all" && (agent.site_id.is_none() || agent.site_id == site_id))) =>
+                if key_owner == owner && (agent.site_id.is_none() || agent.site_id == site_id)
+                    && matches!(agent.site_scope.as_str(), "selected" | "all")
+                    && super::site_is_visible(&target_tags, &agent.tags, true) =>
             {
                 options.push(IngressAgentOption {
-                    automatic: agent.site_scope == "all",
+                    automatic: agent.site_scope == "all" || !target_tags.is_empty(),
                     supports_site_handlers: inventory.supports_site_handlers,
                     supports_site_archives: inventory.supports_site_archives,
                     supports_large_site_archives: inventory.supports_large_site_archives,
@@ -896,16 +905,19 @@ pub(crate) async fn check_assigned_ingress(
     active: bool,
     static_content: bool,
     large_archive: bool,
+    target_tags: &[String],
 ) -> Result<(), crate::api::error::ApiError> {
     // A restore may re-create a site that has no current listener rows.
     let assignments = tx.query_all_raw(Statement::from_sql_and_values(DbBackend::Postgres,
         "SELECT a.id FROM agents a JOIN api_keys k ON k.id=a.api_key_id WHERE k.user_id=$2
-         AND (NOT $3 OR ((cardinality(k.permissions)=0 OR 'agent'=ANY(k.permissions)) AND (k.expires_at IS NULL OR k.expires_at>now())))
-         AND ((a.site_scope='all' AND (a.site_id IS NULL OR a.site_id=$1) AND ($3 OR EXISTS
-                 (SELECT FROM managed_config_generations g WHERE g.agent_id=a.id AND g.session_id IS NOT NULL)))
-             OR (a.site_scope='selected' AND EXISTS
-                 (SELECT FROM agent_sites n WHERE n.agent_id=a.id AND n.site_id=$1))) ORDER BY a.id",
-        [site_id.into(), owner.into(), (static_content && (active || large_archive)).into()])).await?;
+         AND (cardinality(k.permissions)=0 OR 'agent'=ANY(k.permissions)) AND (k.expires_at IS NULL OR k.expires_at>now())
+         AND EXISTS(SELECT FROM users u WHERE u.id=k.user_id AND NOT u.disabled)
+         AND site_delivery_matches(a.site_scope,a.site_id,a.tags,$1,$4,
+             EXISTS(SELECT FROM agent_sites n WHERE n.agent_id=a.id AND n.site_id=$1))
+         AND ($3 OR (a.site_scope='selected' AND cardinality($4::text[])=0) OR EXISTS
+             (SELECT FROM managed_config_generations g WHERE g.agent_id=a.id AND g.session_id IS NOT NULL))
+         ORDER BY a.id",
+        [site_id.into(), owner.into(), (static_content && (active || large_archive)).into(), target_tags.to_vec().into()])).await?;
 
     if active && assignments.is_empty() {
         return Err(unavailable(
@@ -1389,7 +1401,8 @@ pub(super) async fn check_postgres(
             "http",
             true,
             true,
-            true
+            true,
+            &[],
         )
         .await
         .is_err()
@@ -1421,7 +1434,8 @@ pub(super) async fn check_postgres(
             "http",
             true,
             true,
-            false
+            false,
+            &[],
         )
         .await
         .is_err()

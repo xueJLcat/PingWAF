@@ -2161,6 +2161,7 @@ rules = '[{"id":"zeros","direction":"request","operations":[{"type":"regex_repla
                     trust_last_hop: false,
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
+                    forwarded_headers: 0,
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,

@@ -66,7 +66,25 @@ Point your domain's DNS to the PingWAF server:
 
 ### Step 4: SSL Certificate
 
-See [SSL Certificate Management](#ssl-certificate-management) below.
+A new site is created with **HTTPS on and a self-signed certificate** the
+control plane generates for the site's hostnames. The handshake succeeds, but
+no browser trusts that certificate, so `https://<domain>` shows a warning until
+you replace it. The site page now says so in a banner; the certificate itself is
+managed on the **SSL** tab.
+
+To serve a publicly trusted certificate:
+
+- **ACME (Let's Encrypt)** — mark the edge node that terminates TLS as an ACME
+  issuer (**Agents → [node] → Set as issuer**, or `PATCH /api/v1/agents/{id}`
+  with `{"acme_issuer": true}`), then create an ACME certificate for the site
+  (**SSL → New certificate**, HTTP-01, `activate`). A remote agent is a
+  consumer by default; without the issuer flag the order is stripped from its
+  bundle and the site keeps serving the generated leaf.
+- **Upload** — import the PEM/key under **SSL → New certificate** and activate
+  it.
+
+Until either lands, the generated leaf keeps serving (issue #132), so HTTPS
+never breaks mid-flight. See [SSL Certificate Management](#ssl-certificate-management).
 
 ### Cloning a Site
 
@@ -152,6 +170,21 @@ With trust enabled, IP block lists, rate limiting (CC), access rules and the
 client IP recorded in logs are all derived from that header. Only enable it
 when every request really passes through the proxy — otherwise visitors could
 spoof their IP by sending the header themselves.
+
+### Forwarded headers to the origin
+
+Trust decides what this proxy *believes*; the forwarding mode decides what the
+origin *receives*. They are separate settings on the Basic page:
+
+| Mode | What the origin receives |
+|------|--------------------------|
+| **Append** (default) | `X-Forwarded-For: <trusted chain>, <peer>`. Untrusted prefixes a client sent are dropped first, so the first entry is the client IP this proxy resolved. Also sends `X-Real-IP`, `X-Forwarded-Proto/Host/Port`. |
+| **Replace** | The inbound `X-Forwarded-For` is discarded and replaced with the single client IP this proxy resolved. The other standard headers are still sent. |
+| **Do not send** | The inbound `X-Forwarded-For`, `X-Real-IP` and `Forwarded` are removed and nothing is added — for origins that resolve the real client IP themselves. |
+
+A new site defaults to **Append**. The client-supplied `Forwarded` header is
+always removed. Only a direct peer inside the trusted proxy ranges (see above)
+can influence the chain; for a direct visitor the chain is just the TCP peer.
 
 ### Origin Pools
 
@@ -1248,14 +1281,54 @@ behaviour, and the highest-memory mode. On a multi-site fleet, narrow it:
 Agents → [agent] → Manage sites
 ```
 
-- **All sites** — the default; the agent carries every site its key owner has.
+- **All sites** — the default; the agent carries every site its key owner has
+  and terminates TLS for all of them.
 - **Selected sites** — only the checked sites are pushed. The rule bundle,
   certificate set and per-site caches then scale with the selection instead of
   the whole account; an empty selection leaves the agent idle until assigned.
+  The selection is also the set of sites this node **terminates TLS** for:
+  a site that is not selected presents no certificate on this node. The picker
+  shows each site's HTTPS state (self-signed / trusted / pending) next to the
+  checkbox, and the summary line counts the self-signed ones.
 
 The assignment is validated against the API key's owner and takes effect
 immediately for a connected agent; an offline node receives it on reconnect.
-The same setting is available as `PUT /api/v1/agents/{id}/sites`.
+The same setting is available as `PUT /api/v1/agents/{id}/sites`, and from the
+other direction: a site's **SSL** page lists every agent, shows which ones
+serve the site and toggles the assignment in place. The same card selects the
+certificate's **issuer node** (`acme_issuer_agent_id`) next to the certificate
+it applies to. A node on **All sites** is included automatically and cannot be
+excluded from the site page; switch it to **Selected sites** on the Agents page
+first. When several nodes serve one site, point the domain at all of them
+(multiple A records or a load balancer).
+
+### Site delivery by tag
+
+Assigning sites one node at a time does not scale to a fleet, so a site can
+name the **clusters** it runs on instead:
+
+1. Tag the nodes (**Agents → [agent] → Tags**, or `PATCH /api/v1/agents/{id}`
+   with `{"tags": ["region:hk", "role:edge"]}`). Tags are lowercased and
+   limited to letters, digits, `-`, `_`, `.` and `:`, at most 32 per entity.
+2. On the site, open **Basic → Delivery scope** and switch from **Follow each
+   node's site scope** to **Deliver by tag**, then add one or more tags
+   (`PUT /api/v1/sites/{id}` with `{"target_tags": [...]}`).
+
+Within the owning account and any legacy single-site binding, every node
+carrying **any** of the tags receives the site's whole bundle — WAF
+and cache rules, routes, TLS posture and the certificate. A non-empty
+`target_tags` outranks the node's own site scope, so a new edge that carries
+the tag joins the cluster without anyone assigning the site to it. Empty
+`target_tags` keeps the previous behaviour. The console shows how many nodes
+match while you type, and warns when none do — a tag-targeted site with no
+matching node is never delivered. The site's SSL page switches to a read-only
+"delivered by tag" summary, and the agent's **Manage sites** dialog marks such
+sites as not assignable by hand.
+
+Changing a site's tags re-pushes the site to the nodes that gained it and
+pushes a fresh bundle to the nodes that lost it, so an edge cannot keep
+serving a site it is no longer targeted for. Changing a node's tags re-pushes
+that node's whole bundle for the same reason.
 
 ### ACME issuer scope
 
@@ -1273,7 +1346,14 @@ credentials come from the issuer's own runtime.
   **Agents → [agent]**.
 - Mark consumer-only edges `acme_issuer=false` so a compromised edge cannot
   open orders or read the provider token. The console shows the scope in the
-  agent detail panel.
+  agent detail panel, as a role chip in the agent list and as a switch under
+  **Sites and certificates**, together with the certificates that depend on
+  the node. When a pending order is served only by consumers, the detail panel
+  says so and offers to promote the node in place.
+- The ACME certificate form runs the same check before it submits: it lists
+  the serving agents that may issue, offers a one-click promotion when none
+  can, and blocks the submit until the operator either promotes a node or
+  explicitly chooses to queue the order anyway.
 
 A control-plane-only deployment with no embedded issuer has no issuer until one
 is marked. A certificate whose site no issuer serves cannot complete its order:

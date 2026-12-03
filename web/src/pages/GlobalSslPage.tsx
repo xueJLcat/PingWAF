@@ -1,13 +1,15 @@
-import { useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useEffect, useMemo, useState } from 'react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowsClockwise,
   Certificate as CertificateIcon,
+  CheckCircle,
   FileArrowUp,
   Globe,
   Info,
+  XCircle,
   Lightning,
   Link as LinkIcon,
   LinkBreak,
@@ -18,6 +20,7 @@ import {
 import { PageHeader } from '@/components/PageHeader'
 import { ErrorState } from '@/components/ErrorState'
 import { CertWarningsBadge } from '@/components/ssl/CertWarnings'
+import { IssuerPromote } from '@/components/ssl/IssuerPromote'
 import { Badge, type BadgeTone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { Card, CardBody, CardHeader } from '@/components/ui/Card'
@@ -111,6 +114,7 @@ export function GlobalSslPage() {
   const { t } = useTranslation()
   const toast = useToast()
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
   const now = useNow(60_000)
@@ -118,12 +122,28 @@ export function GlobalSslPage() {
   const [siteFilter, setSiteFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
   const [tab, setTab] = useState('certificates')
-  const [dialogOpen, setDialogOpen] = useState(false)
-  const [form, setForm] = useState<FormState>(emptyForm())
+  // Deep link from a site's SSL page: `/ssl?site=<id>&new=1&mode=acme|manual`
+  // opens the create dialog prefilled. Initialised from the URL once instead
+  // of from an effect, so the dialog never flashes closed first.
+  const deepLinkNew = searchParams.get('new') === '1'
+  const [dialogOpen, setDialogOpen] = useState(deepLinkNew)
+  const [form, setForm] = useState<FormState>(() =>
+    deepLinkNew
+      ? {
+          ...emptyForm(),
+          siteId: searchParams.get('site') ?? '',
+          mode: searchParams.get('mode') === 'manual' ? 'manual' : 'acme',
+        }
+      : emptyForm(),
+  )
   const [formError, setFormError] = useState<string | null>(null)
+  /** Escape hatch: create the order even though no issuer can run it yet. */
+  const [submitAnyway, setSubmitAnyway] = useState(false)
   const [pendingDelete, setPendingDelete] = useState<CertificateWithSite | null>(null)
   const [eventPage, setEventPage] = useState(1)
   const [oldestFirst, setOldestFirst] = useState(false)
+  /** Pending certificate whose issuer the operator is choosing. */
+  const [issuerTarget, setIssuerTarget] = useState<CertificateWithSite | null>(null)
   const [eventTypeFilter, setEventTypeFilter] = useState('')
   const [bindTarget, setBindTarget] = useState<CertificateWithSite | null>(null)
   const [bindSelection, setBindSelection] = useState<string[]>([])
@@ -144,6 +164,22 @@ export function GlobalSslPage() {
   const selectedSite = sites.find((site) => site.id === form.siteId)
   const eligibleSite = allowsCertificateIssuance(selectedSite)
   const acmeEmail = form.acmeEmail.trim()
+
+  // One-shot: clear the deep-link params so a refresh does not reopen the
+  // dialog. The form already holds the selection.
+  useEffect(() => {
+    if (!deepLinkNew) return
+    setSearchParams({}, { replace: true })
+  }, [deepLinkNew, setSearchParams])
+
+  // The domains follow the selected site until the operator edits them. Kept
+  // derived rather than copied into state: a deep link opens the dialog before
+  // the site list resolves, and an effect that patched `form.domain` would
+  // render the dialog twice for no reason.
+  const autoDomain = selectedSite
+    ? [selectedSite.domain, ...selectedSite.alternate_domains].join(',')
+    : ''
+  const effectiveDomain = form.domain || autoDomain
 
   const filter: CertificateListQuery = {
     ...(siteFilter ? { site_id: siteFilter } : {}),
@@ -174,9 +210,29 @@ export function GlobalSslPage() {
   const issuersQuery = useQuery({
     queryKey: ['agents', 'acme-issuers', form.siteId],
     queryFn: () => agentsApi.inventory({ site_id: form.siteId }),
-    enabled: dialogOpen && !!form.siteId && form.mode === 'acme' && form.challengeType === 'dns-01',
+    enabled: dialogOpen && !!form.siteId && form.mode === 'acme',
   })
   const issuers = (issuersQuery.data?.items ?? []).filter((a) => a.acme_issuer)
+
+  // Whether an order for the selected site can run at all. The server owns
+  // the visibility rules, so the console asks instead of guessing from the
+  // agent list.
+  const readinessQuery = useQuery({
+    queryKey: sslKeys.settings(form.siteId || 'none'),
+    queryFn: () => sslApi.getSettings(form.siteId),
+    enabled: dialogOpen && form.mode === 'acme' && Boolean(form.siteId),
+  })
+  const readiness = readinessQuery.data?.acme
+  const readinessReady = readiness?.ready ?? true
+
+  // Readiness of the site behind a pending row, for the "choose issuer"
+  // dialog. Kept separate from the form's query: the two target different
+  // sites.
+  const rowReadinessQuery = useQuery({
+    queryKey: sslKeys.settings(issuerTarget?.site_id ?? 'none'),
+    queryFn: () => sslApi.getSettings(issuerTarget!.site_id as string),
+    enabled: Boolean(issuerTarget?.site_id),
+  })
 
   const eventFilter = { event_type: eventTypeFilter || undefined, oldest_first: oldestFirst, page: eventPage, page_size: 20 }
   const eventsQuery = useQuery({
@@ -350,11 +406,12 @@ export function GlobalSslPage() {
   const openCreate = () => {
     setForm(emptyForm())
     setFormError(null)
+    setSubmitAnyway(false)
     setDialogOpen(true)
   }
 
   const submit = () => {
-    const domain = form.domain.trim()
+    const domain = effectiveDomain.trim()
     const siteId = form.siteId
     // ACME issuance serves a site's hostnames through its challenge, so it
     // needs a site up front; manual PEM uploads can stay unbound for now.
@@ -364,6 +421,12 @@ export function GlobalSslPage() {
     }
     if (form.mode === 'acme' && !eligibleSite) {
       setFormError(t('pages.ssl.issuancePorts'))
+      return
+    }
+    // The server refuses an ACME order without a contact address; catch it
+    // here instead of turning the submit into a 400.
+    if (form.mode === 'acme' && !form.acmeEmail.trim()) {
+      setFormError(t('pages.sslGlobal.acmeEmailRequired'))
       return
     }
     if (!domain) {
@@ -379,10 +442,6 @@ export function GlobalSslPage() {
     if (form.mode === 'acme') {
       payload.auto_renew = form.autoRenew
       payload.acme_challenge_type = form.challengeType
-      if (!acmeEmail) {
-        setFormError(t('pages.ssl.acmeEmailHint'))
-        return
-      }
       payload.acme_email = acmeEmail
       if (form.challengeType === 'dns-01' && form.dnsProvider) {
         payload.acme_dns_provider = form.dnsProvider
@@ -395,7 +454,10 @@ export function GlobalSslPage() {
           payload.acme_dns_config = config
         }
       }
-      if (form.challengeType === 'dns-01' && form.issuerAgentId) {
+      // The per-certificate issuer designation is useful for HTTP-01 too:
+      // in a multi-node fleet it pins the order to one node instead of
+      // letting every issuer race for the same hostname.
+      if (form.issuerAgentId) {
         payload.acme_issuer_agent_id = form.issuerAgentId
       }
     } else {
@@ -430,6 +492,16 @@ export function GlobalSslPage() {
 
   const actionCell = (cert: CertificateWithSite) => (
     <div className="flex items-center justify-end gap-1">
+      {cert.status === 'pending' && cert.site_id && (
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={!canWrite}
+          onClick={() => setIssuerTarget(cert)}
+        >
+          {t('pages.sslGlobal.specifyIssuer')}
+        </Button>
+      )}
       <Button
         size="sm"
         variant="ghost"
@@ -568,17 +640,22 @@ export function GlobalSslPage() {
               })}
             </Badge>
             {r.status === 'pending' && (
-              <span
-                className={
-                  waitingMinutes >= 10
-                    ? 'text-xs text-fg-warning'
-                    : 'text-xs text-fg-subtle'
-                }
-              >
-                {t('pages.sslGlobal.pendingFor', {
-                  minutes: waitingMinutes,
-                })}
-              </span>
+              <>
+                <span
+                  className={
+                    waitingMinutes >= 10
+                      ? 'text-xs text-fg-warning'
+                      : 'text-xs text-fg-subtle'
+                  }
+                >
+                  {t('pages.sslGlobal.pendingFor', {
+                    minutes: waitingMinutes,
+                  })}
+                </span>
+                <span className="text-xs text-fg-subtle">
+                  {t('pages.sslGlobal.pendingFallback')}
+                </span>
+              </>
             )}
             {r.status === 'failed' && r.failure_reason && (
               <span
@@ -916,8 +993,15 @@ export function GlobalSslPage() {
             <Button
               variant="primary"
               loading={createCert.isPending}
-              // The control plane requires an eligible site and ACME contact email.
-              disabled={form.mode === 'acme' && (!eligibleSite || !acmeEmail)}
+              // Block on the same checks the preflight shows: site, email and
+              // an issuer that can actually run the order. `submitAnyway` is
+              // the deliberate escape hatch for "I will mark the issuer later".
+              disabled={
+                form.mode === 'acme' &&
+                (!form.siteId || !eligibleSite ||
+                  !form.acmeEmail.trim() ||
+                  (!readinessReady && !submitAnyway))
+              }
               onClick={submit}
             >
               {form.mode === 'acme'
@@ -975,7 +1059,7 @@ export function GlobalSslPage() {
               label={t('pages.ssl.domain')}
               placeholder="example.com"
               containerClassName="pw-mono"
-              value={form.domain}
+              value={effectiveDomain}
               hint={
                 form.siteId
                   ? t('pages.ssl.domainAutofillHint')
@@ -1000,6 +1084,73 @@ export function GlobalSslPage() {
               <Warning weight="duotone" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               {t(form.siteId ? 'pages.ssl.issuancePorts' : 'pages.sslGlobal.acmeNeedsSite')}
             </p>
+          )}
+
+          {form.mode === 'acme' && (
+            <div className="rounded-lg border border-line bg-recessed/40 px-3 py-2.5">
+              <p className="text-[13px] font-medium text-fg">
+                {t('pages.sslGlobal.acmeReadiness')}
+              </p>
+              <ul className="mt-2 flex flex-col gap-1.5 text-xs">
+                <li className="flex items-start gap-1.5">
+                  {form.siteId ? (
+                    <CheckCircle
+                      weight="fill"
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-fg-success"
+                    />
+                  ) : (
+                    <XCircle
+                      weight="fill"
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-fg-danger"
+                    />
+                  )}
+                  {t('pages.sslGlobal.checkSiteSelected')}
+                </li>
+                <li className="flex items-start gap-1.5">
+                  {form.acmeEmail.trim() ? (
+                    <CheckCircle
+                      weight="fill"
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-fg-success"
+                    />
+                  ) : (
+                    <XCircle
+                      weight="fill"
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-fg-danger"
+                    />
+                  )}
+                  {t('pages.sslGlobal.checkEmail')}
+                </li>
+                {form.siteId && (
+                  <IssuerPromote
+                    siteId={form.siteId}
+                    readiness={readiness}
+                    loading={readinessQuery.isPending}
+                  />
+                )}
+                <li className="flex items-start gap-1.5 text-fg-subtle">
+                  <Info
+                    weight="duotone"
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-link"
+                  />
+                  {form.challengeType === 'dns-01'
+                    ? t('pages.sslGlobal.checkDns01')
+                    : t('pages.sslGlobal.checkHttp01', {
+                        domain: effectiveDomain || '…',
+                      })}
+                </li>
+              </ul>
+              {form.siteId && !readinessReady && (
+                <label className="mt-2 flex items-center gap-2 text-xs text-fg-subtle">
+                  <input
+                    type="checkbox"
+                    className="h-3.5 w-3.5 accent-[var(--color-brand)]"
+                    checked={submitAnyway}
+                    onChange={(e) => setSubmitAnyway(e.target.checked)}
+                  />
+                  {t('pages.sslGlobal.submitAnyway')}
+                </label>
+              )}
+            </div>
           )}
 
           {form.mode === 'acme' ? (
@@ -1033,26 +1184,6 @@ export function GlobalSslPage() {
                     value={form.dnsProvider}
                     onChange={(e) => setForm((f) => ({ ...f, dnsProvider: e.target.value }))}
                   />
-                  {form.challengeType === 'dns-01' && (
-                    <Select
-                      label={t('pages.sslGlobal.issuerAgent')}
-                      hint={t('pages.sslGlobal.issuerAgentHint')}
-                      options={[
-                        { value: '', label: t('pages.sslGlobal.issuerAgentAuto') },
-                        ...issuers.map((a) => ({
-                          value: a.id,
-                          label: a.display_name ?? a.hostname,
-                        })),
-                      ]}
-                      value={form.issuerAgentId}
-                      onChange={(e) =>
-                        setForm((f) => ({ ...f, issuerAgentId: e.target.value }))
-                      }
-                    />
-                  )}
-                  {form.challengeType === 'dns-01' && issuersQuery.error && (
-                    <ErrorState variant="inline" error={issuersQuery.error} onRetry={() => void issuersQuery.refetch()} />
-                  )}
                   {form.dnsProvider && (
                     <div className="flex flex-col gap-2">
                       <div className="flex items-center justify-between">
@@ -1128,6 +1259,24 @@ export function GlobalSslPage() {
                   )}
                 </>
               )}
+              <Select
+                label={t('pages.sslGlobal.issuerAgent')}
+                hint={t('pages.sslGlobal.issuerAgentHint')}
+                options={[
+                  { value: '', label: t('pages.sslGlobal.issuerAgentAuto') },
+                  ...issuers.map((a) => ({
+                    value: a.id,
+                    label: a.display_name ?? a.hostname,
+                  })),
+                ]}
+                value={form.issuerAgentId}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, issuerAgentId: e.target.value }))
+                }
+              />
+              {issuersQuery.error && (
+                <ErrorState variant="inline" error={issuersQuery.error} onRetry={() => void issuersQuery.refetch()} />
+              )}
               <Switch
                 checked={form.autoRenew}
                 onCheckedChange={(v) => setForm((f) => ({ ...f, autoRenew: v }))}
@@ -1175,6 +1324,31 @@ export function GlobalSslPage() {
             </p>
           )}
         </div>
+      </Dialog>
+
+      {/* Pending row: pick the node that will run the order, without leaving
+          the certificate list. */}
+      <Dialog
+        open={issuerTarget !== null}
+        onClose={() => setIssuerTarget(null)}
+        title={t('pages.sslGlobal.specifyIssuer')}
+        description={issuerTarget?.domain}
+        footer={
+          <Button variant="secondary" onClick={() => setIssuerTarget(null)}>
+            {t('common.close')}
+          </Button>
+        }
+      >
+        <ul className="flex flex-col gap-1.5 text-xs">
+          <IssuerPromote
+            siteId={issuerTarget?.site_id ?? ''}
+            readiness={rowReadinessQuery.data?.acme}
+            loading={rowReadinessQuery.isPending}
+            onPromoted={() => {
+              queryClient.invalidateQueries({ queryKey: sslKeys.all })
+            }}
+          />
+        </ul>
       </Dialog>
 
       {/* Binding dialog: three row states — owner, bound, bindable. The

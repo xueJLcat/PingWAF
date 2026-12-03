@@ -54,8 +54,113 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+## [PingWAF 0.33.18] — 2026-12-03
+
+### Fixed
+
+- **The proxy forwards client-identity headers to the origin by default.**
+  The data plane only added `X-Forwarded-For` and friends when a global
+  environment flag was on; with it off, the client's own `X-Forwarded-For`
+  was passed to the origin **unchanged** — spoofable, and useless for an
+  origin that needs the real client IP. A site now has a `forwarded_headers`
+  mode: `append` (default; trusted chain plus peer, untrusted prefixes
+  dropped), `replace` (discard the inbound chain and send the resolved client
+  IP) or `off` (remove the inbound headers and send none). The Basic page
+  exposes the three modes next to the proxy-trust settings, and the two are
+  now independent: the WAF/rate-limit identity follows the trust policy even
+  when the origin receives no headers. New sites default to `append`; existing
+  sites are migrated to `append` too, because passing a spoofable header
+  through was the defect (switch a site to `off` to keep the origin
+  header-free). Agents must be upgraded for the data-plane half.
+
+
+## [PingWAF 0.33.17] — 2026-12-03
+
+### Fixed
+
+- **ACME no longer mistakes the generated fallback leaf for an issued
+  certificate.** While an ACME order was pending, the control plane kept a
+  generated self-signed leaf on the site (issue #132) and the data plane wrote
+  it back through its ACME state file. The control-plane sync imported it as
+  the issued certificate, marked the order `active` and every consumer served
+  a self-signed certificate until it expired — the order itself never ran
+  again, because the issuer task saw a valid certificate. Three changes close
+  the loop: the data plane now treats a self-signed certificate in an
+  ACME-managed entry as "not issued yet" and re-runs the order while keeping
+  the fallback serving; the control-plane import rejects self-signed material
+  (so a pending order stays pending instead of being promoted); and the same
+  rejection covers certificates published by a remote issuer. A site whose
+  order is pending therefore keeps its browser warning only until the CA
+  returns the real certificate, instead of for the leaf's whole lifetime.
+  Agents must be upgraded to pick up the data-plane half.
+
+
+## [PingWAF 0.33.16] — 2026-12-03
+
+### Added
+
+- **Agent tags, and sites delivered to a cluster by tag.** An agent carries
+  operator-assigned tags (`PATCH /api/v1/agents/{id}` with
+  `{"tags": ["region:hk"]}`); a site can name the clusters it runs on
+  (`target_tags` on create/update, or **Basic → Delivery scope**). A non-empty
+  `target_tags` makes the tag match authoritative: every agent carrying any of
+  the tags receives the site's whole bundle — WAF/cache rules, routes, TLS
+  posture and certificate — regardless of its own site scope, so a new edge
+  joins a cluster without anyone assigning the site to it. Empty `target_tags`
+  keeps the previous behaviour, and both columns default to `{}` on upgrade.
+  A tag change re-pushes the affected bundles, including a fresh one to the
+  agents that lost the site, so an edge cannot keep serving a site it is no
+  longer targeted for. The console adds a tag editor and filter on the Agents
+  page, a **Delivery scope** card on the site's Basic tab with a live
+  matched-node count (and a warning at zero), a read-only "delivered by tag"
+  summary on the site SSL page, and marks tag-delivered sites as not
+  assignable in the agent's site picker. `GET /api/v1/tags` returns the
+  vocabulary with counts.
+
 ### Changed
 
+- **Agents can now be bound to a site from the site's SSL page.** The
+  assignment used to be one-directional (Agents → Manage sites), which left a
+  site owner on the wrong page for the job. The site SSL page lists every
+  agent, shows which ones terminate TLS for the site, and toggles the
+  assignment in place — the same `agent_sites` rows the agent page writes, so
+  both directions agree. It also selects the certificate's issuer node
+  (`acme_issuer_agent_id`) next to the certificate, warns when no node serves
+  the site, and reminds the operator that a multi-node site needs its DNS
+  pointed at all of them. A node on **All sites** is included automatically and
+  cannot be excluded from the site page (switch it to **Selected sites**
+  first).
+
+- **Certificate and ACME state is now visible where the decision is made.**
+  The console used to hide the site → certificate → issuer-node chain: the
+  agent's site-scope dialog only mentioned memory, the ACME issuer toggle was
+  buried in the agent detail with a DNS-credentials hint, and the certificate
+  form only offered an issuer selector for DNS-01. Now the agent list carries a
+  role chip, the agent detail has a **Sites and certificates** section with the
+  issuer switch, the certificates that depend on the node and a one-click
+  promotion when a pending order has no issuer; the site picker shows each
+  site's HTTPS state and says the selection is what the node terminates TLS
+  for. The certificate form runs a preflight (site, e-mail, issuer, challenge
+  type), offers the issuer selector for HTTP-01 too, blocks the submit when no
+  issuer serves the site and explains the self-signed fallback while an order
+  is pending. The site list gained an HTTPS badge, the site SSL page can start
+  an ACME order or an upload inline, a new site prompts for a certificate right
+  after creation, and the site-detail banner links straight into the order.
+  API: `SiteResponse` gained `tls`, `SslSettingsResponse` gained `acme`
+  (readiness plus the serving issuer/candidate agents) and
+  `GET /certificates` accepts `issuer_agent_id`.
+
+- **A new site now says its HTTPS certificate is self-signed.** Every site is
+  created with HTTPS on and a control-plane-generated self-signed leaf, and the
+  page the operator lands on after creation said nothing about it — the only
+  hint lived on the SSL tab, so the site looked healthy until
+  `https://<domain>` was opened and the browser rejected the certificate. The
+  site detail layout now renders a warning banner linking to the SSL tab, and
+  `SslResponse` gained `serving_self_signed`: true in self-signed mode **and**
+  while an ACME order or a selected certificate cannot serve yet (issue #132),
+  so the banner disappears exactly when a trusted certificate starts serving.
+  The self-signed hint on the SSL tab now states that the certificate is not
+  issued by a public CA and how to replace it.
 - **The console's "Add node" command now connects on the first try.** The
   generated installer was a one-liner carrying only `--server-url` and
   `--api-key`, while the gRPC listener serves the console's certificate — a
@@ -74,6 +179,7 @@ verbatim for reference and attribution, and is not maintained here.
   `certificate_source`, `certificate_sans`, `server_ca_pem`, `server_tls_name`
   and `certificate_warning`. The API docs' stale "the key carries `agent` and
   `read`" sentence is corrected — enrollment keys carry `agent` only.
+
 
 ## [PingWAF 0.33.15] — 2026-12-02
 

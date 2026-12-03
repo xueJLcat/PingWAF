@@ -69,6 +69,11 @@ pub mod sites {
         /// NULL for a reverse proxy, including all sites created before migration 110.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub site_handler: Option<Json>,
+        /// Clusters (agent tags) this site is delivered to. Empty keeps the
+        /// legacy behaviour (the agent's own site scope decides); non-empty
+        /// makes the tag match authoritative, so the site's rules, TLS posture
+        /// and certificate follow every agent carrying one of these tags.
+        pub target_tags: Vec<String>,
         pub status: String,
         pub plan: String,
         /// Disk budget, in MiB, the agents may use for this site's cache.
@@ -107,6 +112,11 @@ pub mod sites {
         /// IP. Only connections from these peers read the forwarded header;
         /// an empty list trusts nothing.
         pub trusted_proxy_ranges: Vec<String>,
+        /// How client-identity headers are forwarded to the origin:
+        /// `append` (trusted chain + peer), `replace` (resolved client IP
+        /// only) or `off` (remove them). Empty on rows written before the
+        /// column existed; the API treats it as `append`.
+        pub forwarded_headers: String,
         /// IP groups whose ranges are merged into `trusted_proxy_ranges`
         /// when the agent configuration is built. Lets operators track
         /// vendor-published proxy networks (e.g. the built-in Cloudflare

@@ -152,6 +152,9 @@ mod m20240101_000114_ip_group_key;
 mod m20240101_000125_static_operations;
 mod m20240101_000126_static_workspaces;
 mod m20240101_000127_static_directory_imports;
+mod m20240101_000128_tagged_delivery;
+mod m20240101_000115_agent_site_tags;
+mod m20240101_000116_site_forwarded_headers;
 
 use sea_orm_migration::prelude::*;
 
@@ -299,8 +302,10 @@ impl MigratorTrait for Migrator {
             ),
             Box::new(m20240101_000114_ip_group_key::Migration),
             Box::new(m20240101_000114_protection_reports::Migration),
+            Box::new(m20240101_000115_agent_site_tags::Migration),
             Box::new(m20240101_000115_dynamic_pages::Migration),
             Box::new(m20240101_000116_dynamic_review::Migration),
+            Box::new(m20240101_000116_site_forwarded_headers::Migration),
             Box::new(m20240101_000117_listener_tls::Migration),
             Box::new(m20240101_000118_panel_listeners::Migration),
             Box::new(m20240101_000119_tunnel_listener_error::Migration),
@@ -312,6 +317,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20240101_000125_static_operations::Migration),
             Box::new(m20240101_000126_static_workspaces::Migration),
             Box::new(m20240101_000127_static_directory_imports::Migration),
+            Box::new(m20240101_000128_tagged_delivery::Migration),
         ]
     }
 }
@@ -323,7 +329,7 @@ mod tests {
     #[test]
     fn migrations_are_ordered_and_unique() {
         let migrations = Migrator::migrations();
-        assert_eq!(migrations.len(), 138);
+        assert_eq!(migrations.len(), 141);
         let names: Vec<String> =
             migrations.iter().map(|m| m.name().to_owned()).collect();
         let mut sorted = names.clone();

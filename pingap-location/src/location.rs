@@ -22,7 +22,10 @@ use pingap_config::Hashable;
 use pingap_config::LocationConf;
 use pingap_config::validate_rewrite_path;
 use pingap_core::new_internal_error;
-use pingap_core::{HttpHeader, convert_headers, resolve_static_header_value};
+use pingap_core::{
+    ForwardedHeadersMode, HttpHeader, convert_headers,
+    resolve_static_header_value,
+};
 use pingap_core::{LocationInstance, NamedPlugin, PluginProvider};
 use pingora::http::RequestHeader;
 use regex::Regex;
@@ -570,6 +573,9 @@ pub struct Location {
     /// Whether to automatically add standard reverse proxy headers like:
     /// X-Forwarded-For, X-Real-IP, X-Forwarded-Proto, etc.
     pub enable_reverse_proxy_headers: bool,
+    /// The site's explicit forwarding mode. `None` keeps the legacy
+    /// `enable_reverse_proxy_headers` behaviour.
+    pub forwarded_headers: Option<ForwardedHeadersMode>,
 
     /// Per-site downstream read/write timeout; `None` keeps the listener
     /// default. Stored as a Duration so the request path never parses strings.
@@ -670,9 +676,28 @@ impl Location {
                     },
                 )
             });
-        if enable_reverse_proxy_headers {
+        let forwarded_headers = conf.forwarded_headers;
+        // `None` keeps the legacy behaviour: the flag decides between the
+        // standard set and passing the client's headers through untouched.
+        let standard_headers = match forwarded_headers {
+            Some(
+                ForwardedHeadersMode::Append | ForwardedHeadersMode::Replace,
+            ) => true,
+            Some(ForwardedHeadersMode::Off) => false,
+            None => enable_reverse_proxy_headers,
+        };
+        if standard_headers {
+            let replace =
+                forwarded_headers == Some(ForwardedHeadersMode::Replace);
             for (name, value) in DEFAULT_PROXY_SET_HEADERS.iter() {
-                headers.push((name.clone(), value.clone(), false));
+                // `Replace` drops the inbound chain: the origin gets the
+                // client IP this proxy resolved, not the hops it was told.
+                let value = if replace && name.as_str() == "x-forwarded-for" {
+                    HeaderValue::from_static("$proxy_client_ip")
+                } else {
+                    value.clone()
+                };
+                headers.push((name.clone(), value, false));
             }
         }
         // `$hostname` and `$ENV_VAR` values are fixed for the life of the
@@ -781,6 +806,7 @@ impl Location {
                 .unwrap_or_default()
                 .as_u64() as usize,
             enable_reverse_proxy_headers,
+            forwarded_headers,
             downstream_timeout: conf.downstream_timeout_secs.map(|secs| {
                 Duration::from_secs(u64::from(secs.clamp(1, 3600)))
             }),
@@ -794,6 +820,20 @@ impl Location {
         );
 
         Ok(location)
+    }
+
+    /// Whether the forwarded identity is needed for this location's upstream
+    /// headers (`append` / `replace`) or its legacy standard-header mode.
+    /// `off` never needs it for headers; the WAF identity is decided by the
+    /// site's trust policy in the proxy.
+    pub fn needs_forwarded_identity(&self) -> bool {
+        match self.forwarded_headers {
+            Some(
+                ForwardedHeadersMode::Append | ForwardedHeadersMode::Replace,
+            ) => true,
+            Some(ForwardedHeadersMode::Off) => false,
+            None => self.enable_reverse_proxy_headers,
+        }
     }
 
     /// Returns whether gRPC-Web protocol support is enabled for this location
@@ -1039,7 +1079,17 @@ impl Location {
 
 impl LocationInstance for Location {
     fn standard_proxy_headers(&self) -> bool {
-        self.enable_reverse_proxy_headers
+        match self.forwarded_headers {
+            Some(
+                ForwardedHeadersMode::Append | ForwardedHeadersMode::Replace,
+            ) => true,
+            Some(ForwardedHeadersMode::Off) => false,
+            None => self.enable_reverse_proxy_headers,
+        }
+    }
+
+    fn forwarded_headers(&self) -> Option<ForwardedHeadersMode> {
+        self.forwarded_headers
     }
 
     fn upstream_host(&self) -> Option<&HeaderValue> {

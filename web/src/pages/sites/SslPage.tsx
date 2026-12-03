@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -37,13 +37,16 @@ import { readInventory } from '@/api/pagination'
 import { CertWarningsBadge } from '@/components/ssl/CertWarnings'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { sslApi, sslKeys, daysUntilExpiry, expiryTone, groupCertsByRelation } from '@/api/ssl'
+import { agentKeys, agentsApi } from '@/api/agents'
 import { ApiError } from '@/api/client'
 import { MtlsMaterial } from '@/pages/sites/MtlsMaterial'
-import { useCanWrite, useNow } from '@/hooks'
+import { useCanWrite, useNow, useSiteDetail } from '@/hooks'
+import { matchedAgentsForTags, siteDeliveryMode } from '@/lib/tags'
 import { cn } from '@/lib/utils'
 import { formatDate, formatDateTime } from '@/lib/format'
 import {
   TLS_VERSIONS,
+  type Agent,
   type SslCertificate,
   type SslSettings,
 
@@ -229,7 +232,14 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
   const now = useNow(60_000)
-  const { data: siteDetail } = useQuery({ queryKey: siteKeys.detail(siteId), queryFn: () => sitesApi.get(siteId), enabled: !!siteId })
+  const navigate = useNavigate()
+  const siteQuery = useSiteDetail(siteId)
+  /** Non-empty: the site is delivered by tag, so manual binding is moot. */
+  const targetTags = useMemo(
+    () => siteQuery.data?.site.target_tags ?? [],
+    [siteQuery.data],
+  )
+  const siteDetail = siteQuery.data
   const allowIssuance = allowsCertificateIssuance(siteDetail?.site)
 
   const [savedDrafts, setDrafts] = useState<PostureDrafts | null>(null)
@@ -266,6 +276,75 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
     queryKey: sslKeys.settings(siteId),
     queryFn: () => sslApi.getSettings(siteId),
     enabled: Boolean(siteId),
+  })
+
+  // The nodes that serve this site: the site-side view of the agent's site
+  // scope. Binding here writes the same `agent_sites` rows the agent page's
+  // "manage sites" dialog writes, so either direction stays consistent.
+  const agentsQuery = useQuery({
+    queryKey: agentKeys.all,
+    queryFn: () => agentsApi.list({ page_size: 200 }),
+    enabled: Boolean(siteId),
+  })
+  const agents = useMemo(
+    () => agentsQuery.data?.items ?? [],
+    [agentsQuery.data],
+  )
+  // A tag-targeted site follows the tag match alone; otherwise the agent's
+  // own site scope decides. Mirrors `site_is_visible` on the server.
+  const servingAgents = useMemo(
+    () =>
+      siteDeliveryMode(targetTags) === 'tags'
+        ? matchedAgentsForTags(agents, targetTags)
+        : agents.filter(
+            (agent) =>
+              agent.site_scope === 'all' || agent.site_ids.includes(siteId),
+          ),
+    [agents, siteId, targetTags],
+  )
+  const issuerAgents = useMemo(
+    () => servingAgents.filter((agent) => agent.acme_issuer),
+    [servingAgents],
+  )
+
+  const bindAgent = useMutation({
+    mutationFn: ({ agent, bind }: { agent: Agent; bind: boolean }) => {
+      const next = bind
+        ? Array.from(new Set([...agent.site_ids, siteId]))
+        : agent.site_ids.filter((id) => id !== siteId)
+      return agentsApi.updateSites(agent.id, {
+        scope: 'selected',
+        site_ids: next,
+      })
+    },
+    onSuccess: (_data, vars) => {
+      toast.success(
+        vars.bind ? t('pages.ssl.agentBound') : t('pages.ssl.agentUnbound'),
+        vars.agent.display_name ?? vars.agent.hostname,
+      )
+      void queryClient.invalidateQueries({ queryKey: agentKeys.all })
+      void queryClient.invalidateQueries({ queryKey: sslKeys.settings(siteId) })
+    },
+    onError: (e) =>
+      toast.error(
+        t('pages.ssl.agentBindFailed'),
+        e instanceof Error ? e.message : undefined,
+      ),
+  })
+
+  const setIssuer = useMutation({
+    mutationFn: ({ certId, agentId }: { certId: string; agentId: string | null }) =>
+      sslApi.update(siteId, certId, { acme_issuer_agent_id: agentId }),
+    onSuccess: () => {
+      toast.success(t('pages.ssl.issuerSaved'))
+      void queryClient.invalidateQueries({ queryKey: sslKeys.list(siteId) })
+      void queryClient.invalidateQueries({ queryKey: sslKeys.settings(siteId) })
+    },
+    onError: (e) =>
+      toast.error(
+        t('pages.ssl.issuerFailed'),
+        e instanceof Error ? e.message : undefined,
+      ),
   })
 
   const serverSettings = settingsQuery.data
@@ -915,9 +994,27 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
                       </div>
                     </div>
                     {certs.length === 0 && (
-                      <p className="text-xs leading-relaxed text-fg-subtle">
-                        {t('pages.ssl.emptyDescription')} {t('pages.ssl.issueElsewhereHint')}
-                      </p>
+                      <div className="flex flex-col gap-2">
+                        <p className="text-xs leading-relaxed text-fg-subtle">
+                          {t('pages.ssl.emptyDescription')}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => navigate(`/ssl?site=${siteId}&new=1&mode=acme`)}
+                          >
+                            {t('pages.ssl.applyAcme')}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => navigate(`/ssl?site=${siteId}&new=1&mode=manual`)}
+                          >
+                            {t('pages.ssl.uploadCertificate')}
+                          </Button>
+                        </div>
+                      </div>
                     )}
                   </div>
                 )}
@@ -934,6 +1031,141 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
               )}
             </>
           )}
+        </CardBody>
+      </Card>
+
+      {/* Agents serving this site + the certificate's issuer node. The agent
+          page has the mirror image of this control; both write the same
+          `agent_sites` rows, so a site owner can stay on this page. */}
+      <Card className="mb-6">
+        <CardHeader
+          title={t('pages.ssl.agentsCardTitle')}
+          description={t('pages.ssl.agentsCardHint')}
+        />
+        <CardBody className="flex flex-col gap-5">
+          <div className="flex flex-col gap-2">
+            <p className="text-[13px] font-medium text-fg">
+              {t('pages.ssl.servingAgents')}
+            </p>
+            {targetTags.length > 0 ? (
+              <div className="flex flex-col gap-1.5 rounded-md border border-line bg-recessed/40 px-3 py-2.5">
+                <p className="text-[13px] text-fg">
+                  {t('pages.ssl.deliveryByTags', {
+                    tags: targetTags.join(', '),
+                    count: servingAgents.length,
+                  })}
+                </p>
+                <Link
+                  to={`/sites/${siteId}/basic`}
+                  className="text-xs font-medium text-link underline underline-offset-2"
+                >
+                  {t('pages.ssl.deliveryByTagsEdit')}
+                </Link>
+              </div>
+            ) : agentsQuery.isPending ? (
+              <SkeletonRows rows={2} columns={2} />
+            ) : agents.length === 0 ? (
+              <p className="text-xs text-fg-subtle">
+                {t('pages.ssl.noAgents')}
+              </p>
+            ) : (
+              <div className="flex flex-col divide-y divide-line rounded-md border border-line">
+                {agents.map((agent) => {
+                  const allSites = agent.site_scope === 'all'
+                  const serves = allSites || agent.site_ids.includes(siteId)
+                  return (
+                    <label
+                      key={agent.id}
+                      className={cn(
+                        'flex items-center gap-3 px-3 py-2',
+                        allSites ? 'cursor-default' : 'cursor-pointer',
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4 accent-[var(--color-brand)]"
+                        checked={serves}
+                        disabled={!canWrite || allSites || bindAgent.isPending}
+                        onChange={(e) =>
+                          bindAgent.mutate({
+                            agent,
+                            bind: e.target.checked,
+                          })
+                        }
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[13px] text-fg">
+                          {agent.display_name ?? agent.hostname}
+                        </span>
+                        <span className="block truncate text-xs text-fg-subtle">
+                          {allSites
+                            ? t('pages.ssl.agentAllSites')
+                            : t('pages.ssl.agentSelectedSites')}
+                        </span>
+                      </span>
+                      <Badge
+                        tone={agent.acme_issuer ? 'brand' : 'neutral'}
+                        size="sm"
+                        dot
+                      >
+                        {agent.acme_issuer
+                          ? t('pages.agents.agentRoleIssuer')
+                          : t('pages.agents.agentRoleConsumer')}
+                      </Badge>
+                    </label>
+                  )
+                })}
+              </div>
+            )}
+            {!agentsQuery.isPending &&
+              agents.length > 0 &&
+              servingAgents.length === 0 && (
+                <p className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-fg">
+                  <Warning
+                    weight="duotone"
+                    className="mt-0.5 h-4 w-4 shrink-0 text-fg-warning"
+                  />
+                  {t('pages.ssl.noServingAgents')}
+                </p>
+              )}
+            <p className="text-xs leading-relaxed text-fg-subtle">
+              {t('pages.ssl.agentDnsHint')}
+            </p>
+          </div>
+
+          {currentCert && (currentCert.auto_renew || currentCert.acme_email) && (
+            <Select
+              label={t('pages.ssl.issuerAgent')}
+              hint={t('pages.ssl.issuerAgentHint')}
+              options={[
+                { value: '', label: t('pages.ssl.issuerAgentAuto') },
+                ...issuerAgents
+                  .map((agent) => ({
+                    value: agent.id,
+                    label: agent.display_name ?? agent.hostname,
+                  })),
+              ]}
+              value={currentCert.acme_issuer_agent_id ?? ''}
+              disabled={!canWrite || setIssuer.isPending}
+              onChange={(e) =>
+                setIssuer.mutate({
+                  certId: currentCert.id,
+                  agentId: e.target.value || null,
+                })
+              }
+            />
+          )}
+          {currentCert &&
+            (currentCert.auto_renew || currentCert.acme_email) &&
+            issuerAgents.length === 0 && (
+              <p className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-fg">
+                <Warning
+                  weight="duotone"
+                  className="mt-0.5 h-4 w-4 shrink-0 text-fg-warning"
+                />
+                {t('pages.ssl.noIssuerAgents')}
+              </p>
+            )}
         </CardBody>
       </Card>
 
@@ -1236,9 +1468,12 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
                 onRowClick={(c) => setDetails(c)}
               />
             )}
-            <div className="flex items-center gap-2 border-t border-line px-5 py-3 text-xs text-fg-subtle">
+            <div className="flex flex-wrap items-center gap-2 border-t border-line px-5 py-3 text-xs text-fg-subtle">
               <Info weight="duotone" className="h-4 w-4 shrink-0" />
               <span>{t('pages.ssl.issueElsewhereHint')}</span>
+              <Link to="/ssl" className="font-medium text-link underline underline-offset-2">
+                {t('pages.ssl.viewAllCertificates')}
+              </Link>
             </div>
           </CardBody>
         </Card>

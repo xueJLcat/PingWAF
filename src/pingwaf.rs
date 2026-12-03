@@ -1500,6 +1500,7 @@ fn convert_proxy_config_with_handler(
                     enable_reverse_proxy_headers: Some(
                         enable_reverse_proxy_headers,
                     ),
+                    forwarded_headers: site.forwarded_headers,
                     // The fallback must sort behind every route: with the
                     // auto weight (128) any route whose priority was 127 or
                     // less ranked below this catch-all `/` location and
@@ -1576,6 +1577,7 @@ fn convert_proxy_config_with_handler(
                     enable_reverse_proxy_headers: Some(
                         enable_reverse_proxy_headers,
                     ),
+                    forwarded_headers: site.forwarded_headers,
                     weight: route
                         .priority
                         .map(|p| p.clamp(1, u16::MAX as i32) as u16),
@@ -2333,42 +2335,36 @@ async fn start_legacy_data_plane(
     }
 
     let proxy_context = AppContext {
-            server_locations_provider: new_server_locations_provider(),
-            location_provider: new_location_provider(),
-            upstream_provider: new_upstream_provider(),
-            plugin_provider: new_plugin_provider(),
-            certificate_provider: cert_provider.clone(),
-            config_manager: config_manager.clone(),
-            logger: None,
+        server_locations_provider: new_server_locations_provider(),
+        location_provider: new_location_provider(),
+        upstream_provider: new_upstream_provider(),
+        plugin_provider: new_plugin_provider(),
+        certificate_provider: cert_provider.clone(),
+        config_manager: config_manager.clone(),
+        logger: None,
     };
     let make_proxy = move |server_conf: &ServerConf| -> anyhow::Result<ProxyServer> {
         let mut ps = ProxyServer::new(server_conf, proxy_context.clone())?;
-        if env_flag_is_true(
-            std::env::var("PINGWAF_ENABLE_REVERSE_PROXY_HEADERS")
-                .ok()
-                .as_deref(),
-        ) {
-            ps.site_proxy_trust = Some(|host| {
-                let Some(site) = pingwaf_agent::PingWafAgent::instance()
-                    .and_then(|agent| agent.get_rules_for_domain(host))
-                else {
-                    return pingap_core::ProxyTrust::default();
-                };
-                let trust = &site.proxy_trust;
-                // Most sites do not configure a trust boundary. Return the
-                // disabled policy without parsing CIDR strings and allocating
-                // a header name on every request.
-                if !trust.enabled {
-                    return pingap_core::ProxyTrust::default();
-                }
-                pingap_core::ProxyTrust::new(
-                    trust.enabled,
-                    trust.effective_header(),
-                    trust.last_hop_only,
-                    &trust.trusted_ranges,
-                )
-            });
-        }
+        ps.site_proxy_trust = Some(|host| {
+            let Some(site) = pingwaf_agent::PingWafAgent::instance()
+                .and_then(|agent| agent.get_rules_for_domain(host))
+            else {
+                return pingap_core::ProxyTrust::default();
+            };
+            let trust = &site.proxy_trust;
+            // Most sites do not configure a trust boundary. Return the
+            // disabled policy without parsing CIDR strings and allocating
+            // a header name on every request.
+            if !trust.enabled {
+                return pingap_core::ProxyTrust::default();
+            }
+            pingap_core::ProxyTrust::new(
+                trust.enabled,
+                trust.effective_header(),
+                trust.last_hop_only,
+                &trust.trusted_ranges,
+            )
+        });
         // The HTTP-01 challenge must be reachable on port 80, so every
         // data-plane server whose address list includes :80 intercepts
         // /.well-known/acme-challenge before proxying.
@@ -3361,6 +3357,7 @@ mod tests {
             bot_protection: None,
             basic_auth: None,
             observation_mode: false,
+            forwarded_headers: None,
             proxy_trust: ProxyTrustConfig::default(),
             cache_settings: None,
             response_replace: None,
@@ -3956,6 +3953,7 @@ mod tests {
     #[test]
     fn pools_and_routes_build_separate_locations() {
         let mut site = site_rules("site1", "a.example.com");
+        site.forwarded_headers = Some(pingap_core::ForwardedHeadersMode::Replace);
         let mut default_pool = pool(
             "pool-a",
             vec![
@@ -4004,6 +4002,7 @@ mod tests {
             .get("site1_loc")
             .expect("default pool fallback location");
         assert_eq!(fallback.upstream.as_deref(), Some("pool-a"));
+        assert_eq!(fallback.forwarded_headers, Some(pingap_core::ForwardedHeadersMode::Replace));
         assert_eq!(fallback.path.as_deref(), Some("/"));
         assert_eq!(fallback.weight, Some(0));
 
@@ -4013,6 +4012,7 @@ mod tests {
             .expect("prefix route location");
         assert_eq!(api.path.as_deref(), Some("/api"));
         assert_eq!(api.upstream.as_deref(), Some("pool-b"));
+        assert_eq!(api.forwarded_headers, fallback.forwarded_headers);
         assert_eq!(api.weight, Some(100));
 
         let healthz = config

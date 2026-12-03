@@ -259,6 +259,29 @@ fn retry_delay(failures: u32) -> Duration {
 /// The scan runs every tick so a newly created site is attempted within a
 /// minute. Failed certificate/domain pairs are skipped until their own
 /// exponential-backoff deadline, so retries stay bounded.
+/// Whether an ACME-managed certificate must be (re)issued.
+///
+/// A self-signed certificate is the control plane's generated fallback leaf
+/// (issue #132): it keeps the site reachable while the order is pending, but
+/// it is never the issued certificate. Treating it as valid would suppress the
+/// order forever, so it always forces issuance. The leaf keeps serving until
+/// the CA returns the real certificate.
+fn certificate_needs_issuance(
+    certificate: &Certificate,
+    buffer_days: u16,
+    domains: &[String],
+) -> bool {
+    if certificate.self_signed {
+        return true;
+    }
+    let needs_renewal = !certificate.valid(buffer_days);
+    let mut sorted_domains = domains.to_vec();
+    let mut cert_domains = certificate.domains.clone();
+    sorted_domains.sort();
+    cert_domains.sort();
+    needs_renewal || sorted_domains != cert_domains
+}
+
 async fn do_update_certificates(
     config_manager: Arc<ConfigManager>,
     params: &[UpdateCertificateParams],
@@ -288,18 +311,11 @@ async fn do_update_certificates(
         }
 
         let should_renew = match get_lets_encrypt_certificate(&config, name) {
-            Ok(Some(certificate)) => {
-                // check if certificate is valid or domains changed
-                let needs_renewal = !certificate.valid(item.buffer_days);
-                let domains_changed = {
-                    let mut sorted_domains = domains.clone();
-                    let mut cert_domains = certificate.domains.clone();
-                    sorted_domains.sort();
-                    cert_domains.sort();
-                    sorted_domains != cert_domains
-                };
-                needs_renewal || domains_changed
-            },
+            Ok(Some(certificate)) => certificate_needs_issuance(
+                &certificate,
+                item.buffer_days,
+                domains,
+            ),
             Ok(None) => true,
             Err(e) => {
                 error!(
@@ -1367,9 +1383,43 @@ mod tests {
         assert!(!public_http_challenge(&row, "token", "example.test", 101));
     }
     use super::is_valid_challenge_token;
-    use super::{UpdateCertificateParams, update_certificate_lets_encrypt};
+    use super::{
+        UpdateCertificateParams, certificate_needs_issuance,
+        update_certificate_lets_encrypt,
+    };
+    use pingap_certificate::Certificate;
     use pingap_config::new_file_config_manager;
     use std::sync::Arc;
+
+    /// A self-signed certificate is the control plane's generated fallback
+    /// leaf: it must never count as "already issued", or the order that would
+    /// replace it never runs (the site then serves a self-signed certificate
+    /// until it expires).
+    #[test]
+    fn a_self_signed_fallback_forces_a_new_order() {
+        let domains = vec!["example.com".to_string()];
+        let mut cert = Certificate {
+            domains: domains.clone(),
+            self_signed: true,
+            not_after: pingap_core::now_sec() as i64 + 365 * 24 * 3600,
+            ..Default::default()
+        };
+        assert!(certificate_needs_issuance(&cert, 0, &domains));
+
+        // The same certificate, once issued by a public CA, is left alone.
+        cert.self_signed = false;
+        assert!(!certificate_needs_issuance(&cert, 0, &domains));
+
+        // Expiry and hostname changes still force issuance as before.
+        cert.not_after = 1_000_000_000;
+        assert!(certificate_needs_issuance(&cert, 0, &domains));
+        cert.not_after = pingap_core::now_sec() as i64 + 365 * 24 * 3600;
+        assert!(certificate_needs_issuance(
+            &cert,
+            0,
+            &["other.example.com".to_string()]
+        ));
+    }
 
     /// Issue #213: a certificate defined in a combined file loads and serves,
     /// but cannot be addressed by the canonical key the save path uses. That

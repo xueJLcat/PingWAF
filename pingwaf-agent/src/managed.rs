@@ -668,6 +668,7 @@ mod tests {
         site81.failover_mode = 1;
         site82.failover_mode = 2;
         site81.site.as_mut().unwrap().trust_proxy_headers = true;
+        site81.site.as_mut().unwrap().forwarded_headers = 3;
         site82.site.as_mut().unwrap().downstream_timeout_secs = 17;
         let session = Uuid::new_v4();
         let mut receiver = Receiver::default();
@@ -692,6 +693,8 @@ mod tests {
         assert_eq!((matched81, matched82), (id81, id82));
         assert!(a.rules.proxy_trust.enabled);
         assert!(!b.rules.proxy_trust.enabled);
+        assert_eq!(a.rules.forwarded_headers, Some(pingap_core::ForwardedHeadersMode::Off));
+        assert_eq!(b.rules.forwarded_headers, None);
         assert_eq!(b.rules.downstream_timeout_secs, 17);
         assert_eq!(a.failover, cache::FailoverMode::Open);
         assert_eq!(b.failover, cache::FailoverMode::Closed);

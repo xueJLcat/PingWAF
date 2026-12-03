@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::common::{
-    load_site_read, non_empty, parse_optional_datetime, parse_uuid,
-    require_write, scope_site, Page, Pagination, MAX_PURGE_URLS,
+    load_site_read, non_empty, normalise_tags, parse_optional_datetime,
+    parse_uuid, require_write, scope_site, Page, Pagination, MAX_PURGE_URLS,
 };
 use crate::api::error::ApiError;
 use crate::api::keys::mint_key;
@@ -78,6 +78,9 @@ pub struct AgentResponse {
     /// credentials. Consumer-only edges are false: they serve the PEM without
     /// ever seeing the provider token.
     pub acme_issuer: bool,
+    /// Operator-assigned cluster labels. A site whose `target_tags` intersect
+    /// these is delivered to this agent regardless of its site scope.
+    pub tags: Vec<String>,
     /// Sites assigned to a `selected` agent (empty for `all`).
     pub site_ids: Vec<Uuid>,
     /// Domains matching `site_ids`, in the same order.
@@ -183,6 +186,8 @@ pub struct ListQuery {
     #[serde(flatten)]
     pub pagination: Pagination,
     pub site_id: Option<String>,
+    /// Preview eligible nodes before applying new site delivery tags.
+    pub delivery_candidate_for: Option<String>,
     pub status: Option<String>,
     pub search: Option<String>,
 }
@@ -245,6 +250,11 @@ pub struct UpdateAgentRequest {
     /// receiving `acme_dns_config` and stops opening orders.
     #[serde(default)]
     pub acme_issuer: Option<bool>,
+    /// Replaces the whole tag list; absent leaves it alone, `[]` clears it.
+    /// A change re-pushes the agent's bundle, because visibility (which sites
+    /// a tag-targeted site delivers to) changes with it.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 /// Deserializes a present-but-nullable field into `Option<Option<T>>`.
@@ -954,6 +964,21 @@ fn host_without_port(raw: &str) -> &str {
     }
 }
 
+fn delivery_candidates(site: &site::Model) -> Condition {
+    // Tag changes can select an offline or currently unassigned node. Only
+    // its grant and legacy single-site binding constrain this preview.
+    Condition::all()
+        .add(Condition::any().add(agent::Column::SiteId.is_null()).add(agent::Column::SiteId.eq(site.id)))
+        .add(sea_orm::sea_query::Expr::cust_with_values(
+            "EXISTS (SELECT FROM api_keys k JOIN users u ON u.id=k.user_id
+             WHERE k.id=agents.api_key_id AND k.user_id=$1
+             AND (cardinality(k.permissions)=0 OR 'agent'=ANY(k.permissions))
+             AND (k.expires_at IS NULL OR k.expires_at>now())
+             AND NOT u.disabled AND u.role IN ('admin','auditor','viewer'))",
+            [site.user_id],
+        ))
+}
+
 /// `GET /api/v1/agents`
 async fn list(
     State(state): State<AppState>,
@@ -972,6 +997,11 @@ async fn list(
     }
 
     let mut condition = Condition::all();
+    if let Some(raw) = non_empty(&query.delivery_candidate_for) {
+        let site_id = parse_uuid(&raw, "candidate site id")?;
+        let site = load_site_read(&state.db, site_id, &current).await?;
+        condition = condition.add(delivery_candidates(&site));
+    }
     if !current.is_admin() {
         let owned: Vec<Uuid> = site::Entity::find()
             .filter(site::Column::UserId.eq(current.id))
@@ -1078,7 +1108,20 @@ async fn update(
         .as_deref()
         .map(normalise_ingress_addr)
         .transpose()?;
+    let tx = state.db.begin().await?;
+    let row = if payload.tags.is_some() {
+        if let Some(key_id) = row.api_key_id {
+            if let Some(key) = api_key::Entity::find_by_id(key_id).one(&tx).await? {
+                crate::api::static_operations::lock_scope(&tx, key.user_id).await?;
+            }
+        }
+        load_agent_from_db(&tx, id, &current).await?
+    } else { row };
+    let before = if payload.tags.is_some() {
+        Some(crate::grpc::agent_visible_site_ids(&tx, &row).await?)
+    } else { None };
     let previous_issuer = row.acme_issuer;
+    let previous_tags = row.tags.clone();
     let mut active: agent::ActiveModel = row.into();
     let mut renamed = false;
     if let Some(display_name) = payload.display_name {
@@ -1096,23 +1139,55 @@ async fn update(
         issuer_changed = previous_issuer != acme_issuer;
         active.acme_issuer = Set(acme_issuer);
     }
-    active.update(&state.db).await?;
+    let mut tags_changed = false;
+    if let Some(tags) = payload.tags {
+        let tags = normalise_tags(&tags)?;
+        tags_changed = previous_tags != tags;
+        active.tags = Set(tags);
+    }
+    let updated = active.update(&tx).await?;
+    if let Some(before) = before.filter(|_| tags_changed) {
+        let before: std::collections::BTreeSet<_> = before.into_iter().collect();
+        let after: std::collections::BTreeSet<_> =
+            crate::grpc::agent_visible_site_ids(&tx, &updated).await?.into_iter().collect();
+        let changed: Vec<_> = before.symmetric_difference(&after).copied().collect();
+        for site in site::Entity::find().filter(site::Column::Id.is_in(changed))
+            .order_by_asc(site::Column::Id).all(&tx).await? {
+            if after.contains(&site.id) {
+                if site.status == crate::models::site_status::ACTIVE {
+                    crate::grpc::check_agent_site(&tx, &state.agents, id, &site).await?;
+                } else {
+                    crate::grpc::check_large_site_targets(&tx, &state.agents, &site).await?;
+                }
+            }
+            if super::static_operations::is_static(&site) {
+                super::static_operations::record_publication(&tx, site.id, current.id).await?;
+            }
+        }
+    }
+    tx.commit().await?;
 
     tracing::info!(
         agent_id = %id,
         renamed,
         ingress_changed,
         issuer_changed,
+        tags_changed,
         "agent updated"
     );
 
-    // The flag decides whether the next bundle carries the ACME credentials
-    // and the issuance task, so the agent has to receive the new scope now.
-    if issuer_changed {
+    // Both flags decide what the next bundle contains: the issuer scope picks
+    // the ACME material, and the tags pick which tag-targeted sites the agent
+    // may see. Either way the agent has to receive the new scope now.
+    if issuer_changed || tags_changed {
         if let Err(err) =
             crate::grpc::repush_agent_config(&state.db, &state.agents, id).await
         {
-            tracing::warn!(agent_id = %id, error = %err, "could not push the ACME issuer scope change");
+            tracing::warn!(
+                agent_id = %id,
+                error = %err,
+                "could not push the agent scope change"
+            );
         }
     }
 
@@ -1146,11 +1221,21 @@ fn validate_site_scope(scope: &str) -> Result<(), ApiError> {
 /// tenant's site.
 async fn scope_options(State(state): State<AppState>, current: AuthUser, Path(agent_id): Path<String>)
     -> Result<Json<Vec<serde_json::Value>>, ApiError> {
-    let mut all = load_agent(&state, parse_uuid(&agent_id, "agent id")?, &current).await?;
-    all.site_scope = "all".into();
-    all.site_id = None;
-    let rows = crate::grpc::agent_site_query(&all).order_by_asc(site::Column::Domain).order_by_asc(site::Column::Id).all(&state.db).await?;
+    let tx = state.db.begin_with_config(Some(sea_orm::IsolationLevel::RepeatableRead), None).await?;
+    let agent = load_agent_from_db(&tx, parse_uuid(&agent_id, "agent id")?, &current).await?;
+    let Some(key_id) = agent.api_key_id else { return Ok(Json(vec![])) };
+    let mut options = site::Entity::find().filter(sea_orm::sea_query::Expr::cust_with_values(
+        "EXISTS (SELECT FROM api_keys k WHERE k.id=$1 AND k.user_id=sites.user_id)", [key_id],
+    ));
+    if !current.is_admin() {
+        options = options.filter(site::Column::UserId.eq(current.id));
+    }
+    let rows = options.order_by_asc(site::Column::Domain).order_by_asc(site::Column::Id).all(&tx).await?;
+    let ids: Vec<_> = rows.iter().map(|site| site.id).collect();
+    let mut tls = super::sites::load_tls_summaries(&tx, &ids).await?;
+    tx.commit().await?;
     Ok(Json(rows.into_iter().map(|s| serde_json::json!({"id":s.id,"name":s.name,"domain":s.domain,"status":s.status,
+        "target_tags":s.target_tags,"tls":tls.remove(&s.id),
         "ingress_port":s.ingress_port,"ingress_protocol":s.ingress_protocol,"additional_ingresses":s.additional_ingresses})).collect()))
 }
 
@@ -1555,6 +1640,7 @@ async fn enrich(
             site_id: row.site_id,
             site_scope: row.site_scope.clone(),
             acme_issuer: row.acme_issuer,
+            tags: row.tags.clone(),
             site_ids,
             site_domains,
             entry_summary: None,
@@ -1793,6 +1879,123 @@ mod tests {
     use axum::http::HeaderValue;
 
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PostgreSQL database"]
+    async fn tagged_delivery_respects_binding_owner_receipts_and_tokens_postgres() {
+        use crate::api::static_operations::{scope_token, site_token};
+        use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+        use sea_orm_migration::MigratorTrait;
+
+        let db = Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let prior_operation = Uuid::new_v4();
+        let owner = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let key = Uuid::new_v4();
+        let foreign_key = Uuid::new_v4();
+        let tagged = Uuid::new_v4();
+        let legacy = Uuid::new_v4();
+        let chosen = Uuid::new_v4();
+        let automatic = Uuid::new_v4();
+        let bound = Uuid::new_v4();
+        let foreign = Uuid::new_v4();
+        db.execute_unprepared(&format!(r#"
+            INSERT INTO users(id,email,password_hash,created_at,updated_at)
+            VALUES ('{owner}','local@example.test','unused',now(),now()),('{other}','other@example.test','unused',now(),now());
+            INSERT INTO api_keys(id,user_id,name,key_hash,key_prefix,created_at)
+            VALUES ('{key}','{owner}','local','local-hash','local',now()),('{foreign_key}','{other}','other','other-hash','other',now());
+            INSERT INTO sites(id,user_id,name,domain,status,ingress_port,ingress_protocol,site_handler,target_tags,created_at,updated_at)
+            VALUES ('{tagged}','{owner}','tagged','tags.example.test','paused',18082,'http',
+                    jsonb_build_object('kind','zip','digest',repeat('a',64)),ARRAY['west'],now(),now()),
+                   ('{legacy}','{owner}','legacy','legacy.example.test','paused',NULL,NULL,NULL,'{{}}',now(),now());
+            INSERT INTO agents(id,api_key_id,hostname,ip_address,site_scope,site_id,tags,registered_at)
+            VALUES ('{chosen}','{key}','chosen','127.0.0.1','selected',NULL,ARRAY['west'],now()),
+                   ('{automatic}','{key}','automatic','127.0.0.2','all',NULL,ARRAY['east'],now()),
+                   ('{bound}','{key}','bound','127.0.0.3','all','{legacy}',ARRAY['west'],now()),
+                   ('{foreign}','{foreign_key}','other-owner','127.0.0.4','all',NULL,ARRAY['west'],now());
+            INSERT INTO agent_sites(agent_id,site_id,created_at) VALUES ('{chosen}','{legacy}',now());
+            INSERT INTO static_site_operations(id,site_id,actor_id,domain,kind,desired_revision)
+            VALUES ('{prior_operation}','{tagged}','{owner}','tags.example.test','publish','old');
+            INSERT INTO static_operation_targets(operation_id,node_id,name,entries,state)
+            VALUES ('{prior_operation}','{chosen}','chosen','[]','pending');
+            INSERT INTO managed_config_generations(agent_id,session_id,generation) VALUES ('{chosen}',gen_random_uuid(),1);
+        "#)).await.unwrap();
+        let query = |statement: String| Statement::from_string(DbBackend::Postgres, statement);
+        for view in ["site_delivery_nodes", "static_site_target_nodes", "panel_site_listeners"] {
+            let rows = db.query_all_raw(query(format!("SELECT DISTINCT agent_id FROM {view} WHERE site_id='{tagged}'"))).await.unwrap();
+            assert_eq!(rows.len(), 1, "{view}");
+            assert_eq!(rows[0].try_get::<Uuid>("","agent_id").unwrap(), chosen);
+        }
+        let chosen_row = agent::Entity::find_by_id(chosen).one(&db).await.unwrap().unwrap();
+        let mut visible = crate::grpc::agent_visible_site_ids(&db, &chosen_row).await.unwrap();
+        visible.sort();
+        let mut expected = vec![tagged,legacy];
+        expected.sort();
+        assert_eq!(visible, expected);
+        let token = site_token(&db, tagged).await.unwrap();
+        let creation_token = scope_token(&db,owner).await.unwrap();
+        let state = AppState::new(db.clone(), Default::default(), crate::grpc::AgentRegistry::new());
+        let admin = AuthUser::new(owner, "local@example.test", "admin");
+        let patch = serde_json::from_value(serde_json::json!({"tags":["east"]})).unwrap();
+        update(State(state), admin, Path(chosen.to_string()), Json(patch)).await.unwrap();
+        let receipt = db.query_one_raw(query(format!("SELECT state FROM static_operation_targets WHERE operation_id='{prior_operation}'")))
+            .await.unwrap().unwrap().try_get::<String>("","state").unwrap();
+        assert_eq!(receipt, "superseded");
+        assert!(crate::grpc::agents_serving_site(&db, tagged).await.unwrap().is_empty());
+        assert_ne!(site_token(&db,tagged).await.unwrap(),token);
+        assert_ne!(scope_token(&db,owner).await.unwrap(),creation_token);
+        db.execute_unprepared(&format!("UPDATE sites SET target_tags=ARRAY['east'] WHERE id='{tagged}'")).await.unwrap();
+        let mut actual = crate::grpc::agents_serving_site(&db,tagged).await.unwrap();
+        actual.sort();
+        let mut expected = vec![automatic,chosen];
+        expected.sort();
+        assert_eq!(actual,expected);
+        db.execute_unprepared(&format!("UPDATE api_keys SET expires_at=now()-interval '1 second' WHERE id='{key}'")).await.unwrap();
+        assert!(crate::grpc::agents_serving_site(&db,tagged).await.unwrap().is_empty());
+        crate::migration::Migrator::down(&db, Some(1)).await.unwrap();
+        crate::migration::Migrator::up(&db, Some(1)).await.unwrap();
+        assert!(crate::grpc::agents_serving_site(&db,tagged).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn delivery_candidate_key_owner_and_legacy_binding_postgres() {
+        use sea_orm::{ConnectionTrait, QuerySelect};
+        use sea_orm_migration::MigratorTrait;
+        let db = sea_orm::Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let tx = db.begin().await.unwrap();
+        let [owner, other, target, sibling, good, foreign, expired, limited, offline, bound] =
+            std::array::from_fn(|_| Uuid::new_v4());
+        tx.execute_unprepared(&format!("
+            INSERT INTO users(id,email,password_hash,role,created_at,updated_at) VALUES
+                ('{owner}','{owner}@test.invalid','fixture','admin',now(),now()),
+                ('{other}','{other}@test.invalid','fixture','viewer',now(),now());
+            INSERT INTO sites(id,user_id,name,domain,created_at,updated_at) VALUES
+                ('{target}','{owner}','candidate','{target}.test',now(),now()),
+                ('{sibling}','{owner}','sibling','{sibling}.test',now(),now());
+            INSERT INTO api_keys(id,user_id,name,key_prefix,key_hash,permissions,created_at,expires_at) VALUES
+                ('{good}','{owner}','candidate','test','{good}',ARRAY['agent'],now(),NULL),
+                ('{foreign}','{other}','foreign','test','{foreign}',ARRAY['agent'],now(),NULL),
+                ('{expired}','{owner}','expired','test','{expired}',ARRAY['agent'],now(),now()),
+                ('{limited}','{owner}','read','test','{limited}',ARRAY['read'],now(),NULL);
+            INSERT INTO agents(id,api_key_id,site_id,site_scope,hostname,ip_address,registered_at,status) VALUES
+                ('{offline}','{good}',NULL,'selected','unassigned','127.0.0.1',now(),'offline'),
+                ('{bound}','{good}','{target}','all','target','127.0.0.1',now(),'offline'),
+                (gen_random_uuid(),'{good}','{sibling}','all','sibling','127.0.0.1',now(),'offline'),
+                (gen_random_uuid(),'{foreign}',NULL,'all','foreign','127.0.0.1',now(),'offline'),
+                (gen_random_uuid(),'{expired}',NULL,'all','expired','127.0.0.1',now(),'offline'),
+                (gen_random_uuid(),'{limited}',NULL,'all','read','127.0.0.1',now(),'offline');
+        ")).await.unwrap();
+        let site = site::Entity::find_by_id(target).one(&tx).await.unwrap().unwrap();
+        let ids = agent::Entity::find().filter(delivery_candidates(&site))
+            .select_only().column(agent::Column::Id).into_tuple::<Uuid>().all(&tx).await.unwrap();
+        assert_eq!(ids.into_iter().collect::<std::collections::BTreeSet<_>>(), [offline, bound].into());
+        let viewer = AuthUser::new(other, "other@test.invalid", "viewer");
+        assert!(matches!(load_site_read(&tx, target, &viewer).await, Err(ApiError::NotFound(_))));
+        tx.rollback().await.unwrap();
+    }
 
     fn request(command: &str) -> CommandRequest {
         CommandRequest {

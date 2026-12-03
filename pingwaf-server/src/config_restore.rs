@@ -362,6 +362,13 @@ async fn merge_row<C: ConnectionTrait>(
         if columns.contains_key("additional_ingresses") && row.get("additional_ingresses").is_none() {
             object.insert("additional_ingresses".into(), json!([]));
         }
+        // Snapshots predating tagged delivery and per-site forwarding use
+        // the same defaults as a site upgraded by the two migrations.
+        for (field, default) in [("target_tags", json!([])), ("forwarded_headers", json!("append"))] {
+            if columns.contains_key(field) && row.get(field).is_none() {
+                object.insert(field.into(), default);
+            }
+        }
         // An older backup carries the effective policy in its rules and category
         // settings. Do not inherit a subsequently saved live override.
         if columns.contains_key("cache_enabled") && row.get("cache_enabled").is_none() {
@@ -969,17 +976,20 @@ async fn check_restore_ingress<C: ConnectionTrait>(
             if matches!(handler, Some(crate::models::site_handler::SiteHandler::Static { .. } | crate::models::site_handler::SiteHandler::Zip { .. })) {
                 static_content.insert(id);
             }
+            let tags: Vec<String> = serde_json::from_value(row["target_tags"].clone())
+                .map_err(|err| DbErr::Custom(format!("invalid restored target tags: {err}")))?;
             assignments.push((
                 id,
                 owner,
                 port,
                 protocol.to_owned(),
                 row["status"] == crate::models::site_status::ACTIVE,
+                tags.clone(),
             ));
             for entry in extra {
                 let (port, protocol) = crate::models::site::parse_listener(&entry)
                     .ok_or_else(|| DbErr::Custom("invalid restored listener".into()))?;
-                assignments.push((id, owner, i32::from(port), protocol.to_owned(), row["status"] == crate::models::site_status::ACTIVE));
+                assignments.push((id, owner, i32::from(port), protocol.to_owned(), row["status"] == crate::models::site_status::ACTIVE, tags.clone()));
                 claims.push(json!({"id":id,"domain":row["domain"],"aliases":row["alternate_domains"],
                     "port":port,"protocol":protocol}));
             }
@@ -1110,9 +1120,9 @@ async fn check_restore_ingress<C: ConnectionTrait>(
             "custom ingress writes are disabled by the installed database migration".into()
         ).with_code("site.ingress_unavailable")));
     }
-    for (id, owner, port, protocol, active) in assignments {
+    for (id, owner, port, protocol, active, tags) in assignments {
         crate::grpc::check_assigned_ingress(
-            db, agents, id, owner, port, &protocol, active, static_content.contains(&id), large_archives.contains(&id),
+            db, agents, id, owner, port, &protocol, active, static_content.contains(&id), large_archives.contains(&id), &tags,
         )
         .await
         .map_err(RestoreError::Ingress)?;

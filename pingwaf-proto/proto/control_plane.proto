@@ -1463,6 +1463,17 @@ message Site {
   // Per-site downstream read/write timeout in seconds. 0 means the sender
   // predates the field; the agent must fall back to 60.
   uint32 downstream_timeout_secs = 11;
+  // How client-identity headers are forwarded to the origin. UNSPECIFIED
+  // keeps the legacy behaviour (the agent's env default); an explicit value
+  // comes from the site's delivery settings.
+  ForwardedHeadersMode forwarded_headers = 12;
+}
+
+enum ForwardedHeadersMode {
+  SITE_FORWARDED_HEADERS_UNSPECIFIED = 0;
+  SITE_FORWARDED_HEADERS_APPEND = 1;
+  SITE_FORWARDED_HEADERS_REPLACE = 2;
+  SITE_FORWARDED_HEADERS_OFF = 3;
 }
 
 enum SiteStatusEnum {

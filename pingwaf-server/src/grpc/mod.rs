@@ -34,7 +34,7 @@ use pingwaf_proto::control_plane::{
     server_command::Payload, ServerCommand, SiteConfig, UpdateSiteCommand,
 };
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QuerySelect, QueryTrait,
+    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QuerySelect,
 };
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -46,12 +46,34 @@ use crate::config_history::VersionScope;
 use crate::grpc::config::{
     build_site_config, now_timestamp,
 };
-use crate::models::{agent, agent_sites, api_key, site};
+use crate::models::{agent, site};
+
+/// Whether a site belongs to an agent's visible set.
+///
+/// A site with `target_tags` is delivered by tag match alone: the agent's
+/// `site_scope` / `agent_sites` assignment is ignored, because the tags are
+/// the explicit "this site runs on that cluster" declaration — otherwise
+/// every new edge would need the site assigned to it by hand. A site without
+/// target tags keeps the legacy scope decision (`scope_allows`).
+pub(crate) fn site_is_visible(
+    target_tags: &[String],
+    agent_tags: &[String],
+    scope_allows: bool,
+) -> bool {
+    if target_tags.is_empty() {
+        return scope_allows;
+    }
+    target_tags
+        .iter()
+        .any(|tag| agent_tags.iter().any(|agent_tag| agent_tag == tag))
+}
 
 /// The sites an agent serves: its binding when it has one, otherwise every
 /// site owned by its API key's user. Mirrors the gRPC `visible_sites`, and is
 /// what an `UpdateSite` payload must carry — the agent applies the payload
 /// authoritatively, dropping any cached site the payload does not list.
+///
+/// A site's `target_tags` outrank the agent's scope: see [`site_is_visible`].
 pub(crate) async fn agent_visible_site_ids<C>(
     db: &C,
     agent_row: &agent::Model,
@@ -65,23 +87,8 @@ where
 
 /// The binding and the owning API key must agree in the same database read.
 pub(crate) fn agent_site_query(row: &agent::Model) -> sea_orm::Select<site::Entity> {
-    let owner = api_key::Entity::find().select_only().column(api_key::Column::UserId)
-        .filter(api_key::Column::Id.eq(row.api_key_id)).into_query();
-    let query = site::Entity::find().filter(site::Column::UserId.in_subquery(owner));
-    match row.site_scope.as_str() {
-        "selected" => {
-            let assigned = agent_sites::Entity::find().select_only().column(agent_sites::Column::SiteId)
-                .filter(agent_sites::Column::AgentId.eq(row.id)).into_query();
-            query.filter(site::Column::Id.in_subquery(assigned))
-        }
-        "all" => {
-            match row.site_id {
-                Some(id) => query.filter(site::Column::Id.eq(id)),
-                None => query,
-            }
-        }
-        _ => query.filter(site::Column::Id.is_null()),
-    }
+    site::Entity::find().filter(sea_orm::sea_query::Expr::cust_with_values(
+        "sites.id IN (SELECT site_id FROM site_delivery_nodes WHERE agent_id=$1)", [row.id]))
 }
 
 /// Removes ACME issuance material from a bundle an agent must not use to
@@ -423,16 +430,13 @@ async fn push_visible_bundle(
 /// agent's `site_id` is NULL (`ON DELETE SET NULL`) and the site is gone from
 /// its owner's list, so nothing links the agent to the site any more.
 pub async fn agents_serving_site(
-    db: &DatabaseConnection,
+    db: &impl sea_orm::ConnectionTrait,
     site_id: Uuid,
 ) -> Result<Vec<Uuid>, DbErr> {
-    let mut serving = Vec::new();
-    for row in agent::Entity::find().all(db).await? {
-        if agent_visible_site_ids(db, &row).await?.contains(&site_id) {
-            serving.push(row.id);
-        }
-    }
-    Ok(serving)
+    use sea_orm::{DbBackend, Statement};
+    db.query_all_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+        "SELECT agent_id FROM site_delivery_nodes WHERE site_id=$1 ORDER BY agent_id", [site_id.into()]))
+        .await?.into_iter().map(|row| row.try_get("", "agent_id")).collect()
 }
 
 /// Tells the agents that served a deleted site what they serve now.
@@ -452,6 +456,50 @@ pub async fn notify_site_deleted(
         tracing::debug!(%site_id, "no agent served the deleted site");
         return;
     }
+    let delivered = push_current_bundles(state, site_id, agent_ids).await;
+    tracing::info!(
+        %site_id,
+        total = agent_ids.len(),
+        delivered,
+        "site removal pushed to agents"
+    );
+}
+
+/// Tells the agents a site used to run on what they serve now, after the
+/// site's `target_tags` changed the set.
+///
+/// [`notify_config_changed`] cannot do this: it addresses the agents that
+/// serve the site *after* the edit, so an agent that just lost the tag match
+/// would keep proxying the site from its cache until an unrelated full push.
+/// `agent_ids` comes from [`agents_serving_site`], taken before the update.
+pub async fn notify_site_retargeted(
+    state: &AppState,
+    site_id: Uuid,
+    agent_ids: &[Uuid],
+) {
+    if agent_ids.is_empty() {
+        tracing::debug!(%site_id, "no agent served the retargeted site");
+        return;
+    }
+    let delivered = push_current_bundles(state, site_id, agent_ids).await;
+    tracing::info!(
+        %site_id,
+        total = agent_ids.len(),
+        delivered,
+        "site retarget pushed to agents"
+    );
+}
+
+/// Re-reads each agent's visibility and pushes its full current bundle.
+///
+/// Shared by the delete and retarget paths: both move sites between agents and
+/// need the *destination* state, not the changed site alone. Bundles are
+/// cached per visible set, so agents serving the same sites share one build.
+async fn push_current_bundles(
+    state: &AppState,
+    site_id: Uuid,
+    agent_ids: &[Uuid],
+) -> usize {
     let agents = match agent::Entity::find()
         .filter(agent::Column::Id.is_in(agent_ids.iter().copied()))
         .all(&state.db)
@@ -459,8 +507,8 @@ pub async fn notify_site_deleted(
     {
         Ok(rows) => rows,
         Err(err) => {
-            tracing::warn!(%site_id, error = %err, "failed to list agents for site removal push");
-            return;
+            tracing::warn!(%site_id, error = %err, "failed to list agents for a bundle push");
+            return 0;
         },
     };
 
@@ -491,13 +539,7 @@ pub async fn notify_site_deleted(
             delivered += 1;
         }
     }
-
-    tracing::info!(
-        %site_id,
-        total = agents.len(),
-        delivered,
-        "site removal pushed to agents"
-    );
+    delivered
 }
 
 #[cfg(test)]
@@ -663,6 +705,29 @@ pub(crate) async fn check_legacy_ingress_delivery(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tag-targeted site follows the tag match and nothing else; a site
+    /// without target tags keeps the legacy scope decision.
+    #[test]
+    fn site_visibility_prefers_tags_over_the_agent_scope() {
+        let hk = vec!["region:hk".to_string()];
+        let edge = vec!["region:hk".to_string(), "role:edge".to_string()];
+
+        // No target tags: the agent scope decides, as before.
+        assert!(site_is_visible(&[], &edge, true));
+        assert!(!site_is_visible(&[], &edge, false));
+
+        // Target tags: the intersection decides, whatever the scope says.
+        assert!(site_is_visible(&hk, &edge, false));
+        assert!(site_is_visible(&hk, &edge, true));
+        assert!(!site_is_visible(&hk, &["region:sg".to_string()], true));
+        assert!(!site_is_visible(&hk, &[], true));
+
+        // Multiple target tags are an OR (the union of the clusters).
+        let both = vec!["region:hk".to_string(), "region:sg".to_string()];
+        assert!(site_is_visible(&both, &["region:sg".to_string()], false));
+        assert!(!site_is_visible(&both, &["role:edge".to_string()], true));
+    }
     use pingwaf_proto::control_plane::{RuleBundle, SslConfig};
 
     fn bundle(acme: bool) -> SiteConfig {

@@ -39,6 +39,13 @@ pub mod agents {
         /// `all` (legacy: every site owned by the API key) or `selected`
         /// (only the rows in `agent_sites`; may be empty).
         pub site_scope: String,
+        /// Operator-assigned labels grouping this node into a cluster
+        /// (`region:hk`, `role:edge`, …). A site whose `target_tags` intersect
+        /// these is delivered to this agent regardless of `site_scope`.
+        ///
+        /// Normalised on write (lowercase, deduplicated, bounded); never used
+        /// for identity.
+        pub tags: Vec<String>,
         /// Whether this agent may run ACME issuance and receive the site's
         /// DNS provider credentials. The embedded all-in-one issuer is marked
         /// automatically; consumer-only edges are not, so they serve the

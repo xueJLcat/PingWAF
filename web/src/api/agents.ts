@@ -30,7 +30,7 @@ export const agentsApi = {
   siteEntries: (id: string, page: number) =>
     apiClient.get<Page<Pick<Site, 'id' | 'domain' | 'status'> & { handler_kind?: string; entries: SiteDeployment['nodes'][number]['entries'] }>>(
       `/agents/${id}/site-entries`, { query: { page, page_size: 10 } }),
-  scopeOptions: (id: string) => apiClient.get<Pick<Site, 'id' | 'name' | 'domain' | 'status' | 'ingress_port' | 'ingress_protocol' | 'additional_ingresses'>[]>(`/agents/${id}/sites`),
+  scopeOptions: (id: string) => apiClient.get<Pick<Site, 'id' | 'name' | 'domain' | 'status' | 'ingress_port' | 'ingress_protocol' | 'additional_ingresses' | 'target_tags' | 'tls'>[]>(`/agents/${id}/sites`),
   list: (query: AgentListQuery = {}) =>
     apiClient.get<Page<Agent>>('/agents', { query: { page_size: 200, ...query } }),
 
@@ -58,6 +58,8 @@ export const agentsApi = {
       display_name?: string | null
       tunnel_ingress_addr?: string | null
       acme_issuer?: boolean
+      /** Replaces the whole list; an empty array clears it. */
+      tags?: string[]
     },
   ) => apiClient.patch<Agent>(`/agents/${id}`, data),
 

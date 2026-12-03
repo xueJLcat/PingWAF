@@ -10,6 +10,48 @@
 
 ## SSL Certificate Management（SSL 证书管理）
 
+### 新建站点的默认证书
+
+新建站点默认 **HTTPS 开启 + 控制面生成的自签名证书**（覆盖站点全部主机名）。
+握手能成功，但浏览器不信任该证书，`https://<域名>` 会告警，直到换成公共证书。
+站点页现在会用横幅提示；证书本身在 **SSL** 页管理。
+
+要签发公共可信证书：
+
+- **ACME（Let's Encrypt）** —— 先把终结 TLS 的边缘节点标记为 ACME 签发者
+  （**Agent → 节点 → 设为签发者**，或 `PATCH /api/v1/agents/{id}` +
+  `{"acme_issuer": true}`），再为站点新建 ACME 证书（HTTP-01，勾选立即启用）。
+  远程 agent 默认是消费节点；不标记则 ACME 材料会被规则包剥离，站点继续用自签
+  叶证书兜底。
+- **上传** —— 在 **SSL → 新建证书** 上传 PEM/key 并启用。
+
+在替换证书就绪前，自签叶证书会继续兜底（issue #132），HTTPS 不会中断。详见
+[SSL Certificate Management](../user-guide.md#ssl-certificate-management)。
+
+站点列表新增 HTTPS 状态列（自签名 / 可信 / 申请中 / 失败 / 未启用），点击可直达
+该站点的 SSL 页。Agent 的「站点范围」不仅决定规则包大小，也决定**该节点为哪些
+站点终结 TLS**；「管理站点」弹窗里每个站点旁会显示其 HTTPS 状态。反过来，
+站点详情的 **SSL** 页也提供同一组绑定：列出全部节点、勾选即把该站点分配给
+节点，并可就地选择该证书的**签发节点**（`acme_issuer_agent_id`）。「全部站点」
+的节点会被自动包含、无法从站点侧单独移除，需先到 Agents 页改为「指定站点」。
+同一站点由多个节点服务时，请把域名解析到这些节点（多 A 记录或负载均衡）。Agent 详情页
+新增「站点与证书」区：ACME 角色开关、依赖此节点的证书，以及「没有可用签发节点」
+时的就地修复入口。ACME 申请对话框在提交前会做就绪检查（站点 / 邮箱 / 签发节点 /
+验证方式），缺签发节点时可直接把某个服务该站点的消费节点设为签发者。
+
+### 按标签下发（Agent tags / Site target_tags）
+
+给 Agent 打标签（Agents → 节点 → 标签，或 `PATCH /api/v1/agents/{id}` +
+`{"tags": ["region:hk"]}`），再在站点的 **Basic → 下发范围** 里从「跟随节点
+站点范围」切到「按标签下发」，填入一个或多个标签（`PUT /api/v1/sites/{id}` +
+`{"target_tags": [...]}`）。命中**任一**标签的节点会收到该站点的整包配置：
+WAF/缓存/路由规则、TLS 姿态与证书。
+
+`target_tags` 非空时优先于节点侧的站点范围，新扩容的节点只要带上标签就自动加入
+集群；为空则保持原有行为。站点 SSL 页在标签模式下改为只读摘要，管理站点弹窗里
+这类站点不可手动勾选。标签变更会重推受影响节点的整包配置（失去命中的节点会移除
+该站点），0 匹配时界面会告警且站点不会被下发。
+
 ### Upload without a site, bind later
 
 管理员可以**不带站点**上传证书——适用于 PEM 已在手、同一张证书（泛域名或多主机
@@ -116,6 +158,19 @@
 详见：[Sharing certificates between sites](../user-guide.md#sharing-certificates-between-sites)。
 
 ## Origin Pools & Routes（源站池与路由）
+
+### 出站代理头（Forwarded headers）
+
+「信任代理头」决定本代理**采信**什么；「代理头转发」决定源站**收到**什么，
+两者在 Basic 页独立设置：
+
+- **追加（默认）**：`X-Forwarded-For` = 可信链 + 本次 peer，客户端伪造的前缀先被
+  丢弃；同时发送 `X-Real-IP`、`X-Forwarded-Proto/Host/Port`。
+- **替换**：丢弃入站 `X-Forwarded-For`，只写本次解析出的客户端 IP；其余标准头照发。
+- **不发送**：移除入站 `X-Forwarded-For`、`X-Real-IP` 与 `Forwarded`，不添加任何值。
+
+新站点默认「追加」。客户端自带的 `Forwarded` 始终被移除；只有直接对端在信任范围内
+时，入站链才会被采信。
 
 ### Routes
 
