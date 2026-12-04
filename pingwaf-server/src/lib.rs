@@ -35,6 +35,7 @@ pub mod site_cert;
 pub mod subscription;
 mod syslog;
 pub mod tls;
+pub mod tls_posture;
 pub mod tunnel_policy;
 pub mod tunnel_token;
 

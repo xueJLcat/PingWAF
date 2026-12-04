@@ -83,10 +83,12 @@ fn main() {
         .file_name("dhat-heap.json")
         .build();
 
-    // The graph enables both rustls crypto providers (ring and aws-lc-rs), so
-    // install ring explicitly before any TLS client initialises; this is the
-    // same provider the pingora rustls backend uses. No-op if already set.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // The graph enables both rustls crypto providers (ring and aws-lc-rs).
+    // Install aws-lc-rs — the provider that carries X25519MLKEM768 and the
+    // `prefer-post-quantum` group order — before any TLS client initialises.
+    // pingora's rustls backend later calls its own `install_default_crypto_provider`
+    // (ring); that call is a no-op once this has run. No-op if already set.
+    pingap_certificate::install_default_crypto_provider();
 
     #[cfg(not(feature = "dhat"))]
     allocator_tune::apply();

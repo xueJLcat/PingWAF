@@ -198,6 +198,9 @@ pub struct TlsSettingParams {
     /// PEM bundle of CAs trusted for downstream client certificates. `None`
     /// leaves client certificate verification off.
     pub client_ca_pem: Option<String>,
+    /// Post-quantum key-exchange policy: `prefer` (default), `require` or
+    /// `off`. `None` keeps the backend's default group order.
+    pub pq_mode: Option<String>,
 }
 
 /// The ALPN protocols the listener advertises for a pair of switches.
@@ -361,6 +364,36 @@ impl GlobalCertificate {
                 "tls proto"
             );
         }
+        if let Some(mode) = params.pq_mode.as_deref() {
+            if mode == "require" {
+                if tls_settings.max_proto_version().is_some_and(|v| v != SslVersion::TLS1_3) {
+                    return Err(Error::Invalid { category: "new_tls_settings".into(), message: format!("server {name}: pq_mode=require needs TLS 1.3") });
+                }
+                tls_settings.set_min_proto_version(Some(SslVersion::TLS1_3))
+                    .map_err(|e| invalid("set PQ minimum TLS version", &e))?;
+            }
+            match pq_groups(mode) {
+                Ok(Some(groups)) => {
+                    tls_settings
+                        .set_groups_list(groups)
+                        .map_err(|e| invalid("set pq groups", &e))?;
+                },
+                Ok(None) => {
+                    warn!(
+                        target: LOG_TARGET,
+                        name,
+                        "pq_mode=prefer requested but this OpenSSL does not \
+                         support X25519MLKEM768; using the classical group order"
+                    );
+                },
+                Err(message) => {
+                    return Err(Error::Invalid {
+                        category: "new_tls_settings".to_string(),
+                        message: format!("server {name}: {message}"),
+                    });
+                },
+            }
+        }
         if let Some(ca_pem) = params
             .client_ca_pem
             .as_deref()
@@ -371,6 +404,29 @@ impl GlobalCertificate {
         }
 
         Ok(tls_settings)
+    }
+}
+
+/// The TLS 1.3 group list for a post-quantum policy.
+///
+/// `Ok(None)` means "keep the backend's default" (only reachable for
+/// `prefer` on an OpenSSL that lacks ML-KEM); `Err` is a policy the backend
+/// cannot honour (`require` without PQ support) or an invalid value.
+#[cfg(feature = "openssl")]
+pub fn pq_groups(mode: &str) -> Result<Option<&'static str>, String> {
+    let supported = crate::pq_supported();
+    match mode {
+        "" | "prefer" if !supported => Ok(None),
+        "" | "prefer" => Ok(Some("X25519MLKEM768:X25519:P-256:P-384")),
+        "require" if !supported => Err(
+            "pq_mode=require needs OpenSSL 3.5+ (X25519MLKEM768 is unavailable)"
+                .to_string(),
+        ),
+        "require" => Ok(Some("X25519MLKEM768")),
+        "off" => Ok(Some("X25519:P-256:P-384")),
+        other => {
+            Err(format!("invalid pq_mode '{other}'; expected prefer, require or off"))
+        },
     }
 }
 
@@ -451,6 +507,27 @@ impl GlobalCertificate {
                 );
             }
         }
+        if let Some(mode) = params.pq_mode.as_deref() {
+            match mode {
+                // The provider's default group order is already PQ-first
+                // (aws-lc-rs + prefer-post-quantum).
+                "prefer" => {},
+                "off" | "require" => {
+                    return Err(Error::Invalid {
+                        category: "new_tls_settings".into(),
+                        message: format!("server {name}: shared rustls listener cannot enforce pq_mode={mode}; use prefer or the OpenSSL backend"),
+                    });
+                },
+                other => {
+                    return Err(Error::Invalid {
+                        category: "new_tls_settings".to_string(),
+                        message: format!(
+                            "server {name}: invalid pq_mode '{other}'; expected prefer, require or off"
+                        ),
+                    });
+                },
+            }
+        }
         if let Some(ca_pem) = params
             .client_ca_pem
             .as_deref()
@@ -524,6 +601,106 @@ impl pingora::listeners::TlsAccept for GlobalCertificate {
             certificate.apply(ssl);
         }
     }
+
+    async fn handshake_complete_callback(
+        &self,
+        ssl: &SslRef,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        let group = negotiated_group(ssl)?;
+        let pq = group.contains("MLKEM");
+        Some(Arc::new(pingap_core::TlsKxInfo {
+            pq,
+            group,
+            source: "negotiated",
+        }))
+    }
+}
+
+/// Publish only after the accepting listener resolves the handshake to a site.
+#[cfg(feature = "openssl")]
+pub fn record_site_tls_posture(site_id: &str, ssl: &SslRef) {
+    if let Some(group) = negotiated_group(ssl) {
+        pingap_core::record_tls_posture(site_id, pingap_core::TlsPostureSample {
+            tls_version: Some(ssl.version_str().to_owned()),
+            pq: Some(group.contains("MLKEM")),
+            kx_group: Some(group),
+        });
+    }
+}
+
+/// The TLS 1.3 key-exchange group OpenSSL negotiated for this connection.
+///
+/// `SSL_get_negotiated_group` is a 3.0+ API; a runtime without it cannot
+/// resolve the symbol, which matches the project's OpenSSL 3.x floor.
+#[cfg(feature = "openssl")]
+pub fn negotiated_group(ssl: &SslRef) -> Option<String> {
+    use foreign_types::ForeignTypeRef;
+    use pingora::tls::ssl_sys::{OBJ_nid2sn, SSL};
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int};
+    use std::sync::OnceLock;
+
+    type GroupName = unsafe extern "C" fn(*const SSL) -> *const c_char;
+    type NegotiatedGroup = unsafe extern "C" fn(*const SSL) -> c_int;
+
+    static GROUP_NAME: OnceLock<Option<GroupName>> = OnceLock::new();
+    static NEGOTIATED: OnceLock<Option<NegotiatedGroup>> = OnceLock::new();
+
+    fn symbol(name: &str) -> Option<*mut libc::c_void> {
+        let name = CString::new(name).ok()?;
+        // SAFETY: dlsym only looks the symbol up; RTLD_DEFAULT is the
+        // process-wide handle.
+        let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        (!ptr.is_null()).then_some(ptr)
+    }
+
+    // OpenSSL 3.2+ has `SSL_get0_group_name` (the name directly); 3.0/3.1
+    // only have `SSL_get_negotiated_group` (a NID). Resolve both at runtime:
+    // linking either unconditionally breaks a build against an older libssl,
+    // and a runtime without them simply reports no group.
+    let group_name = GROUP_NAME.get_or_init(|| {
+        let ptr = symbol("SSL_get0_group_name")?;
+        // SAFETY: the symbol is the documented OpenSSL function.
+        Some(unsafe {
+            std::mem::transmute::<*mut libc::c_void, GroupName>(ptr)
+        })
+    });
+    if let Some(get_name) = *group_name {
+        // SAFETY: `ssl` is live for the callback; the returned pointer is a
+        // static string owned by OpenSSL.
+        let name = unsafe { get_name(ssl.as_ptr()) };
+        if name.is_null() {
+            return None;
+        }
+        return Some(
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+
+    let negotiated = NEGOTIATED.get_or_init(|| {
+        let ptr = symbol("SSL_get_negotiated_group")?;
+        // SAFETY: the symbol is the documented OpenSSL function.
+        Some(unsafe {
+            std::mem::transmute::<*mut libc::c_void, NegotiatedGroup>(ptr)
+        })
+    });
+    let get = (*negotiated)?;
+    // SAFETY: `ssl` is live for the callback.
+    let nid = unsafe { get(ssl.as_ptr()) };
+    if nid <= 0 {
+        return None;
+    }
+    let name = unsafe { OBJ_nid2sn(nid) };
+    if name.is_null() {
+        return None;
+    }
+    Some(
+        unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 #[cfg(feature = "tls-rustls")]
@@ -544,6 +721,25 @@ mod tests {
     use super::*;
     use pingap_config::CertificateConf;
     use pretty_assertions::assert_eq;
+
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn pq_groups_follow_the_policy() {
+        assert_eq!(pq_groups("off").unwrap(), Some("X25519:P-256:P-384"));
+        assert!(pq_groups("bogus").is_err());
+        if crate::pq_supported() {
+            assert_eq!(
+                pq_groups("prefer").unwrap(),
+                Some("X25519MLKEM768:X25519:P-256:P-384")
+            );
+            assert_eq!(pq_groups("require").unwrap(), Some("X25519MLKEM768"));
+        } else {
+            // Prefer degrades to the backend default; require is refused
+            // instead of silently handing out a classical handshake.
+            assert_eq!(pq_groups("prefer").unwrap(), None);
+            assert!(pq_groups("require").is_err());
+        }
+    }
 
     /// Issue #132: a hostname that reaches the edge without a certificate used
     /// to log at `DEBUG` only, so the operator saw a failing handshake and

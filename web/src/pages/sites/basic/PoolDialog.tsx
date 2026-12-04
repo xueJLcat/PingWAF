@@ -145,6 +145,7 @@ export function PoolDialog({
           lb_algorithm: lbAlgorithm,
           sni: sni ?? '',
           verify_cert: sni ? verifyCertPayload(form.verifyCert) : null,
+          pq_mode: form.pqMode,
           address_family: form.addressFamily,
           tunnel_id: form.tunnelId,
           ...healthCheck,
@@ -159,6 +160,7 @@ export function PoolDialog({
         lb_algorithm: lbAlgorithm,
         sni,
         verify_cert: sni ? verifyCertPayload(form.verifyCert) : null,
+        pq_mode: form.pqMode,
         address_family: form.addressFamily,
         tunnel_id: form.tunnelId || null,
         ...healthCheck,
@@ -276,6 +278,22 @@ export function PoolDialog({
               ...f,
               verifyCert: e.target.value as VerifyCertMode,
             }))
+          }
+        />
+        {/* TLS 1.3 group order for the origin: inherit the deployment
+            setting, or pin PQ/classical for this pool. */}
+        <Select
+          label={t('pages.basic.pqMode')}
+          value={form.pqMode}
+          hint={t('pages.basic.pqModeHint')}
+          options={[
+            { value: 'inherit', label: t('pages.basic.pqInherit') },
+            { value: 'prefer', label: t('pages.basic.pqPrefer') },
+            { value: 'require', label: t('pages.basic.pqRequire') },
+            { value: 'off', label: t('pages.basic.pqOff') },
+          ]}
+          onChange={(e) =>
+            setForm((f) => ({ ...f, pqMode: e.target.value }))
           }
         />
         {/* Which address family the agent resolves origin names to — pins

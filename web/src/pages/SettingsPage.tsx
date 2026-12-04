@@ -129,6 +129,7 @@ const SETTINGS_NAV = [
   { id: 'api-protection', labelKey: 'pages.settings.apiProtection' },
   { id: 'cache', labelKey: 'pages.settings.cache' },
   { id: 'origin-tls', labelKey: 'pages.settings.originTls' },
+  { id: 'tls-pq', labelKey: 'pages.settings.tlsPq' },
   { id: 'server-header', labelKey: 'pages.settings.serverHeader' },
   { id: 'ai-assistant', labelKey: 'pages.settings.aiAssistant' },
   { id: 'mcp', labelKey: 'pages.settings.mcp' },
@@ -204,6 +205,9 @@ export function SettingsPage() {
           </section>
           <section id="origin-tls" className="scroll-mt-6">
             {isAdmin && <OriginTlsCard canWrite={canWrite} />}
+          </section>
+          <section id="tls-pq" className="scroll-mt-6">
+            {isAdmin && <TlsPqCard canWrite={canWrite} />}
           </section>
           <section id="server-header" className="scroll-mt-6">
             {isAdmin && <ServerHeaderCard canWrite={canWrite} />}
@@ -2239,6 +2243,93 @@ function OriginTlsCard({ canWrite }: { canWrite: boolean }) {
               {t('pages.settings.originScopeHint')}
             </p>
           </>
+        )}
+      </CardBody>
+    </Card>
+  )
+}
+
+/* ── Post-quantum TLS defaults (downstream / upstream) ── */
+
+function TlsPqCard({ canWrite }: { canWrite: boolean }) {
+  const { t } = useTranslation()
+  const toast = useToast()
+  const queryClient = useQueryClient()
+  const settings = useQuery({
+    queryKey: settingsKeys.tls(),
+    queryFn: () => settingsApi.getTls(),
+  })
+  const [downstream, setDownstream] = useState<string | null>(null)
+  const [upstream, setUpstream] = useState<string | null>(null)
+  const changes = {
+    ...(downstream !== null && downstream !== settings.data?.downstream_pq_mode ? { downstream_pq_mode: downstream } : {}),
+    ...(upstream !== null && upstream !== settings.data?.upstream_pq_mode ? { upstream_pq_mode: upstream } : {}),
+  }
+  const dirty = Object.keys(changes).length > 0
+  useRegisterUnsaved(dirty)
+  const save = useMutation({
+    mutationFn: () => settingsApi.saveTls(changes),
+    onSuccess: (row) => {
+      queryClient.setQueryData(settingsKeys.tls(), row)
+      setDownstream(null)
+      setUpstream(null)
+      toast.success(t('pages.settings.tlsPqSaved'))
+    },
+    onError: (error) => toast.error(errorMessage(error)),
+  })
+  const modes = [
+    { value: 'prefer', label: t('pages.settings.pqPrefer') },
+    { value: 'require', label: t('pages.settings.pqRequire') },
+    { value: 'off', label: t('pages.settings.pqOff') },
+  ]
+  return (
+    <Card>
+      <CardHeader
+        title={t('pages.settings.tlsPq')}
+        description={t('pages.settings.tlsPqDescription')}
+        action={
+          canWrite && (
+            <Button
+              variant="primary"
+              size="sm"
+              loading={save.isPending}
+              disabled={!dirty}
+              onClick={() => save.mutate()}
+            >
+              {t('common.save')}
+            </Button>
+          )
+        }
+      />
+      <CardBody className="flex flex-col gap-4">
+        {settings.isError && !settings.data ? (
+          <ErrorState
+            variant="inline"
+            error={settings.error}
+            onRetry={() => settings.refetch()}
+            retrying={settings.isFetching}
+          />
+        ) : !settings.data ? (
+          <SkeletonRows rows={2} columns={1} />
+        ) : (
+          <div className="grid max-w-2xl grid-cols-1 gap-4 sm:grid-cols-2">
+            <Select
+              label={t('pages.settings.pqDownstream')}
+              value={downstream ?? settings.data.downstream_pq_mode}
+              options={modes}
+              disabled={!canWrite || save.isPending}
+              hint={t('pages.settings.pqDownstreamHint')}
+              onChange={(e) => setDownstream(e.target.value === settings.data?.downstream_pq_mode ? null : e.target.value)}
+            />
+            <Select
+              label={t('pages.settings.pqUpstream')}
+              value={upstream ?? settings.data.upstream_pq_mode}
+              options={modes}
+              disabled={!canWrite || save.isPending}
+              hint={t('pages.settings.pqUpstreamHint')}
+              onChange={(e) => setUpstream(e.target.value === settings.data?.upstream_pq_mode ? null : e.target.value)}
+            />
+          </div>
         )}
       </CardBody>
     </Card>

@@ -1295,6 +1295,7 @@ mod tests {
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
                 ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
                 server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),
@@ -1369,6 +1370,7 @@ purge_ip_list = ["127.0.0.1"]
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
                 ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
                 server_header: None,
                 sites: vec![proto::Site {
                     id: "site-1".to_string(),

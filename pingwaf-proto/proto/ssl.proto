@@ -1,0 +1,55 @@
+syntax = "proto3";
+package pingwaf;
+
+message SslConfig {
+  string cert_pem = 1;
+  string key_pem = 2;
+  bool acme_enabled = 3;
+  string acme_email = 4;
+  AcmeChallengeType acme_challenge_type = 5;
+  string acme_dns_provider = 6;
+  map<string, string> acme_dns_config = 7;
+  string min_tls_version = 8;
+  bool hsts_enabled = 9;
+  uint32 hsts_max_age = 10;
+  bool always_use_https = 11;
+  // Whether the site serves HTTPS at all.
+  bool enabled = 12;
+  string max_tls_version = 13;
+  // When set, the edge issues certificates on the fly instead of using
+  // `cert_pem`/`key_pem`.
+  bool self_signed = 14;
+  bool mtls_enabled = 15;
+  string mtls_client_ca = 16;
+  // Id of the `site_certificates` row this posture selects, when any.
+  string certificate_id = 17;
+  // SHA-256 fingerprints (lowercase hex) of revoked client certificates; the
+  // data plane rejects a handshake identity found here.
+  repeated string mtls_revoked_fingerprints = 18;
+  // Organization every client certificate must carry, so a certificate issued
+  // for another site cannot be replayed here. Empty skips the check.
+  string mtls_organization = 19;
+  // Whether a client certificate is required at all; defaults to
+  // `mtls_enabled` when unset for backward compatibility.
+  bool mtls_require_client_cert = 20;
+  // Downstream protocol switches. Unset means "enabled", so an agent that
+  // predates these fields keeps serving both protocols.
+  optional bool http1_enabled = 21;
+  optional bool http2_enabled = 22;
+  // Agent allowed to issue this certificate (the site_certificates row's
+  // acme_issuer_agent_id). Empty keeps the agent-level acme_issuer scope.
+  string acme_issuer_agent_id = 23;
+  // Legacy tag 24 has two deployed types. The transport also writes the
+  // peer-compatible value there and accepts both historic representations.
+  reserved 24;
+  // The PEM serves handshakes while the selected ACME order is pending.
+  bool acme_fallback = 125;
+  // Post-quantum key-exchange policy for downstream TLS: `prefer` (default),
+  // `require` or `off`. Empty keeps the backend's default (prefer).
+  string pq_mode = 124;
+}
+
+enum AcmeChallengeType {
+  ACME_HTTP_01 = 0;
+  ACME_DNS_01 = 1;
+}

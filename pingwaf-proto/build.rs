@@ -6,6 +6,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Rerun if proto files change
     println!("cargo:rerun-if-changed=proto/control_plane.proto");
+    println!("cargo:rerun-if-changed=proto/ssl.proto");
 
     // Check if protoc is available (via PROTOC env var or PATH)
     let protoc_bin =
@@ -66,9 +67,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // has to be a `PathBuf` to match `includes` rather than a `&str` literal.
     let protos = vec![proto_dir.join("control_plane.proto")];
 
+    // Keep the generated fields independent of the adapter for legacy tag 24.
+    let ssl_out = out_dir.join("ssl");
+    std::fs::create_dir_all(&ssl_out)?;
+    tonic_prost_build::configure()
+        .out_dir(ssl_out)
+        .btree_map(".pingwaf.SslConfig.acme_dns_config")
+        .compile_protos(&[proto_dir.join("ssl.proto")], &includes)?;
+
     tonic_prost_build::configure()
         .btree_map(".pingwaf.SiteCacheSettings.type_max_file_size_mb")
-        .btree_map(".pingwaf.SslConfig.acme_dns_config")
+        .extern_path(".pingwaf.SslConfig", "crate::WireSslConfig")
+        .extern_path(".pingwaf.AcmeChallengeType", "crate::ssl_fields::AcmeChallengeType")
         .build_server(true)
         .build_client(true)
         .compile_protos(&protos, &includes)?;

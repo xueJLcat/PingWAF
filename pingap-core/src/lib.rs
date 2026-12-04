@@ -42,6 +42,7 @@ mod http_response;
 mod notification;
 mod plugin;
 mod service;
+mod tls_posture;
 mod ttl_lru_limit;
 mod util;
 
@@ -54,6 +55,7 @@ pub use pingora_limits::rate::Rate;
 pub use plugin::*;
 pub use service::*;
 pub use tinyufo::TinyUfo;
+pub use tls_posture::*;
 pub use ttl_lru_limit::*;
 pub use util::*;
 

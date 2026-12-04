@@ -104,6 +104,7 @@ export function countByStatus(agents: Agent[]): Record<string, number> {
 
 export const agentKeys = {
   all: ['agents'] as const,
+  deliveryCandidates: (siteId: string) => [...agentKeys.all, 'delivery-candidates', siteId] as const,
   list: (query?: AgentListQuery) => [...agentKeys.all, 'list', query ?? {}] as const,
   detail: (id: string) => [...agentKeys.all, 'detail', id] as const,
   samples: (id: string, query?: AgentSamplesQuery) =>

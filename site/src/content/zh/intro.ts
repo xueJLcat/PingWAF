@@ -21,6 +21,7 @@ const intro = {
     pills: [
       { icon: "shield-check", text: "SQLi · XSS · RCE · 路径穿越" },
       { icon: "refresh", text: "规则秒级下发" },
+      { icon: "lock", text: "后量子 TLS（X25519MLKEM768）" },
     ],
     visual: {
       alt: "PingWAF 控制台动画：实时请求量、被拦截的攻击、Agent 健康度、缓存命中率与流量曲线",
@@ -163,6 +164,7 @@ const intro = {
           "ACME HTTP-01 与 DNS-01 自动续期",
           "心跳上报各站点证书状态",
           "mTLS 签发与即时吊销",
+          "后量子密钥交换（X25519MLKEM768）",
         ],
         link: { label: "TLS 与证书", path: "/features/#tls" },
       },

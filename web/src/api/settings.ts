@@ -6,7 +6,9 @@ import type {
   GlobalCacheSettings,
   LogRetentionSettings,
   OriginSettings,
+  TlsSettings,
   UpdateGlobalCacheSettingsRequest,
+  UpdateTlsSettingsRequest,
   UpdateLogRetentionRequest,
   UpdateOriginSettingsRequest,
   ServerHeaderSettings,
@@ -77,6 +79,16 @@ export const settingsApi = {
   saveOrigin: (payload: UpdateOriginSettingsRequest) =>
     apiClient.put<OriginSettings>('/settings/origin', payload),
 
+  /**
+   * Deployment-wide TLS defaults — `/api/v1/settings/tls` (administrators
+   * only). The downstream mode is the default for a new site; the upstream
+   * mode is followed by origin pools whose `pq_mode` is `inherit`.
+   */
+  getTls: () => apiClient.get<TlsSettings>('/settings/tls'),
+
+  saveTls: (payload: UpdateTlsSettingsRequest) =>
+    apiClient.put<TlsSettings>('/settings/tls', payload),
+
   /** Deployment-wide response Server header policy. */
   getServerHeader: () => apiClient.get<ServerHeaderSettings>('/settings/server-header'),
   saveServerHeader: (payload: UpdateServerHeaderSettingsRequest) =>
@@ -117,6 +129,7 @@ export const settingsKeys = {
   logRetention: () => [...settingsKeys.all, 'log-retention'] as const,
   cache: () => [...settingsKeys.all, 'cache'] as const,
   origin: () => [...settingsKeys.all, 'origin'] as const,
+  tls: () => [...settingsKeys.all, 'tls'] as const,
   serverHeader: () => [...settingsKeys.all, 'server-header'] as const,
 }
 

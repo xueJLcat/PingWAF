@@ -94,6 +94,8 @@ export interface PoolFormState {
   httpsOrigin: boolean
   sni: string
   verifyCert: VerifyCertMode
+  /** Upstream PQ policy: inherit, prefer, require or off. */
+  pqMode: string
   addressFamily: AddressFamilyOption
   /** Tunnel connector bound to this pool; '' = direct origins. */
   tunnelId: string
@@ -113,6 +115,7 @@ export const emptyPoolForm = (): PoolFormState => ({
   httpsOrigin: false,
   sni: '',
   verifyCert: 'inherit',
+  pqMode: 'inherit',
   addressFamily: 'auto',
   tunnelId: '',
   healthCheckEnabled: false,
@@ -132,6 +135,7 @@ export function poolFormFromPool(pool: UpstreamPool): PoolFormState {
     httpsOrigin: Boolean(pool.sni),
     sni: pool.sni ?? '',
     verifyCert: verifyCertMode(pool.verify_cert),
+    pqMode: pool.pq_mode ?? 'inherit',
     addressFamily: addressFamilyValue(pool.address_family),
     tunnelId: pool.tunnel_id ?? '',
     healthCheckEnabled: pool.health_check_enabled,

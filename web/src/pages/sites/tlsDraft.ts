@@ -1,6 +1,6 @@
 import type { SslSettings, UpdateSslSettingsRequest } from '@/api/types'
 
-export const tlsFields = ['min_tls_version', 'max_tls_version', 'hsts_enabled', 'hsts_max_age', 'always_use_https'] as const
+export const tlsFields = ['min_tls_version', 'max_tls_version', 'pq_mode', 'hsts_enabled', 'hsts_max_age', 'always_use_https'] as const
 export const protocolFields = ['http1_enabled', 'http2_enabled'] as const
 type TlsKey = typeof tlsFields[number] | typeof protocolFields[number]
 export type TlsDraft = Pick<SslSettings, TlsKey>

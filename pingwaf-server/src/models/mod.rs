@@ -54,6 +54,7 @@ pub mod site_basic_auth;
 pub mod site_oidc;
 pub mod site_visitors;
 pub mod sites;
+pub mod tls_settings;
 pub mod tunnels;
 pub mod users;
 pub mod visitor_auth_states;
@@ -108,9 +109,10 @@ pub use security_events::{
 };
 pub use site_visitors::site_visitors as site_visitor;
 pub use sites::{
-    acme_challenge, route_match_type, site_routes, site_ssl, site_status,
-    site_upstream_pools, site_upstreams, sites as site, tls_version,
-    trusted_header, ResponseReplaceConfig, ResponseReplaceRule,
+    acme_challenge, pq_mode, route_match_type, site_routes, site_ssl,
+    site_status, site_upstream_pools, site_upstreams, sites as site,
+    tls_version, trusted_header, upstream_pq_mode, ResponseReplaceConfig,
+    ResponseReplaceRule,
 };
 pub use tunnels::{
     tunnel_connectors as tunnel_connector, tunnel_sessions as tunnel_session,

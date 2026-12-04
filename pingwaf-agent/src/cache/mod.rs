@@ -139,6 +139,10 @@ pub struct CachedRules {
     /// rather than switching every HTTPS origin to strict validation.
     #[serde(default)]
     pub origin_verify_cert: Option<bool>,
+    /// Deployment-wide upstream PQ policy (`prefer`/`require`/`off`) that
+    /// `inherit` pools follow. Empty when the server never sent it.
+    #[serde(default)]
+    pub upstream_pq_mode: String,
     /// Deployment-wide response Server header policy; None writes pingwaf.
     #[serde(default)]
     pub server_header: Option<ServerHeaderPolicy>,
@@ -181,6 +185,7 @@ impl Default for CachedRules {
             global_fail_open: None,
             global_cache: None,
             origin_verify_cert: None,
+            upstream_pq_mode: String::new(),
             server_header: None,
             tunnels: Arc::new(Vec::new()),
             tunnel_settings: None,
@@ -1361,6 +1366,10 @@ pub struct SslConfig {
     /// predates the flag, when turning mTLS on always required one.
     #[serde(default)]
     pub mtls_require_client_cert: Option<bool>,
+    /// Downstream post-quantum policy: `prefer`, `require` or `off`. Empty
+    /// (a cache written before the field) is treated as `prefer`.
+    #[serde(default)]
+    pub pq_mode: String,
     /// Downstream protocol switches. `None` (a cache written by an older
     /// control plane) means both protocols stay on.
     #[serde(default)]
@@ -1418,6 +1427,10 @@ pub struct UpstreamConfig {
     /// direct (the edge dials the address itself).
     #[serde(default)]
     pub tunnel_id: String,
+    /// Upstream post-quantum policy: `inherit` (default), `prefer`,
+    /// `require` or `off`. Empty on caches written before the field.
+    #[serde(default)]
+    pub pq_mode: String,
     #[serde(default)]
     pub is_default: bool,
 }
@@ -2206,6 +2219,7 @@ impl RuleCache {
             if let Some(verify_cert) = origin_verify_cert {
                 updated.origin_verify_cert = Some(verify_cert);
             }
+            updated.upstream_pq_mode = config.upstream_pq_mode.clone();
             if let Some(ls) = &log_settings {
                 updated.log_settings = Some(Arc::clone(ls));
             }
@@ -3393,7 +3407,7 @@ impl RuleCache {
                 .iter()
                 .map(Self::convert_error_page)
                 .collect(),
-            ssl_config: bundle.ssl.as_ref().map(Self::convert_ssl_config),
+            ssl_config: bundle.ssl.as_deref().map(Self::convert_ssl_config),
             upstreams: bundle
                 .upstreams
                 .iter()
@@ -3850,6 +3864,7 @@ impl RuleCache {
             always_use_https: s.always_use_https,
             enabled: s.enabled,
             max_tls_version: s.max_tls_version.clone(),
+            pq_mode: s.pq_mode.clone(),
             self_signed: s.self_signed,
             mtls_enabled: s.mtls_enabled,
             mtls_client_ca: s.mtls_client_ca.clone(),
@@ -3869,6 +3884,7 @@ impl RuleCache {
     fn convert_upstream_config(u: &proto::UpstreamConfig) -> UpstreamConfig {
         UpstreamConfig {
             name: u.name.clone(),
+            pq_mode: u.pq_mode.clone(),
             peers: u
                 .peers
                 .iter()
@@ -4158,6 +4174,7 @@ mod tests {
     fn cached_rules_clone_shares_the_heavy_fields() {
         let rules = CachedRules {
             server_header: None,
+            upstream_pq_mode: String::new(),
             tunnels: Arc::new(Vec::new()),
             tunnel_settings: None,
             sites: HashMap::new(),
@@ -5041,6 +5058,7 @@ mod tests {
     fn new_format_roundtrips() {
         let cached = CachedRules {
             server_header: None,
+            upstream_pq_mode: String::new(),
             tunnels: Arc::new(Vec::new()),
             tunnel_settings: None,
             sites: [(
@@ -5081,6 +5099,7 @@ mod tests {
                         algo: "hash:header:x-user".to_string(),
                         sni: "origin.example.com".to_string(),
                         verify_cert: Some(false),
+                        pq_mode: String::new(),
                         address_family: "auto".to_string(),
                         is_default: true,
                     }],
@@ -5261,6 +5280,7 @@ mod tests {
         let store = |global_space_mb: Option<u32>, quota_mb: u32| {
             cache.inner.store(Arc::new(CachedRules {
                 server_header: None,
+                upstream_pq_mode: String::new(),
                 tunnels: Arc::new(Vec::new()),
                 tunnel_settings: None,
                 sites: [(DOMAIN.into(), site(quota_mb))].into_iter().collect(),
@@ -5366,7 +5386,7 @@ mod tests {
                     mtls_organization: "acme".to_string(),
                     mtls_require_client_cert: true,
                     ..Default::default()
-                }),
+                }.into()),
                 routes: vec![proto::RouteConfig {
                     ip_ranges: vec!["10.0.0.0/8".to_string()],
                     ..Default::default()
@@ -5409,7 +5429,7 @@ mod tests {
                     mtls_client_ca: "PEM".to_string(),
                     mtls_require_client_cert: false,
                     ..Default::default()
-                }),
+                }.into()),
                 ..Default::default()
             }),
             trust_proxy_headers: false,

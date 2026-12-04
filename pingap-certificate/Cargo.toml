@@ -15,6 +15,8 @@ path = "src/lib.rs"
 
 [dependencies]
 ahash = { workspace = true }
+foreign-types = { version = "0.3.2", optional = true }
+libc = { version = "0.2", optional = true }
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
 pingap-config = { workspace = true }
@@ -35,7 +37,7 @@ x509-parser = { workspace = true }
 [features]
 # TLS backend, mirrored from the workspace root: exactly one must be on.
 default = ["openssl"]
-openssl = ["pingora/openssl"]
+openssl = ["pingora/openssl", "dep:foreign-types", "dep:libc"]
 tls-rustls = ["pingora/rustls", "dep:rustls", "dep:rustls-pki-types"]
 
 [dev-dependencies]

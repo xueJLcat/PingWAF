@@ -378,6 +378,23 @@ async fn merge_row<C: ConnectionTrait>(
             }
         }
     }
+    if matches!(spec.name, "site_ssl" | "site_upstream_pools") && columns.contains_key("pq_mode") {
+        let pool = spec.name == "site_upstream_pools";
+        let mode = match row.get("pq_mode") {
+            None if pool => crate::models::upstream_pq_mode::INHERIT,
+            None => crate::models::pq_mode::PREFER,
+            Some(value) => value.as_str().unwrap_or(""),
+        };
+        if !(if pool { crate::models::upstream_pq_mode::is_valid(mode) } else { crate::models::pq_mode::is_valid(mode) }) {
+            return Err(DbErr::Custom(format!("invalid restored {}.pq_mode", spec.name)));
+        }
+        merged["pq_mode"] = json!(mode);
+    }
+    if spec.name == "tls_settings" && ["downstream_pq_mode", "upstream_pq_mode"].iter().any(|key| {
+        !merged[*key].as_str().is_some_and(crate::models::pq_mode::is_valid)
+    }) {
+        return Err(DbErr::Custom("invalid restored deployment TLS defaults".into()));
+    }
     for (field, info) in columns {
         if merged.get(field).is_none() && schema == 1 {
             if let Some(default) = &info.default {
@@ -976,8 +993,11 @@ async fn check_restore_ingress<C: ConnectionTrait>(
             if matches!(handler, Some(crate::models::site_handler::SiteHandler::Static { .. } | crate::models::site_handler::SiteHandler::Zip { .. })) {
                 static_content.insert(id);
             }
-            let tags: Vec<String> = serde_json::from_value(row["target_tags"].clone())
-                .map_err(|err| DbErr::Custom(format!("invalid restored target tags: {err}")))?;
+            // Before the tag migration the database has no target_tags column.
+            let tags: Vec<String> = row.get("target_tags").cloned()
+                .map(serde_json::from_value).transpose()
+                .map_err(|err| DbErr::Custom(format!("invalid restored target tags: {err}")))?
+                .unwrap_or_default();
             assignments.push((
                 id,
                 owner,
@@ -1302,6 +1322,11 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                     "{spec_name} contains unknown column {unknown}",
                     spec_name = spec.name
                 )));
+            }
+            if matches!(spec.name, "site_ssl" | "site_upstream_pools")
+                && object.keys().any(|field| field.starts_with("last_"))
+            {
+                return Err(DbErr::Custom(format!("{} cannot restore TLS observations", spec.name)));
             }
             if spec.name == "page_integrity_rules" && object.keys().any(|k| k.starts_with("candidate_") || k == "dynamic_review") {
                 return Err(DbErr::Custom("page integrity snapshots cannot supply observations or pending reviews".into()));
@@ -2045,6 +2070,62 @@ mod tests {
                     panic!("expected Skip for {action}/{mode}, got {other:?}")
                 },
             }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a fresh disposable PostgreSQL database"]
+    async fn tls_configuration_and_observations_restore_postgres() {
+        use sea_orm::{Database, TransactionTrait};
+        use sea_orm_migration::MigratorTrait;
+        let db = Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let owner = Uuid::new_v4();
+        let site = Uuid::new_v4();
+        db.execute_unprepared(&format!(
+            "INSERT INTO users(id,email,password_hash,created_at,updated_at) VALUES('{owner}','restore-tls@example.test','unused',now(),now());
+             INSERT INTO sites(id,user_id,name,domain,created_at,updated_at) VALUES('{site}','{owner}','tls','restore.example.test',now(),now());
+             INSERT INTO site_ssl(id,site_id,domain,pq_mode,created_at) VALUES(gen_random_uuid(),'{site}','restore.example.test','off',now());
+             INSERT INTO site_upstream_pools(id,site_id,name,pq_mode,created_at) VALUES(gen_random_uuid(),'{site}','origin','require',now());
+             UPDATE tls_settings SET downstream_pq_mode='require', upstream_pq_mode='off' WHERE id=1;"
+        )).await.unwrap();
+        let scope = VersionScope::Deployment;
+        let snapshot = crate::config_catalog::capture(&db, scope, true).await.unwrap();
+        assert_eq!(snapshot["tables"]["tls_settings"][0]["upstream_pq_mode"], "off");
+        let before = prepare_restore(&db, scope, &snapshot, Default::default()).await.unwrap();
+        db.execute_unprepared("UPDATE site_ssl SET last_tls_version='TLSv1.3',last_pq=true,last_posture_at=now();
+            UPDATE site_upstream_pools SET last_kx_group='X25519',last_pq=false,last_probed_at=now();").await.unwrap();
+        assert_eq!(snapshot, crate::config_catalog::capture(&db, scope, true).await.unwrap());
+        let after = prepare_restore(&db, scope, &snapshot, Default::default()).await.unwrap();
+        assert_eq!(before.state_digest, after.state_digest);
+        let mut forged = snapshot.clone();
+        forged["tables"]["site_ssl"][0]["last_pq"] = json!(true);
+        assert!(prepare_restore(&db, scope, &forged, Default::default()).await.is_err());
+
+        let mut legacy = snapshot.clone();
+        legacy["schema"] = json!(6);
+        let tables = legacy["tables"].as_object_mut().unwrap();
+        tables.remove("tls_settings");
+        for table in ["site_ssl", "site_upstream_pools"] {
+            tables[table][0].as_object_mut().unwrap().remove("pq_mode");
+        }
+        let tx = db.begin().await.unwrap();
+        let plan = prepare_restore(&tx, scope, &legacy, Default::default()).await.unwrap();
+        apply_restore(&tx, plan).await.unwrap();
+        tx.commit().await.unwrap();
+        let restored = crate::config_catalog::capture(&db, scope, true).await.unwrap();
+        assert_eq!(restored["tables"]["site_ssl"][0]["pq_mode"], "prefer");
+        assert_eq!(restored["tables"]["site_upstream_pools"][0]["pq_mode"], "inherit");
+        assert_eq!(restored["tables"]["tls_settings"], snapshot["tables"]["tls_settings"]);
+
+        db.execute_unprepared("UPDATE tls_settings SET downstream_pq_mode='off', upstream_pq_mode='prefer';").await.unwrap();
+        let tx = db.begin().await.unwrap();
+        let plan = prepare_restore(&tx, scope, &snapshot, Default::default()).await.unwrap();
+        apply_restore(&tx, plan).await.unwrap();
+        tx.commit().await.unwrap();
+        let restored = crate::config_catalog::capture(&db, scope, true).await.unwrap();
+        for t in ["tls_settings", "site_ssl", "site_upstream_pools"] {
+            assert_eq!(restored["tables"][t], snapshot["tables"][t]);
         }
     }
 

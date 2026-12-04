@@ -1819,6 +1819,33 @@ Block or allow traffic by country and ASN:
 
 A "Requests by country" chart (last 24 hours) sits next to the policy editor.
 
+### Post-quantum TLS
+
+PingWAF can negotiate the hybrid post-quantum key exchange
+**`X25519MLKEM768`** on TLS 1.3 while keeping the classical groups as a
+fallback:
+
+| Mode | Downstream / upstream behaviour |
+|------|---------------------------------|
+| **Prefer** (default) | Offers `X25519MLKEM768` first, then `X25519`/`P-256`; a client or origin without PQ support still connects. |
+| **Require** | Accepts only the hybrid group (TLS 1.3). Non-PQ peers fail the handshake. |
+| **Off** | Classical groups only. |
+
+The downstream mode is set on the site's **SSL** page; each origin pool has
+its own policy on the pool dialog (`Inherit` follows the deployment default).
+OpenSSL needs **3.5+** (the container image ships it); on an older runtime
+`prefer` falls back to classical and `require` is refused. The rustls build
+uses the **aws-lc-rs** provider with `prefer-post-quantum`.
+
+The site's **SSL** page shows a **TLS posture** card: protocol, the
+negotiated key-exchange group (or the configured preference before the first
+handshake sample arrives), the PQ state, the served certificate's key and
+signature algorithm, and the TLS backend. The agent probes each origin pool's
+TLS handshake every few minutes and reports the negotiated group, so the
+upstream row answers whether the origin supports PQ (unknown until the first
+probe completes). The backend row describes the edge that serves the site,
+reported by the agent rather than assumed from the control plane.
+
 ### Global IP Groups
 
 **IP Groups** (in the sidebar) manages named collections of IP ranges, either **global** (applied to all sites) or **per-site** (assigned to selected sites). Each group has an action: `block` or `allow`.
@@ -1979,6 +2006,8 @@ sites, preview and restore an encrypted deployment backup.
 ### Encrypted configuration backups
 
 Site and deployment backups include approved page integrity baselines starting with snapshot schema 6. After recovering a site, check its protected paths, approved version and effective node assignment. Older backups preserve existing rules on surviving sites. To recover a site removed by a restore, use the pre-restore backup created by a schema-6 server.
+
+Starting with snapshot schema 7, global and deployment backups also include the deployment-wide TLS key-exchange defaults. Older backups leave those global settings in place. When a legacy site or pool has no recorded key-exchange mode, the restored site uses `prefer` and the pool uses `inherit`. After recovery, consult the site's SSL page for fresh handshake and origin-probe observations.
 
 The same page also manages complete encrypted backups:
 

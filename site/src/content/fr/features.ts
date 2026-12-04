@@ -131,13 +131,14 @@ const features = {
       id: "tls",
       icon: "lock",
       kicker: "TLS",
-      title: "Des certificats émis et renouvelés en périphérie",
-      lead: "ACME s'exécute sur le plan de données, et le plan de contrôle sait toujours ce que chaque agent détient.",
+      title: "Certificats et TLS post-quantique en périphérie",
+      lead: "ACME s'exécute sur le plan de données, et le plan de contrôle sait toujours ce que chaque agent détient. TLS 1.3 peut privilégier le groupe hybride post-quantique X25519MLKEM768.",
       points: [
         "Émission et renouvellement ACME / Let's Encrypt avec défis HTTP-01 et DNS-01.",
         "DNS-01 via Aliyun, Cloudflare, Tencent Cloud DNSPod, Huawei Cloud ou DNS manuel.",
         "État du certificat par site (valide, bientôt expiré, expiré) remonté par heartbeat et journal ACME consultable.",
         "HSTS et HTTPS forcé en périphérie, mTLS avec certificats clients émis depuis la console et révocation immédiate.",
+        "Échange de clés post-quantique : TLS 1.3 privilégie le groupe hybride X25519MLKEM768, avec repli sur X25519/P-256 ; la politique se règle par site (downstream) et par pool d'origine (upstream).",
       ],
       note: "La vérification du certificat d'origine est un commutateur explicite, global ou par pool.",
       scene: {

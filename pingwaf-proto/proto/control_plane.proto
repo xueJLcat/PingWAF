@@ -1,6 +1,8 @@
 syntax = "proto3";
 package pingwaf;
 
+import public "ssl.proto";
+
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/empty.proto";
 
@@ -224,6 +226,18 @@ message AgentHeartbeat {
   ManagedApplyReport managed_apply = 126;
   TunnelListenerStatus tunnel_listener = 127;
   repeated TunnelSessionReport tunnel_sessions = 128;
+  // Latest downstream TLS posture observed per site (negotiated TLS version
+  // and key-exchange group). Absent on agents that predate the field.
+  repeated TlsPosture tls_posture = 27;
+
+  // Latest upstream TLS probe per origin pool.
+  repeated UpstreamTlsPosture upstream_tls_posture = 28;
+
+  // TLS backend this agent was built with (`openssl` or `rustls`), and
+  // whether it can negotiate the hybrid PQ group. Empty on older agents:
+  // the control plane keeps its own backend facts.
+  string tls_backend = 29;
+  bool pq_available = 30;
 }
 
 enum IngressProtocol {
@@ -305,6 +319,26 @@ message DirectoryImportChunk {
   uint32 total_size = 5;
   bytes data = 6;
   string failure = 7;
+}
+
+/// The TLS posture an origin probe observed for one pool.
+message UpstreamTlsPosture {
+  string pool_id = 1;
+  /// Negotiated key-exchange group, e.g. `X25519MLKEM768`.
+  string kx_group = 2;
+  /// Whether the group is a hybrid post-quantum one.
+  bool pq = 3;
+}
+
+/// The downstream TLS posture the agent last observed for one site.
+message TlsPosture {
+  string site_id = 1;
+  /// Negotiated TLS version, e.g. `TLSv1.3`.
+  string tls_version = 2;
+  /// Negotiated key-exchange group, e.g. `X25519MLKEM768`.
+  string kx_group = 3;
+  /// Whether the group is a hybrid post-quantum one.
+  bool pq = 4;
 }
 
 // Backend health of one upstream, reported per heartbeat.
@@ -1151,53 +1185,6 @@ message CustomErrorPage {
   string scope = 7;
 }
 
-message SslConfig {
-  string cert_pem = 1;
-  string key_pem = 2;
-  bool acme_enabled = 3;
-  string acme_email = 4;
-  AcmeChallengeType acme_challenge_type = 5;
-  string acme_dns_provider = 6;
-  map<string, string> acme_dns_config = 7;
-  string min_tls_version = 8;
-  bool hsts_enabled = 9;
-  uint32 hsts_max_age = 10;
-  bool always_use_https = 11;
-  // Whether the site serves HTTPS at all.
-  bool enabled = 12;
-  string max_tls_version = 13;
-  // When set, the edge issues certificates on the fly instead of using
-  // `cert_pem`/`key_pem`.
-  bool self_signed = 14;
-  bool mtls_enabled = 15;
-  string mtls_client_ca = 16;
-  // Id of the `site_certificates` row this posture selects, when any.
-  string certificate_id = 17;
-  // SHA-256 fingerprints (lowercase hex) of revoked client certificates; the
-  // data plane rejects a handshake identity found here.
-  repeated string mtls_revoked_fingerprints = 18;
-  // Organization every client certificate must carry, so a certificate issued
-  // for another site cannot be replayed here. Empty skips the check.
-  string mtls_organization = 19;
-  // Whether a client certificate is required at all; defaults to
-  // `mtls_enabled` when unset for backward compatibility.
-  bool mtls_require_client_cert = 20;
-  // Downstream protocol switches. Unset means "enabled", so an agent that
-  // predates these fields keeps serving both protocols.
-  optional bool http1_enabled = 21;
-  optional bool http2_enabled = 22;
-  // Agent allowed to issue this certificate (the site_certificates row's
-  // acme_issuer_agent_id). Empty keeps the agent-level acme_issuer scope.
-  string acme_issuer_agent_id = 23;
-  // The PEM serves handshakes while the selected ACME order is pending.
-  bool acme_fallback = 24;
-}
-
-enum AcmeChallengeType {
-  ACME_HTTP_01 = 0;
-  ACME_DNS_01 = 1;
-}
-
 message UpstreamConfig {
   string name = 1;
   repeated UpstreamPeer peers = 2;
@@ -1227,6 +1214,9 @@ message UpstreamConfig {
   // tunnel connector inside the private network instead of by the edge, and
   // the edge reaches it through a loopback bridge.
   string tunnel_id = 14;
+  // Post-quantum key-exchange policy for TLS to the origin: `inherit`
+  // (default, follows the deployment setting), `prefer`, `require` or `off`.
+  string pq_mode = 15;
 }
 
 message UpstreamPeer {
@@ -1299,6 +1289,10 @@ message SiteConfig {
   // by group_key. New agents resolve `RuleBundle.ip_group_keys` against it;
   // legacy bundles carry the ranges per site instead.
   repeated IpGroupSnapshot ip_groups = 5;
+  // Deployment-wide upstream PQ policy (`prefer`, `require` or `off`) that
+  // origin pools with `pq_mode = inherit` follow. Empty on older servers:
+  // the agent keeps the backend default.
+  string upstream_pq_mode = 6;
 }
 
 // mode is default, custom, or hidden; value is used only for custom.
@@ -1396,6 +1390,7 @@ message ManagedSiteConfig {
   // Deployment-wide policy, including snapshots with no default sites.
   ServerHeaderConfig server_header = 3;
   repeated IpGroupSnapshot ip_groups = 4;
+  string upstream_pq_mode = 5;
 }
 
 message PanelListeners {

@@ -269,7 +269,8 @@ pub use loaded_certificate::LoadedCertificate;
 pub use rcgen;
 pub use self_signed::new_self_signed_certificate_validity_service;
 pub use tls_backend::{
-    install_default_crypto_provider, validate_servers_tls_for_backend,
+    install_default_crypto_provider, openssl_version_number, pq_supported,
+    validate_servers_tls_for_backend,
 };
 pub use tls_certificate::TlsCertificate;
 pub use validity_checker::new_certificate_validity_service;

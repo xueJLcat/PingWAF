@@ -11,7 +11,7 @@ use sea_orm::{ConnectionTrait, DbErr, Statement, Value as DbValue};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-pub const SNAPSHOT_SCHEMA: i64 = 6;
+pub const SNAPSHOT_SCHEMA: i64 = 7;
 const LEGACY_KEYS: &[&str] = &["notification_settings", "login_security", "passkey_enabled"];
 const HEADER_KEY: &str = crate::api::server_header_settings::SETTINGS_KEY;
 const DEPLOYMENT_KEYS: &[&str] = &["notification_settings", "login_security", "passkey_enabled", HEADER_KEY];
@@ -209,6 +209,15 @@ pub static SITE_TABLES: &[TableSpec] = &[
 
 pub static GLOBAL_TABLES: &[TableSpec] = &[
     TableSpec {
+        name: "tls_settings",
+        scopes: GD,
+        filter: Filter::Singleton,
+        layer: 1,
+        key: Some("id"),
+        order: "id",
+        secrets: &[],
+    },
+    TableSpec {
         name: "defense_settings",
         scopes: GD,
         filter: Filter::Singleton,
@@ -342,6 +351,9 @@ pub(crate) fn tables_for_schema(scope: VersionScope, schema: i64) -> Vec<&'stati
             *spec = &LEGACY_INSTANCE_SETTINGS;
         }
     }
+    if schema < 7 {
+        tables.retain(|spec| spec.name != "tls_settings");
+    }
     if schema < 6 {
         tables.retain(|spec| !matches!(spec.name, "page_integrity_rules" | "page_integrity_versions"));
     }
@@ -394,6 +406,10 @@ pub(crate) async fn query_rows<C: ConnectionTrait>(
                 THEN to_jsonb(t) - 'additional_ingresses'
             ELSE to_jsonb(t)
         END"#
+    } else if spec.name == "site_ssl" {
+        "to_jsonb(t) - ARRAY['last_tls_version','last_kx_group','last_pq','last_posture_at','last_tls_backend','last_pq_available']"
+    } else if spec.name == "site_upstream_pools" {
+        "to_jsonb(t) - ARRAY['last_kx_group','last_pq','last_probed_at']"
     } else if spec.name == "page_integrity_rules" {
         // Captures and pending operator reviews are transient. Avoid loading
         // the candidate body when constructing a configuration snapshot.
@@ -614,15 +630,16 @@ mod tests {
         // static-asset access-log filter rides inside every rule bundle.
         // tunnel_settings joins the global singletons for the same reason:
         // the limits ride inside every bundle.
-        assert_eq!(GLOBAL_TABLES.len(), 6);
+        assert_eq!(GLOBAL_TABLES.len(), 7);
         assert_eq!(DEPLOYMENT_ONLY_TABLES.len(), 12);
         assert_eq!(tables_for_schema(VersionScope::Deployment, 5).len(), 44);
-        assert_eq!(tables_for(VersionScope::Deployment).len(), 46);
+        assert_eq!(tables_for_schema(VersionScope::Deployment, 6).len(), 46);
+        assert_eq!(tables_for(VersionScope::Deployment).len(), 47);
         let names: BTreeSet<_> = tables_for(VersionScope::Deployment)
             .into_iter()
             .map(|table| table.name)
             .collect();
-        assert_eq!(names.len(), 46, "table names must be unique");
+        assert_eq!(names.len(), 47, "table names must be unique");
     }
 
     #[test]

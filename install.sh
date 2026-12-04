@@ -1886,6 +1886,7 @@ EOF
             warn "The agent service is active but did not register within 60s."
             warn "Check the control-plane URL, API key and CA:"
             warn "  journalctl -u ${SERVICE_NAME} -e"
+            warn "A refused connection means nothing listens on that address: if the control plane runs on another host, publish its gRPC port (--listen-public for the installer, PINGWAF_GRPC_BIND=0.0.0.0 for compose) and allow this node through the firewall."
             return 1
         fi
         return

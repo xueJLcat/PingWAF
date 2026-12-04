@@ -8,6 +8,12 @@ PingWAF entries are listed first. The `pingap` history below the divider is
 inherited from the upstream proxy that provides PingWAF's data plane; it is kept
 verbatim for reference and attribution, and is not maintained here.
 
+## Local changes based on PingWAF 0.33.22
+
+- Restore older site snapshots on databases that predate targeting labels. Port conflict validation now returns its specific API error when the historical schema has no label column.
+- Include the global TLS key-exchange policies in configuration backups and exclude transient handshake and probe reports.
+- Verify the proxy's ordinary 1 MiB upload separately in browser acceptance, including a comparison of the full body digest.
+
 ## Local changes based on PingWAF 0.33.15
 
 - Add a static-site inventory, private file editing and preview, atomic version publication, registered-directory import, and per-node publication and withdrawal receipts. Managed sites can retain their existing identity when converting from a node directory.
@@ -53,6 +59,69 @@ verbatim for reference and attribution, and is not maintained here.
 - Give site types their own aligned table column and show the same labels beneath the site name on mobile. Page protection is accessible through the sidebar and site settings.
 
 ## [Unreleased]
+
+### Fixed
+
+- **TLS posture samples are recorded even when the WAF blocks the request.**
+  The sample used to be keyed by the matched location, which is empty when the
+  WAF answers before a route is selected; it is now recorded in the handshake
+  callback, keyed by the SNI, and the heartbeat resolves the domain to the
+  site. A blocked request therefore still contributes its negotiated group to
+  the posture card.
+
+## [PingWAF 0.33.22] — 2026-12-04
+
+### Fixed
+
+### Fixed
+
+- **The negotiated TLS key-exchange group is read on OpenSSL 3.2+ again.** The
+  runtime resolver only looked for `SSL_get_negotiated_group`, which the 3.5
+  runtime no longer exports; it now tries `SSL_get0_group_name` first and falls
+  back to `SSL_get_negotiated_group` + `OBJ_nid2sn` for 3.0/3.1. Without this
+  the TLS posture card and the origin probe showed the configured preference
+  instead of the negotiated group on 0.33.21.
+
+- **An agent that cannot reach the control plane now says why, from the node
+  alone.** The reconnect warning logged only `error=transport error` — the
+  outermost anyhow message — while the hint was derived from the full error
+  chain, so `journalctl -u pingwaf-agent` never showed `Connection refused` and
+  an operator could not tell a refused port from a timeout or a TLS rejection.
+  The line now carries the whole chain (`transport error: tcp connect error:
+  Connection refused (os error 111)`), the `server_url` it dialled, and a hint
+  that names the cause the node cannot see: a control plane whose gRPC listener
+  is bound to `127.0.0.1` (`--listen-public` for the installer,
+  `PINGWAF_GRPC_BIND=0.0.0.0` for compose). A certificate whose `notBefore` is
+  still in the future — a node clock behind the control plane's — previously
+  produced an empty hint; it now points at clock synchronisation.
+
+
+## [PingWAF 0.33.21] — 2026-12-04
+
+### Added
+
+- **Post-quantum TLS key exchange (`X25519MLKEM768`).** Downstream and
+  upstream TLS now have a `pq_mode`: `prefer` (default; TLS 1.3 offers the
+  hybrid group first and falls back to X25519/P-256 for clients that do not
+  support it), `require` (PQ only) and `off` (classical). OpenSSL 3.5+ applies
+  the group list explicitly; the rustls build uses the aws-lc-rs provider with
+  `prefer-post-quantum`, and the agent binary now installs aws-lc-rs — it
+  previously installed ring, which has no ML-KEM, so the rustls edge had no PQ
+  at all. Origin pools pin their own policy (`inherit` follows the deployment
+  setting) and the SSL page exposes the downstream mode. The site SSL page
+  now shows a TLS posture card (protocol, key exchange, PQ state, certificate
+  key/signature, backend). The negotiated group and TLS version come from the
+  edge: the OpenSSL handshake callback records them and the agent reports
+  them on the heartbeat, so the card shows the real `X25519MLKEM768` sample
+  once a handshake has happened (the configured preference is shown before
+  that). On the rustls build, where pingora's `TlsRef` does not expose the
+  group, the agent self-probes its local HTTPS listener with each site's SNI
+  to obtain the same negotiated sample. The agent also probes each origin pool's TLS handshake and reports
+  the negotiated group, so the card's upstream row answers whether the origin
+  supports PQ (unknown until the first probe completes). The agent also
+  reports its own TLS backend and PQ capability, so the card describes the
+  edge that serves the site, not the control plane's build.
+
 
 ## [PingWAF 0.33.20] — 2026-12-03
 

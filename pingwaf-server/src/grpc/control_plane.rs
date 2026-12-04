@@ -63,8 +63,7 @@ use crate::models::{
     access_log, action, agent, agent_blocked_ip, agent_metric,
     agent_status, api_key, certificate_events, certificate_links, geo_rules,
     host_sample, ip_access_rules, path_exceptions, security_event, site,
-    site_basic_auth, site_certificates, site_oidc, tunnel_connector,
-    tunnel_session, tunnel_status,
+    site_basic_auth, site_certificates, site_oidc, tunnel_connector, tunnel_session, tunnel_status,
 };
 
 /// Stream type returned by the server-streaming RPCs.
@@ -447,7 +446,7 @@ impl ControlPlaneService {
         )
         .await
         .map_err(db_status)?;
-        crate::grpc::scope_acme_for_agent(&mut config, row.id, row.acme_issuer);
+        crate::grpc::scope_acme_for_agent(&mut config, row.id, row.acme_issuer, row.version.as_deref());
         Ok(config)
     }
 
@@ -860,7 +859,7 @@ impl ControlPlaneTrait for ControlPlaneService {
             if let Some(peer) = peer_ip {
                 persist_peer_ip(&db, agent_id, &peer).await;
             }
-            persist_heartbeat(&db, agent_id, &first, &registry).await;
+            persist_heartbeat(&db, agent_id, &first, &registry, &visible).await;
             if session_id.is_none() {
                 reconcile_agent_config(&db, &registry, agent_id, &first).await;
             }
@@ -935,7 +934,7 @@ impl ControlPlaneTrait for ControlPlaneService {
                     )
                     .await;
                 persist_snapshot_sync(&db, agent_id, session_id, applied, &message).await;
-                persist_heartbeat(&db, agent_id, &message, &registry).await;
+                persist_heartbeat(&db, agent_id, &message, &registry, &visible).await;
                 if session_id.is_none() {
                     reconcile_agent_config(&db, &registry, agent_id, &message)
                         .await;
@@ -1302,6 +1301,7 @@ impl ControlPlaneTrait for ControlPlaneService {
             match build_rule_bundle(&self.db, site_row, &visible_sites).await {
                 Ok(mut bundle) => {
                     if let Some(ssl) = bundle.ssl.as_mut() {
+                        ssl.set_pq_wire(super::agent_uses_pq_ssl_wire(row.version.as_deref()));
                         super::scope_ssl_for_agent(ssl, &row.id.to_string(), row.acme_issuer);
                         bundle.config_hash.clear();
                         bundle.config_hash = super::config::fingerprint(&bundle);
@@ -1919,6 +1919,7 @@ impl ControlPlaneTrait for ControlPlaneService {
                 &mut config,
                 row.id,
                 row.acme_issuer,
+                row.version.as_deref(),
             );
             // The site may have left default ingress since the visibility read.
             if config.sites.is_empty() {
@@ -2264,6 +2265,7 @@ async fn persist_heartbeat(
     agent_id: Uuid,
     message: &AgentHeartbeat,
     registry: &AgentRegistry,
+    visible: &[Uuid],
 ) {
     // Method attribution (see pingwaf-profiler): the timer books the `db`
     // module row as well.
@@ -2352,6 +2354,35 @@ async fn persist_heartbeat(
 
     if let Err(err) = active.update(db).await {
         tracing::warn!(%agent_id, error = %err, "could not persist heartbeat");
+    }
+
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    // Scope at write time as well as at stream receipt: removing a grant or
+    // reassigning a node must immediately stop it changing those observations.
+    for posture in &message.upstream_tls_posture {
+        let Some(pool) = parse_optional_uuid(&posture.pool_id) else { continue };
+        if posture.kx_group.is_empty() { continue; }
+        let update = Statement::from_sql_and_values(DbBackend::Postgres,
+            "UPDATE site_upstream_pools p SET last_kx_group=$3, last_pq=$4, last_probed_at=now()
+             FROM site_delivery_nodes d WHERE p.id=$1 AND d.agent_id=$2 AND d.site_id=p.site_id AND d.site_id=ANY($5)",
+            [pool.into(),agent_id.into(),posture.kx_group.clone().into(),posture.pq.into(),visible.to_vec().into()]);
+        if let Err(err) = db.execute_raw(update).await {
+            tracing::warn!(%agent_id, %pool, error=%err, "could not persist upstream TLS probe");
+        }
+    }
+    for posture in &message.tls_posture {
+        let Some(site) = parse_optional_uuid(&posture.site_id) else { continue };
+        if posture.kx_group.is_empty() && posture.tls_version.is_empty() { continue; }
+        let update = Statement::from_sql_and_values(DbBackend::Postgres,
+            "UPDATE site_ssl s SET last_tls_version=COALESCE(NULLIF($3,''),s.last_tls_version),
+                last_kx_group=COALESCE(NULLIF($4,''),s.last_kx_group), last_pq=$5, last_posture_at=now(),
+                last_tls_backend=COALESCE(NULLIF($6,''),s.last_tls_backend), last_pq_available=$7
+             FROM site_delivery_nodes d WHERE s.site_id=$1 AND d.agent_id=$2 AND d.site_id=s.site_id",
+            [site.into(),agent_id.into(),posture.tls_version.clone().into(),posture.kx_group.clone().into(),
+             posture.pq.into(), message.tls_backend.clone().into(),message.pq_available.into()]);
+        if let Err(err) = db.execute_raw(update).await {
+            tracing::warn!(%agent_id, %site, error=%err, "could not persist downstream TLS sample");
+        }
     }
 
     persist_site_certificates(db, &message.site_statuses).await;
@@ -4192,8 +4223,13 @@ fn filter_heartbeat_sites(heartbeat: &mut AgentHeartbeat, visible: &[Uuid]) {
     heartbeat
         .blocked_ips
         .retain(|blocked| site_stamp_is_visible(&blocked.site_id, visible));
+    let posture_before = heartbeat.tls_posture.len();
+    heartbeat
+        .tls_posture
+        .retain(|posture| site_stamp_is_visible(&posture.site_id, visible));
     let dropped = (statuses_before - heartbeat.site_statuses.len())
-        + (blocked_before - heartbeat.blocked_ips.len());
+        + (blocked_before - heartbeat.blocked_ips.len())
+        + (posture_before - heartbeat.tls_posture.len());
     if dropped > 0 {
         tracing::warn!(
             dropped,
@@ -4484,6 +4520,41 @@ mod tests {
     /// site, an absent stamp and a malformed one are all refused — dropping
     /// them is what keeps one tenant's logs and certificate state out of
     /// another's history.
+    #[tokio::test]
+    #[ignore = "requires a fresh disposable PostgreSQL database"]
+    async fn tls_heartbeat_follows_current_delivery_postgres() {
+        use pingwaf_proto::{TlsPosture, UpstreamTlsPosture};
+        use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+        use sea_orm_migration::MigratorTrait;
+        let db = Database::connect(std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let [owner, key, node, first, second] = std::array::from_fn(|_| Uuid::new_v4());
+        db.execute_unprepared(&format!("INSERT INTO users(id,email,password_hash,created_at,updated_at)
+                VALUES('{owner}','tls@example.test','unused',now(),now());
+            INSERT INTO api_keys(id,user_id,name,key_hash,key_prefix,created_at) VALUES('{key}','{owner}','tls','tls-hash','test',now());
+            INSERT INTO agents(id,api_key_id,hostname,ip_address,site_scope,registered_at)
+                VALUES('{node}','{key}','observer','127.0.0.1','selected',now());")).await.unwrap();
+        let mut message = AgentHeartbeat { tls_backend: "test-backend".into(), pq_available: true, ..Default::default() };
+        for site in [first,second] {
+            db.execute_unprepared(&format!("INSERT INTO sites(id,user_id,name,domain,created_at,updated_at)
+                    VALUES('{site}','{owner}','site','{site}.example.test',now(),now());
+                INSERT INTO site_ssl(id,site_id,domain,created_at) VALUES(gen_random_uuid(),'{site}','{site}.example.test',now());
+                INSERT INTO site_upstream_pools(id,site_id,name,created_at) VALUES('{site}','{site}','pool',now());")).await.unwrap();
+            message.tls_posture.push(TlsPosture{site_id:site.to_string(),kx_group:"X25519".into(),tls_version:"TLSv1.3".into(),pq:false});
+            message.upstream_tls_posture.push(UpstreamTlsPosture{pool_id:site.to_string(),kx_group:"X25519".into(),pq:false});
+        }
+        db.execute_unprepared(&format!("INSERT INTO agent_sites(agent_id,site_id,created_at) VALUES('{node}','{first}',now())")).await.unwrap();
+        // The earlier visibility read still includes the now-unassigned site.
+        filter_heartbeat_sites(&mut message, &[first,second]);
+        persist_heartbeat(&db,node,&message,&AgentRegistry::new(),&[first,second]).await;
+        let result = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+            "SELECT (SELECT array_agg(site_id) FROM site_ssl WHERE last_tls_backend='test-backend') AS downstream,
+                    (SELECT array_agg(site_id) FROM site_upstream_pools WHERE last_kx_group='X25519') AS upstream",
+            [])).await.unwrap().unwrap();
+        assert_eq!(result.try_get::<Vec<Uuid>>("", "downstream").unwrap(), [first]);
+        assert_eq!(result.try_get::<Vec<Uuid>>("", "upstream").unwrap(), [first]);
+    }
+
     #[test]
     fn site_stamps_must_belong_to_the_reporting_agent() {
         let own = Uuid::new_v4();

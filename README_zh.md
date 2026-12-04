@@ -4,7 +4,7 @@
 
 **基于 [`pingap`](https://github.com/vicanso/pingap) 与 Cloudflare [`Pingora`](https://github.com/cloudflare/pingora) 构建的分布式、集中控制的高性能 Web 应用防火墙（WAF）。**
 
-语义级攻击检测 · Cloudflare 风格规则 · CC 与 Bot 防护 · TLS 自动签发 · 内嵌多语言控制台
+语义级攻击检测 · Cloudflare 风格规则 · CC 与 Bot 防护 · TLS 自动签发 · 后量子 TLS · 内嵌多语言控制台
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.96%2B-orange.svg)](https://www.rust-lang.org/)
@@ -85,6 +85,7 @@
 - **隧道（Tunnel）**——内网服务**无需入站端口、无需公网 IP** 即可接入：独立二进制 `pingwaf-tunnel` 主动向边缘节点拨号，绑定隧道的源站池经正常请求链路（WAF、限流、缓存、日志、证书）转发。配对与管理统一在 **边缘节点 → 隧道** 页；详见 [用户指南](docs/zh/user-guide.md#tunnel内网服务免入站端口接入)。
 
 ### 🔐 TLS 与证书
+- **后量子 TLS 密钥交换**——TLS 1.3 优先协商混合组 **`X25519MLKEM768`**（OpenSSL 3.5+ 与 rustls + aws-lc-rs），并保留 X25519/P-256 回退。策略（`prefer` / `require` / `off`）可按站点（下游）与源站池（上游）分别配置；控制台展示协商组、TLS 版本、后量子状态、证书签名算法与 TLS 后端。
 - **ACME / Let's Encrypt 自动签发与续期**，直接在边缘完成（HTTP-01 与 DNS-01）。
 - **多 DNS 提供商**支持 DNS-01（阿里云、Cloudflare、腾讯云 DNSPod、华为云、手动）。
 - **每站点证书状态**（`valid` / `即将过期` / `expired`）通过心跳上报控制面，并提供可检索的 ACME 事件日志。

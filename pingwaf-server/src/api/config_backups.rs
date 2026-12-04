@@ -601,6 +601,7 @@ mod tests {
         let mut legacy = config_catalog::capture(&db, VersionScope::Deployment, true).await.unwrap();
         legacy["schema"] = json!(4);
         let legacy_tables = legacy["tables"].as_object_mut().unwrap();
+        legacy_tables.remove("tls_settings");
         legacy_tables.remove("page_integrity_rules");
         legacy_tables.remove("page_integrity_versions");
         legacy["tables"]["instance_settings"].as_array_mut().unwrap()

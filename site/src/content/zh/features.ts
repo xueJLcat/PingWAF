@@ -131,13 +131,14 @@ const features = {
       id: "tls",
       icon: "lock",
       kicker: "TLS",
-      title: "证书在边缘签发与轮转",
-      lead: "ACME 运行在数据面，而控制面始终掌握每个 Agent 当前持有什么证书。",
+      title: "证书与后量子 TLS 都在边缘",
+      lead: "ACME 运行在数据面，而控制面始终掌握每个 Agent 当前持有什么证书；TLS 1.3 可优先协商后量子混合组 X25519MLKEM768。",
       points: [
         "通过 HTTP-01 与 DNS-01 自动签发并续期 ACME / Let's Encrypt 证书。",
         "DNS-01 支持阿里云、Cloudflare、腾讯云 DNSPod、华为云与手工 DNS。",
         "站点证书状态（有效、即将过期、已过期）通过心跳上报，并提供可搜索的 ACME 事件日志。",
         "边缘强制 HSTS 与 HTTPS，双向 TLS 支持控制台签发客户端证书并即时吊销。",
+        "后量子密钥交换：TLS 1.3 优先协商混合组 X25519MLKEM768，并保留 X25519/P-256 回退；可按站点（下游）与源站池（上游）分别配置。",
       ],
       note: "源站证书校验是一个显式开关，可按部署或按源站池设置。",
       scene: {

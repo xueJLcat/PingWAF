@@ -232,6 +232,16 @@ pub mod site_upstream_pools {
         /// Tunnel connector that reaches this pool's origins. `None` keeps
         /// them direct: the edge dials the address itself.
         pub tunnel_id: Option<Uuid>,
+        /// Upstream post-quantum policy: `inherit` (default, follows the
+        /// deployment setting), `prefer`, `require` or `off`.
+        pub pq_mode: String,
+        /// Latest origin TLS probe: negotiated key-exchange group.
+        pub last_kx_group: Option<String>,
+        /// Latest origin TLS probe: whether the origin negotiated a hybrid
+        /// PQ group.
+        pub last_pq: Option<bool>,
+        /// When the latest origin TLS probe ran.
+        pub last_probed_at: Option<DateTimeUtc>,
         pub is_default: bool,
         pub created_at: DateTimeUtc,
     }
@@ -347,6 +357,21 @@ pub mod site_ssl {
         /// Whether the site answers HTTP/2 requests. Both switches cannot be
         /// off at once; the API rejects that combination.
         pub http2_enabled: bool,
+        /// Downstream post-quantum key-exchange policy: `prefer` (default),
+        /// `require` or `off`.
+        pub pq_mode: String,
+        /// Negotiated TLS version from the latest agent heartbeat sample.
+        pub last_tls_version: Option<String>,
+        /// Negotiated key-exchange group from the latest sample.
+        pub last_kx_group: Option<String>,
+        /// Whether the latest sample negotiated a hybrid PQ group.
+        pub last_pq: Option<bool>,
+        /// When the latest sample arrived.
+        pub last_posture_at: Option<DateTimeUtc>,
+        /// TLS backend of the agent that reported the sample.
+        pub last_tls_backend: Option<String>,
+        /// Whether that agent can negotiate the hybrid PQ group.
+        pub last_pq_available: Option<bool>,
         pub created_at: DateTimeUtc,
     }
 
@@ -363,6 +388,34 @@ pub mod acme_challenge {
 
     pub fn is_valid(challenge: &str) -> bool {
         matches!(challenge, HTTP_01 | DNS_01)
+    }
+}
+
+/// Post-quantum key-exchange policies accepted in `site_ssl.pq_mode`.
+pub mod pq_mode {
+    pub const PREFER: &str = "prefer";
+    pub const REQUIRE: &str = "require";
+    pub const OFF: &str = "off";
+
+    pub const ALL: [&str; 3] = [PREFER, REQUIRE, OFF];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value)
+    }
+}
+
+/// Post-quantum policies accepted in `site_upstream_pools.pq_mode`.
+pub mod upstream_pq_mode {
+    /// Follow the deployment-wide setting.
+    pub const INHERIT: &str = "inherit";
+    pub const PREFER: &str = "prefer";
+    pub const REQUIRE: &str = "require";
+    pub const OFF: &str = "off";
+
+    pub const ALL: [&str; 4] = [INHERIT, PREFER, REQUIRE, OFF];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value)
     }
 }
 

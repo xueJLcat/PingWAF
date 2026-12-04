@@ -81,6 +81,9 @@ pub struct ServerConf {
     // Common values: "TLSv1.2", "TLSv1.3"
     pub tls_max_version: Option<String>,
 
+    // Downstream post-quantum key-exchange policy: prefer/require/off.
+    pub pq_mode: Option<String>,
+
     // Number of worker threads for handling connections
     // None means use system default
     pub threads: Option<usize>,
@@ -349,6 +352,7 @@ pub fn parse_from_conf(conf: PingapConfig) -> Vec<ServerConf> {
             tls_cipher_list: item.tls_cipher_list.clone(),
             tls_ciphersuites: item.tls_ciphersuites.clone(),
             tls_min_version: item.tls_min_version.clone(),
+            pq_mode: item.pq_mode.clone(),
             tls_max_version: item.tls_max_version.clone(),
             addr: item.addr,
             server_header: item.server_header.as_ref().map(|setting| {

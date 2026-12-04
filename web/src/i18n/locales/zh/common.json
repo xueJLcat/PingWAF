@@ -1786,7 +1786,28 @@
       "noServingAgents": "当前没有节点服务该站点：站点将无法访问。请至少勾选一个节点。",
       "noIssuerAgents": "没有可签发的节点：这张证书的订单无法执行。先到 Agents 页把某个节点设为签发者。",
       "deliveryByTags": "本站点由标签下发：{{tags}}（匹配 {{count}} 个节点）",
-      "deliveryByTagsEdit": "修改下发范围"
+      "deliveryByTagsEdit": "修改下发范围",
+      "pqMode": "后量子密钥交换",
+      "pqModeHint": "TLS 1.3 优先协商 X25519MLKEM768；require 仅接受后量子组；off 只用经典组。",
+      "pqPrefer": "优先（默认）",
+      "pqRequire": "仅后量子",
+      "pqOff": "关闭",
+      "postureTitle": "TLS 安全姿态",
+      "postureDescription": "当前证书、密钥交换与后量子能力摘要。",
+      "postureProtocol": "TLS 协议",
+      "postureKx": "密钥交换算法",
+      "posturePq": "后量子状态",
+      "postureCert": "证书签名算法",
+      "postureBackend": "TLS 后端",
+      "postureUpstreamPq": "上游 PQ 支持",
+      "postureNoUpperBound": "无上限",
+      "postureYes": "是",
+      "postureNo": "否",
+      "postureUnknown": "未知",
+      "pqHybrid": "混合后量子（Hybrid PQ）",
+      "pqClassical": "经典（Classical）",
+      "pqUnavailable": "不可用（Unavailable）",
+      "postureConfigured": "配置值"
     },
     "traffic": {
       "aiBots": {
@@ -2930,7 +2951,17 @@
       "serverHeaderValue": "Server 头取值",
       "serverHeaderValueHint": "1–256 个字符，不要包含头名称。",
       "serverHeaderScopeHint": "全局作用于所有在线 agent 的 HTTP 与 HTTPS 监听器。保存后策略立即推送，并在下一个请求生效——无需重启 agent。",
-      "serverHeaderSaved": "Server 头设置已保存"
+      "serverHeaderSaved": "Server 头设置已保存",
+      "tlsPq": "后量子 TLS 默认值",
+      "tlsPqDescription": "部署级的后量子密钥交换默认策略。站点 SSL 页与上游池可各自覆盖。",
+      "pqDownstream": "下游默认策略",
+      "pqDownstreamHint": "新建站点未选择时使用；TLS 1.3 优先 X25519MLKEM768。",
+      "pqUpstream": "上游默认策略",
+      "pqUpstreamHint": "pq_mode=inherit 的上游池跟随此值。",
+      "pqPrefer": "优先（默认）",
+      "pqRequire": "仅后量子",
+      "pqOff": "关闭",
+      "tlsPqSaved": "后量子 TLS 默认值已更新"
     },
     "geo": {
       "title": "地域限制",
@@ -3632,7 +3663,13 @@
       "tunnelHint": "绑定后，节点地址由连接器在内网解析。",
       "tunnelNone": "直连（不使用隧道）",
       "tunnelOffline": "离线",
-      "tunnelEmpty": "还没有隧道——请先在「边缘节点 → 隧道」中创建。"
+      "tunnelEmpty": "还没有隧道——请先在「边缘节点 → 隧道」中创建。",
+      "pqMode": "上游后量子策略",
+      "pqModeHint": "inherit 跟随部署设置；prefer/require/off 固定该池的 TLS 1.3 组顺序。",
+      "pqInherit": "继承部署设置",
+      "pqPrefer": "优先后量子",
+      "pqRequire": "仅后量子",
+      "pqOff": "关闭"
     },
     "profile": {
       "title": "账户设置",

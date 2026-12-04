@@ -131,13 +131,14 @@ const features = {
       id: "tls",
       icon: "lock",
       kicker: "TLS",
-      title: "Certificados emitidos y rotados en el edge",
-      lead: "ACME se ejecuta en el plano de datos y el plano de control siempre sabe qué tiene cada agente.",
+      title: "Certificados y TLS poscuántico en el edge",
+      lead: "ACME se ejecuta en el plano de datos y el plano de control siempre sabe qué tiene cada agente. TLS 1.3 puede preferir el grupo híbrido poscuántico X25519MLKEM768.",
       points: [
         "Emisión y renovación automática ACME / Let's Encrypt con retos HTTP-01 y DNS-01.",
         "DNS-01 mediante Aliyun, Cloudflare, Tencent Cloud DNSPod, Huawei Cloud o DNS manual.",
         "Estado del certificado por sitio (válido, por caducar, caducado) en el heartbeat y registro ACME consultable.",
         "HSTS y HTTPS forzado en el edge, mTLS con certificados de cliente emitidos desde la consola y revocación inmediata.",
+        "Intercambio de claves poscuántico: TLS 1.3 prefiere el grupo híbrido X25519MLKEM768, con retroceso a X25519/P-256; la política se configura por sitio (downstream) y por pool de origen (upstream).",
       ],
       note: "La verificación del certificado de origen es un interruptor explícito, global o por grupo.",
       scene: {

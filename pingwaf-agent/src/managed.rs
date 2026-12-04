@@ -44,6 +44,7 @@ pub struct Candidate {
     pub unmatched_pages: Vec<pingwaf_proto::CustomErrorPage>,
     pub policy_revision: i64,
     server_header: Option<pingwaf_proto::ServerHeaderConfig>,
+    upstream_pq_mode: String,
     sites: HashMap<Uuid, ManagedSite>,
     ip_groups: GroupTable,
     routes: HashMap<Listener, HashMap<String, Uuid>>,
@@ -100,6 +101,7 @@ impl Candidate {
         }
         pingwaf_proto::SiteConfig {
             server_header: self.server_header.clone(),
+            upstream_pq_mode: self.upstream_pq_mode.clone(),
             ip_groups: self.ip_groups.project(rows.iter().filter_map(|(site, _)| site.rules.as_ref())),
             sites: rows.into_iter().map(|(site, _)| site).collect(),
             ..Default::default()
@@ -109,7 +111,7 @@ impl Candidate {
     /// Compare decoded policy, not protobuf bytes or legacy fingerprints.
     #[cfg(target_os = "linux")]
     fn same_policy(&self, other: &Self) -> bool {
-        self.ip_groups == other.ip_groups && self.server_header == other.server_header && self.sites == other.sites && self.endpoints == other.endpoints && self.unmatched_pages == other.unmatched_pages && self.policy_revision == other.policy_revision
+        self.upstream_pq_mode == other.upstream_pq_mode && self.ip_groups == other.ip_groups && self.server_header == other.server_header && self.sites == other.sites && self.endpoints == other.endpoints && self.unmatched_pages == other.unmatched_pages && self.policy_revision == other.policy_revision
     }
 
     #[cfg(target_os = "linux")]
@@ -195,6 +197,7 @@ impl Candidate {
                         ),
                         server_header: cache::server_header_policy(bundle.server_header.as_ref()),
                         origin_verify_cert: bundle.origin_verify_cert,
+                        upstream_pq_mode: self.upstream_pq_mode.clone(),
                         log_settings: bundle.log_settings.as_ref().map(
                             |config| {
                                 Arc::new(RuleCache::convert_log_settings(
@@ -380,6 +383,7 @@ fn index(
         unmatched_pages: manifest.unmatched_pages,
         policy_revision: manifest.policy_revision,
         server_header: data.server_header,
+        upstream_pq_mode: data.upstream_pq_mode,
         ip_groups: GroupTable::from_snapshots(data.ip_groups)?,
         sites: HashMap::new(),
         routes: HashMap::new(),

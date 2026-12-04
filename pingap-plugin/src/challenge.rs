@@ -2385,6 +2385,7 @@ cookie_secret = "test-secret"
             .rule_cache
             .update_from_site_config(&proto::SiteConfig {
                 ip_groups: Vec::new(),
+                upstream_pq_mode: String::new(),
                 server_header: None,
                 sites: vec![
                     proto::Site {

@@ -253,6 +253,7 @@ impl From<site_certificates::Model> for CertificateResponse {
 /// SSL settings response (from site_ssl or derived).
 #[derive(Debug, Serialize)]
 pub struct SslSettingsResponse {
+    pub pq_mode: String,
     pub https_enabled: bool,
     pub min_tls_version: String,
     pub max_tls_version: Option<String>,
@@ -299,6 +300,7 @@ impl From<TlsPosture> for SslSettingsResponse {
     fn from(posture: TlsPosture) -> Self {
         Self {
             https_enabled: posture.https_enabled,
+            pq_mode: posture.pq_mode,
             min_tls_version: posture.min_tls_version,
             max_tls_version: posture.max_tls_version,
             self_signed: posture.self_signed,

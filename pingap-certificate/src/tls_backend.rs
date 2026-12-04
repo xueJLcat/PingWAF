@@ -35,6 +35,37 @@ pub fn install_default_crypto_provider() {
     }
 }
 
+/// The OpenSSL runtime version as a comparable number (`0x30509000` for
+/// 3.5.9), or `None` for the rustls backend.
+pub fn openssl_version_number() -> Option<u64> {
+    #[cfg(feature = "openssl")]
+    {
+        // SAFETY: `OpenSSL_version_num` takes no arguments and has no
+        // preconditions.
+        Some(unsafe { pingora::tls::ssl_sys::OpenSSL_version_num() as u64 })
+    }
+    #[cfg(not(feature = "openssl"))]
+    {
+        None
+    }
+}
+
+/// Whether the active backend can negotiate the hybrid post-quantum group
+/// `X25519MLKEM768`.
+///
+/// OpenSSL needs 3.5+ (which ships ML-KEM); rustls needs the aws-lc-rs
+/// provider with `prefer-post-quantum`, both of which this workspace enables.
+pub fn pq_supported() -> bool {
+    #[cfg(feature = "openssl")]
+    {
+        openssl_version_number().is_some_and(|version| version >= 0x3050_0000)
+    }
+    #[cfg(feature = "tls-rustls")]
+    {
+        true
+    }
+}
+
 fn non_empty(value: &Option<String>) -> bool {
     value.as_ref().is_some_and(|s| !s.is_empty())
 }
@@ -93,12 +124,25 @@ pub fn validate_servers_tls_for_backend(
 #[cfg(test)]
 mod tests {
     use super::{
-        install_default_crypto_provider, validate_servers_tls_for_backend,
+        install_default_crypto_provider, openssl_version_number, pq_supported,
+        validate_servers_tls_for_backend,
     };
     use crate::TLS_BACKEND;
     use pingap_config::ServerConf;
     use pretty_assertions::assert_eq;
     use std::collections::HashMap;
+
+    #[test]
+    fn pq_capability_matches_the_backend() {
+        if TLS_BACKEND == "openssl" {
+            assert_eq!(
+                pq_supported(),
+                openssl_version_number().is_some_and(|v| v >= 0x3050_0000)
+            );
+        } else {
+            assert!(pq_supported());
+        }
+    }
 
     #[test]
     fn install_default_crypto_provider_is_idempotent() {

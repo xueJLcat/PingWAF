@@ -21,6 +21,7 @@ const intro = {
     pills: [
       { icon: "shield-check", text: "SQLi · XSS · RCE · パストラバーサル" },
       { icon: "refresh", text: "ルールは数秒で反映" },
+      { icon: "lock", text: "耐量子 TLS（X25519MLKEM768）" },
     ],
     visual: {
       alt: "PingWAF コンソールのアニメーション。リアルタイムのリクエスト、ブロックされた攻撃、エージェント状態、キャッシュヒット率、トラフィック波形を表示",
@@ -163,6 +164,7 @@ const intro = {
           "ACME HTTP-01 / DNS-01 と自動更新",
           "ハートビートによるサイト別証明書状態",
           "mTLS の発行と即時失効",
+          "耐量子鍵交換（X25519MLKEM768）",
         ],
         link: { label: "TLS と証明書", path: "/features/#tls" },
       },

@@ -37,12 +37,12 @@ use crate::grpc::{
 use crate::models::{
     acme_challenge, bot_protection, cache_rules, certificate_links,
     challenge_settings, geo_rules, ip_access_rules, ip_group_sites, ip_groups,
-    mtls, path_exceptions, rate_limit_rules, rewrite_rules, route_match_type,
-    rule, rule_groups, site, site_ai_bot_policies, site_ai_crawl_settings,
-    site_basic_auth, site_certificates, site_oidc, site_routes, site_ssl,
-    site_status, site_upstream_pools, site_upstreams, tls_version,
-    trusted_header, visitor_site_grant, waf_settings, ResponseReplaceConfig,
-    ResponseReplaceRule,
+    mtls, path_exceptions, pq_mode, rate_limit_rules, rewrite_rules,
+    route_match_type, rule, rule_groups, site, site_ai_bot_policies,
+    site_ai_crawl_settings, site_basic_auth, site_certificates, site_oidc,
+    site_routes, site_ssl, site_status, site_upstream_pools, site_upstreams,
+    tls_version, trusted_header, upstream_pq_mode, visitor_site_grant,
+    waf_settings, ResponseReplaceConfig, ResponseReplaceRule,
 };
 use crate::site_cert::{self, CertAction, Replacement, StoredCert};
 
@@ -422,6 +422,32 @@ pub struct SslResponse {
     pub https_enabled: bool,
     pub min_tls_version: String,
     pub max_tls_version: Option<String>,
+    /// Downstream post-quantum policy: `prefer`, `require` or `off`.
+    pub pq_mode: String,
+    /// Whether the control plane's TLS backend can negotiate the hybrid PQ
+    /// group (`X25519MLKEM768`).
+    pub pq_available: bool,
+    /// The TLS backend the control plane was built with: `openssl`/`rustls`.
+    pub tls_backend: String,
+    /// The OpenSSL runtime version, when the backend is OpenSSL.
+    pub openssl_version: Option<String>,
+    /// Key type of the certificate the edge presents (`ECDSA`, `RSA`, ...).
+    pub cert_key_type: Option<String>,
+    /// Signature algorithm of the certificate the edge presents.
+    pub cert_signature_algorithm: Option<String>,
+    /// The TLS 1.3 group the listener negotiated, or the configured
+    /// preference when no handshake sample has arrived.
+    pub downstream_kx_group: String,
+    /// `negotiated` when the value came from an agent handshake sample,
+    /// `configured` otherwise.
+    pub downstream_kx_source: String,
+    /// The negotiated TLS version from the latest sample, when any.
+    pub negotiated_tls_version: Option<String>,
+    /// `hybrid`, `classical` or `unavailable`.
+    pub downstream_pq: String,
+    /// Whether the latest origin probe of every pool negotiated PQ; `None`
+    /// when no probe has run yet.
+    pub upstream_pq: Option<bool>,
     pub self_signed: bool,
     /// Whether the certificate the edge presents for this site is the
     /// control-plane-generated leaf, so every browser warns.
@@ -450,8 +476,59 @@ pub struct SslResponse {
     pub created_at: DateTime<Utc>,
 }
 
+/// Key type and signature algorithm of a PEM certificate.
+fn cert_key_info(pem: &str) -> Option<(String, String)> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).ok()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(&pem.contents).ok()?;
+    let key_oid = cert.public_key().algorithm.algorithm.to_id_string();
+    let key = match key_oid.as_str() {
+        "1.2.840.113549.1.1.1" => "RSA",
+        "1.2.840.10045.2.1" => "ECDSA",
+        "1.3.101.112" => "Ed25519",
+        "1.3.101.113" => "Ed448",
+        other => other,
+    };
+    let signature_oid = cert.signature_algorithm.algorithm.to_id_string();
+    let signature = match signature_oid.as_str() {
+        "1.2.840.113549.1.1.11" => "RSA-SHA256",
+        "1.2.840.113549.1.1.12" => "RSA-SHA384",
+        "1.2.840.113549.1.1.13" => "RSA-SHA512",
+        "1.2.840.10045.4.3.2" => "ECDSA-SHA256",
+        "1.2.840.10045.4.3.3" => "ECDSA-SHA384",
+        "1.2.840.10045.4.3.4" => "ECDSA-SHA512",
+        "1.3.101.112" => "Ed25519",
+        other => other,
+    };
+    Some((key.to_string(), signature.to_string()))
+}
+
+/// The TLS 1.3 group the listener is configured to prefer.
+fn configured_kx_group(pq_mode: &str, available: bool) -> String {
+    if available && pq_mode != "off" {
+        "X25519MLKEM768".to_string()
+    } else {
+        "X25519 / P-256".to_string()
+    }
+}
+
+/// `hybrid` when PQ is configured and available, `classical` when it is
+/// switched off, `unavailable` when `require` cannot be honoured.
+fn downstream_pq_label(pq_mode: &str, available: bool) -> String {
+    match pq_mode {
+        "off" => "classical".to_string(),
+        "require" if !available => "unavailable".to_string(),
+        _ if available => "hybrid".to_string(),
+        _ => "classical".to_string(),
+    }
+}
+
 impl From<site_ssl::Model> for SslResponse {
     fn from(model: site_ssl::Model) -> Self {
+        // Prefer the serving agent's facts (reported on the heartbeat); the
+        // control plane's build is only a fallback.
+        let pq_available = model
+            .last_pq_available
+            .unwrap_or_else(|| crate::tls_posture::get().pq_available);
         // The generated leaf can be what serves even after the site left
         // self-signed mode: `site_cert::resolve` keeps it as the fallback
         // while an ACME order or a selected row cannot serve yet.
@@ -483,6 +560,38 @@ impl From<site_ssl::Model> for SslResponse {
             https_enabled: model.https_enabled,
             min_tls_version: model.min_tls_version,
             max_tls_version: model.max_tls_version,
+            pq_mode: model.pq_mode.clone(),
+            pq_available,
+            tls_backend: model
+                .last_tls_backend
+                .clone()
+                .unwrap_or_else(|| crate::tls_posture::get().backend.clone()),
+            openssl_version: crate::tls_posture::get().openssl_version.clone(),
+            cert_key_type: model
+                .cert_pem
+                .as_deref()
+                .and_then(cert_key_info)
+                .map(|(key, _)| key),
+            cert_signature_algorithm: model
+                .cert_pem
+                .as_deref()
+                .and_then(cert_key_info)
+                .map(|(_, signature)| signature),
+            downstream_kx_group: model.last_kx_group.clone().unwrap_or_else(
+                || configured_kx_group(&model.pq_mode, pq_available),
+            ),
+            downstream_kx_source: if model.last_kx_group.is_some() {
+                "negotiated".to_string()
+            } else {
+                "configured".to_string()
+            },
+            negotiated_tls_version: model.last_tls_version.clone(),
+            downstream_pq: match model.last_pq {
+                Some(true) => "hybrid".to_string(),
+                Some(false) => "classical".to_string(),
+                None => downstream_pq_label(&model.pq_mode, pq_available),
+            },
+            upstream_pq: None,
             self_signed: model.self_signed,
             serving_self_signed,
             certificate_id: model.certificate_id,
@@ -794,6 +903,10 @@ pub struct CreatePoolRequest {
     /// them direct (the edge dials the address itself).
     #[serde(default)]
     pub tunnel_id: Option<String>,
+    /// Upstream post-quantum policy: `inherit` (default), `prefer`,
+    /// `require` or `off`.
+    #[serde(default)]
+    pub pq_mode: Option<String>,
 }
 
 fn default_lb_algorithm() -> String {
@@ -887,6 +1000,10 @@ pub struct UpdatePoolRequest {
     /// alone, an empty string clears it (direct origins), a UUID binds it.
     #[serde(default)]
     pub tunnel_id: Option<String>,
+    /// Replaces the upstream PQ policy (`inherit`, `prefer`, `require`,
+    /// `off`); absent leaves it alone.
+    #[serde(default)]
+    pub pq_mode: Option<String>,
 }
 
 /// A pool plus its origin nodes, as `list_pools` returns them.
@@ -1112,6 +1229,9 @@ pub struct TlsPostureRequest {
     pub min_tls_version: Option<String>,
     #[serde(default)]
     pub max_tls_version: Option<String>,
+    /// Post-quantum key-exchange policy: `prefer`, `require` or `off`.
+    #[serde(default)]
+    pub pq_mode: Option<String>,
     #[serde(default)]
     pub self_signed: Option<bool>,
     #[serde(default)]
@@ -1152,6 +1272,7 @@ pub(crate) struct TlsPosture {
     pub https_enabled: bool,
     pub min_tls_version: String,
     pub max_tls_version: Option<String>,
+    pub pq_mode: String,
     pub self_signed: bool,
     pub certificate_id: Option<Uuid>,
     pub mtls_enabled: bool,
@@ -1173,6 +1294,7 @@ impl TlsPosture {
             https_enabled: false,
             min_tls_version: tls_version::TLS_12.to_string(),
             max_tls_version: None,
+            pq_mode: pq_mode::PREFER.to_string(),
             self_signed: false,
             certificate_id: None,
             mtls_enabled: false,
@@ -1193,6 +1315,7 @@ impl TlsPosture {
             https_enabled: model.https_enabled,
             min_tls_version: model.min_tls_version.clone(),
             max_tls_version: model.max_tls_version.clone(),
+            pq_mode: model.pq_mode.clone(),
             self_signed: model.self_signed,
             certificate_id: model.certificate_id,
             mtls_enabled: model.mtls_enabled,
@@ -1265,6 +1388,9 @@ impl TlsPosture {
         }
         if let Some(raw) = non_empty(&req.max_tls_version) {
             next.max_tls_version = Some(normalise_tls_version(&raw)?);
+        }
+        if let Some(raw) = non_empty(&req.pq_mode) {
+            next.pq_mode = normalise_pq_mode(&raw)?;
         }
         if let Some(raw) = non_empty(&req.mtls_client_ca) {
             // The bundle is the only trust anchor an agent has: a string that
@@ -1347,6 +1473,7 @@ impl TlsPosture {
         active.https_enabled = Set(self.https_enabled);
         active.min_tls_version = Set(self.min_tls_version.clone());
         active.max_tls_version = Set(self.max_tls_version.clone());
+        active.pq_mode = Set(self.pq_mode.clone());
         active.self_signed = Set(self.self_signed);
         active.certificate_id = Set(self.certificate_id);
         if self.certificate_id.is_some() && replacement == Replacement::Ready {
@@ -1514,6 +1641,11 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
         None => TlsPosture::unset(),
     };
     let mut next = current.merged(req)?;
+    // A brand-new site follows the deployment's downstream default unless
+    // the request states its own policy.
+    if existing.is_none() && req.pq_mode.is_none() {
+        next.pq_mode = crate::api::tls_settings::load(db).await?.downstream_pq_mode;
+    }
 
     // Whether the certificate the posture will point at after this write can
     // already serve a handshake. `next.certificate_id` (not the request's) is
@@ -1635,6 +1767,13 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
                 https_enabled: Set(false),
                 min_tls_version: Set(tls_version::TLS_12.to_string()),
                 max_tls_version: Set(None),
+                pq_mode: Set(pq_mode::PREFER.to_string()),
+                last_tls_version: Set(None),
+                last_kx_group: Set(None),
+                last_pq: Set(None),
+                last_posture_at: Set(None),
+                last_tls_backend: Set(None),
+                last_pq_available: Set(None),
                 self_signed: Set(false),
                 certificate_id: Set(None),
                 mtls_enabled: Set(false),
@@ -1671,6 +1810,32 @@ pub(crate) async fn load_tls_posture(
         Some(row) => TlsPosture::from_model(&row),
         None => TlsPosture::unset(),
     })
+}
+
+/// Normalises a downstream PQ policy; anything else is a client error.
+fn normalise_pq_mode(value: &str) -> Result<String, ApiError> {
+    let value = value.trim().to_ascii_lowercase();
+    if pq_mode::is_valid(&value) {
+        Ok(value)
+    } else {
+        Err(ApiError::BadRequest(format!(
+            "pq_mode '{value}' is invalid; expected {}",
+            pq_mode::ALL.join(", ")
+        )))
+    }
+}
+
+/// Normalises an upstream PQ policy; `inherit` follows the deployment.
+fn normalise_upstream_pq_mode(value: &str) -> Result<String, ApiError> {
+    let value = value.trim().to_ascii_lowercase();
+    if upstream_pq_mode::is_valid(&value) {
+        Ok(value)
+    } else {
+        Err(ApiError::BadRequest(format!(
+            "pq_mode '{value}' is invalid; expected {}",
+            upstream_pq_mode::ALL.join(", ")
+        )))
+    }
 }
 
 fn normalise_tls_version(value: &str) -> Result<String, ApiError> {
@@ -2180,6 +2345,10 @@ pub(super) async fn create_in_transaction(
         // which is what makes a domain origin reachable on a host without an
         // IPv6 route.
         address_family: Set(ADDRESS_FAMILY_AUTO.to_string()),
+        pq_mode: Set(upstream_pq_mode::INHERIT.to_string()),
+        last_kx_group: Set(None),
+        last_pq: Set(None),
+        last_probed_at: Set(None),
         is_default: Set(true),
         created_at: Set(timestamp),
     }
@@ -2620,6 +2789,10 @@ async fn clone_site(
                 health_check_healthy_threshold: Set(defaults.healthy_threshold),
                 address_family: Set(ADDRESS_FAMILY_AUTO.to_string()),
                 tunnel_id: Set(None),
+                pq_mode: Set(upstream_pq_mode::INHERIT.to_string()),
+                last_kx_group: Set(None),
+                last_pq: Set(None),
+                last_probed_at: Set(None),
                 is_default: Set(true),
                 created_at: Set(timestamp),
             }
@@ -3556,6 +3729,10 @@ async fn create_pool(
     let tunnel_id =
         resolve_pool_tunnel(&tx, &current, payload.tunnel_id.as_deref())
             .await?;
+    let pq_mode = match non_empty(&payload.pq_mode) {
+        Some(raw) => normalise_upstream_pq_mode(&raw)?,
+        None => upstream_pq_mode::INHERIT.to_string(),
+    };
 
     let mut health_check = PoolHealthCheck::default_values();
     health_check.enabled = payload.health_check_enabled.unwrap_or(false);
@@ -3595,6 +3772,10 @@ async fn create_pool(
         health_check_healthy_threshold: Set(health_check.healthy_threshold),
         address_family: Set(address_family),
         tunnel_id: Set(tunnel_id),
+        pq_mode: Set(pq_mode),
+        last_kx_group: Set(None),
+        last_pq: Set(None),
+        last_probed_at: Set(None),
         is_default: Set(false),
         created_at: Set(Utc::now()),
     }
@@ -3694,6 +3875,9 @@ async fn update_pool(
     if let Some(raw) = payload.tunnel_id.as_deref() {
         active.tunnel_id =
             Set(resolve_pool_tunnel(&tx, &current, Some(raw)).await?);
+    }
+    if let Some(raw) = non_empty(&payload.pq_mode) {
+        active.pq_mode = Set(normalise_upstream_pq_mode(&raw)?);
     }
 
     let updated = active.update(&tx).await?;
@@ -3971,6 +4155,45 @@ async fn delete_route(
 }
 
 /// `GET /api/v1/sites/{site_id}/ssl`
+/// Fills the parts of the posture that need a second query: the selected
+/// certificate's key/signature and the origin pools' latest PQ probe.
+async fn enrich_ssl_response(
+    db: &sea_orm::DatabaseConnection,
+    site_id: Uuid,
+    response: &mut SslResponse,
+) -> Result<(), ApiError> {
+    if response.cert_key_type.is_none() {
+        if let Some(cert_id) = response.certificate_id {
+            if let Some(row) = site_certificates::Entity::find_by_id(cert_id)
+                .one(db)
+                .await?
+            {
+                if let Some(pem) = row.cert_pem.as_deref() {
+                    if let Some((key, signature)) = cert_key_info(pem) {
+                        response.cert_key_type = Some(key);
+                        response.cert_signature_algorithm = Some(signature);
+                    }
+                }
+            }
+        }
+    }
+
+    let pools = site_upstream_pools::Entity::find()
+        .filter(site_upstream_pools::Column::SiteId.eq(site_id))
+        .all(db)
+        .await?;
+    let mut probed = false;
+    let mut all_pq = true;
+    for pool in pools {
+        if let Some(pq) = pool.last_pq {
+            probed = true;
+            all_pq &= pq;
+        }
+    }
+    response.upstream_pq = probed.then_some(all_pq);
+    Ok(())
+}
+
 async fn show_ssl(
     State(state): State<AppState>,
     current: AuthUser,
@@ -3983,7 +4206,11 @@ async fn show_ssl(
         .filter(site_ssl::Column::SiteId.eq(id))
         .one(&state.db)
         .await?;
-    Ok(Json(row.map(SslResponse::from)))
+    let mut response = row.map(SslResponse::from);
+    if let Some(response) = response.as_mut() {
+        enrich_ssl_response(&state.db, id, response).await?;
+    }
+    Ok(Json(response))
 }
 
 /// `PUT /api/v1/sites/{site_id}/ssl` — creates or replaces the site's TLS entry.
@@ -4147,6 +4374,13 @@ async fn upsert_ssl(
                 https_enabled: Set(false),
                 min_tls_version: Set(tls_version::TLS_12.to_string()),
                 max_tls_version: Set(None),
+                pq_mode: Set(pq_mode::PREFER.to_string()),
+                last_tls_version: Set(None),
+                last_kx_group: Set(None),
+                last_pq: Set(None),
+                last_posture_at: Set(None),
+                last_tls_backend: Set(None),
+                last_pq_available: Set(None),
                 self_signed: Set(false),
                 certificate_id: Set(None),
                 mtls_enabled: Set(false),
@@ -4170,7 +4404,9 @@ async fn upsert_ssl(
     // Bump the site so that agents notice the configuration changed.
     finish_site_change(&state, txn, id, &current.email).await?;
 
-    Ok(Json(model.into()))
+    let mut response: SslResponse = model.into();
+    enrich_ssl_response(&state.db, id, &mut response).await?;
+    Ok(Json(response))
 }
 
 /// `DELETE /api/v1/sites/{site_id}/ssl`
@@ -5478,6 +5714,10 @@ mod tests {
         let payload = PoolWithMembers {
             pool: site_upstream_pools::Model {
                 tunnel_id: None,
+                pq_mode: "inherit".into(),
+                last_kx_group: None,
+                last_pq: None,
+                last_probed_at: None,
                 id: pool_id,
                 site_id: Uuid::nil(),
                 name: "origin".into(),
@@ -5782,6 +6022,13 @@ mod tests {
             https_enabled: true,
             min_tls_version: tls_version::TLS_12.to_string(),
             max_tls_version: None,
+            pq_mode: "prefer".to_string(),
+            last_tls_version: None,
+            last_kx_group: None,
+            last_pq: None,
+            last_posture_at: None,
+            last_tls_backend: None,
+            last_pq_available: None,
             self_signed: false,
             certificate_id: None,
             mtls_enabled: false,
@@ -5827,6 +6074,13 @@ mod tests {
                 https_enabled: true,
                 min_tls_version: tls_version::TLS_12.to_string(),
                 max_tls_version: None,
+                pq_mode: "prefer".to_string(),
+                last_tls_version: None,
+                last_kx_group: None,
+                last_pq: None,
+                last_posture_at: None,
+                last_tls_backend: None,
+                last_pq_available: None,
                 self_signed,
                 certificate_id: None,
                 mtls_enabled: false,
@@ -5900,6 +6154,13 @@ mod tests {
                 https_enabled,
                 min_tls_version: tls_version::TLS_12.to_string(),
                 max_tls_version: None,
+                pq_mode: "prefer".to_string(),
+                last_tls_version: None,
+                last_kx_group: None,
+                last_pq: None,
+                last_posture_at: None,
+                last_tls_backend: None,
+                last_pq_available: None,
                 self_signed,
                 certificate_id,
                 mtls_enabled: false,
@@ -7061,6 +7322,60 @@ mod tests {
             "clone coverage lists tables that are not site-scoped: {unknown:?}"
         );
     }
+    #[test]
+    fn pq_posture_labels_follow_the_backend() {
+        // The test binary never runs the entry point that publishes the
+        // backend facts, so the static reports "unavailable"; the labels
+        // must still be well-defined for both branches.
+        let available = crate::tls_posture::get().pq_available;
+        assert_eq!(downstream_pq_label("off", available), "classical");
+        if available {
+            assert_eq!(downstream_pq_label("prefer", available), "hybrid");
+            assert_eq!(downstream_pq_label("require", available), "hybrid");
+            assert_eq!(
+                configured_kx_group("prefer", available),
+                "X25519MLKEM768"
+            );
+        } else {
+            assert_eq!(downstream_pq_label("prefer", available), "classical");
+            assert_eq!(
+                downstream_pq_label("require", available),
+                "unavailable"
+            );
+            assert_eq!(
+                configured_kx_group("prefer", available),
+                "X25519 / P-256"
+            );
+        }
+    }
+
+    #[test]
+    fn pq_mode_round_trips_through_expected_fields() {
+        let posture = TlsPosture::unset();
+        let request = TlsPostureRequest {
+            pq_mode: Some("off".into()),
+            expected_fields: [("pq_mode".into(), serde_json::json!("prefer"))].into(),
+            ..Default::default()
+        };
+        let saved = posture.merged(&request).unwrap();
+        assert_eq!(crate::api::ssl::SslSettingsResponse::from(saved.clone()).pq_mode, "off");
+        assert!(matches!(saved.merged(&request), Err(ApiError::Conflict(_))));
+    }
+
+    #[test]
+    fn pq_mode_is_validated() {
+        assert_eq!(normalise_pq_mode(" Prefer ").unwrap(), "prefer");
+        assert_eq!(normalise_pq_mode("require").unwrap(), "require");
+        assert_eq!(normalise_pq_mode("off").unwrap(), "off");
+        // `inherit` is an upstream-only value; the downstream listener
+        // cannot inherit anything.
+        assert!(normalise_pq_mode("inherit").is_err());
+
+        assert_eq!(normalise_upstream_pq_mode("inherit").unwrap(), "inherit");
+        assert_eq!(normalise_upstream_pq_mode("prefer").unwrap(), "prefer");
+        assert!(normalise_upstream_pq_mode("bogus").is_err());
+    }
+
     #[test]
     fn forwarded_headers_accepts_three_modes_only() {
         assert_eq!(normalise_forwarded_headers(" Append ").unwrap(), "append");

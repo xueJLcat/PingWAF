@@ -21,6 +21,7 @@ const intro = {
     pills: [
       { icon: "shield-check", text: "SQLi · XSS · RCE · traversal" },
       { icon: "refresh", text: "Rules pushed in seconds" },
+      { icon: "lock", text: "Post-quantum TLS (X25519MLKEM768)" },
     ],
     visual: {
       alt: "An animated PingWAF console showing live requests, blocked attacks, agent health, cache hit rate and a traffic waveform",
@@ -163,6 +164,7 @@ const intro = {
           "ACME HTTP-01 and DNS-01 with renewal",
           "Per-site certificate status in heartbeats",
           "mTLS issuance and instant revocation",
+          "Post-quantum key exchange (X25519MLKEM768)",
         ],
         link: { label: "TLS & certificates", path: "/features/#tls" },
       },

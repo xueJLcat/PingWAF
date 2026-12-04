@@ -136,6 +136,32 @@ impl Host {
         (report, endpoints)
     }
 
+    pub(super) fn tls_probe_sites(&self) -> Vec<Arc<pingwaf_agent::cache::SiteRules>> {
+        self.state.forwarding().map(|grant| grant.view().rules.sites()
+            .filter(|(_,site)| site.rules.status == pingwaf_agent::cache::SiteStatus::Active)
+            .map(|(_,site)| site.rules.clone()).collect()).unwrap_or_default()
+    }
+
+    #[cfg(feature = "tls-rustls")]
+    pub(super) fn downstream_probe_targets(&self) -> Vec<(std::net::SocketAddr, String, String)> {
+        let Some(grant) = self.state.forwarding() else { return Vec::new() };
+        let mut targets = std::collections::BTreeMap::new();
+        for (mut addr, protocol, listener) in self.state.live_endpoints().1 {
+            if protocol != pingwaf_proto::IngressProtocol::Https { continue; }
+            if addr.ip().is_unspecified() {
+                addr.set_ip(if addr.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
+            }
+            for (id, site) in grant.view().rules.sites() {
+                let domain = &site.rules.domain;
+                if grant.view().rules.select(listener, domain).is_some_and(|(owner,_)| owner==id)
+                    && site.rules.ssl_config.as_ref().is_some_and(|ssl| ssl.enabled) {
+                    targets.entry(id).or_insert_with(|| (addr, id.to_string(), domain.to_string()));
+                }
+            }
+        }
+        targets.into_values().collect()
+    }
+
     pub(super) fn certificate_orders(&self) -> Option<Arc<std::collections::BTreeMap<String, pingap_config::CertificateConf>>> {
         self.state.forwarding().map(|grant| grant.view().certificate_orders.clone())
     }
@@ -1007,7 +1033,7 @@ mod tests {
         let id = identity.id.clone();
         identity.rules.as_mut().unwrap().ssl = Some(pingwaf_proto::SslConfig {
             enabled: true, self_signed: true, ..Default::default()
-        });
+        }.into());
         invalid.ingress.as_mut().unwrap().protocol = IngressProtocol::Https as i32;
         let (session, incoming) = receive(vec![healthy, invalid]);
         let temp = tempfile::tempdir().unwrap();
@@ -1050,7 +1076,7 @@ mod tests {
             rules.ssl = Some(pingwaf_proto::SslConfig {
                 enabled: true, acme_enabled: true, acme_email: "fixture@example.test".into(),
                 cert_pem: "standby".into(), key_pem: "key".into(), acme_fallback: true, ..Default::default()
-            });
+            }.into());
             if let Some(port) = additional {
                 item.additional_ingresses.push(pingwaf_proto::SiteIngress { port, protocol: IngressProtocol::Http as i32 });
             }
@@ -1236,6 +1262,7 @@ mod tests {
                 client_identities.push((client.der().clone(), client_key.serialized_der().to_vec()));
                 row.rules.as_mut().unwrap().ssl = Some(pingwaf_proto::SslConfig {
                     enabled: true,
+                    pq_mode: if name == "shared.example" && pingap_certificate::pq_supported() { "require" } else { "off" }.into(),
                     min_tls_version: if name == "shared.example" { "1.3" } else { "1.2" }.into(),
                     max_tls_version: if name == "shared.example" { "1.3" } else { "1.2" }.into(),
                     mtls_enabled: true,
@@ -1246,7 +1273,7 @@ mod tests {
                     cert_pem,
                     key_pem,
                     ..Default::default()
-                });
+                }.into());
                 if name == "other.example" {
                     row.rules.as_mut().unwrap().oidc = Some(pingwaf_proto::OidcConfig {
                         enabled: true,
@@ -1261,7 +1288,12 @@ mod tests {
                     });
                 }
                 sites.push(item);
-                tasks.spawn(origin(origin_socket, name, false));
+                tasks.spawn(async move {
+                    origin_once(&origin_socket, name, false).await;
+                    if name == "shared.example" {
+                        origin_once(&origin_socket, name, false).await;
+                    }
+                });
             }
 
             let cache = tempfile::tempdir().unwrap();
@@ -1274,10 +1306,14 @@ mod tests {
                 upstream.run_health_check().await.unwrap();
             }
 
-            let config = |identity: Option<usize>, alpn: &[u8], sni: bool, tls12_only: bool| {
+            let make_client = |identity: Option<usize>, alpn: &[u8], sni: bool, tls12_only: bool, classical_only: bool| {
                 use rustls::version::{TLS12, TLS13};
                 let versions = if tls12_only { &[&TLS12][..] } else { &[&TLS13, &TLS12][..] };
-                let builder = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+                if classical_only {
+                    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+                }
+                let builder = ClientConfig::builder_with_provider(Arc::new(provider))
                     .with_protocol_versions(versions).unwrap().with_root_certificates(roots.clone());
                 let mut config = if let Some(i) = identity {
                     let (cert, key) = &client_identities[i];
@@ -1289,6 +1325,7 @@ mod tests {
                 config.alpn_protocols.push(alpn.to_vec());
                 TlsConnector::from(Arc::new(config))
             };
+            let config = |identity, alpn: &[u8], sni, tls12| make_client(identity, alpn, sni, tls12, false);
             let connect = |client: TlsConnector, name: &'static str, forwarding_state: Arc<AppliedState<Arc<View>>>| {
                 let proxy = &proxy;
 
@@ -1324,11 +1361,19 @@ mod tests {
                 drop(client);
             }
 
+            if pingap_certificate::pq_supported() {
+                let (client, server) = connect(make_client(Some(0), b"http/1.1", true, false, true), "shared.example", state.clone()).await;
+                assert!(client.is_err());
+                assert!(server.await.unwrap().is_err());
+            }
+
             let reusable_client = config(Some(0), b"http/1.1", true, false);
             for _ in 0..2 {
                 let (client, server) = connect(reusable_client.clone(), "shared.example", state.clone()).await;
                 let mut client = client.unwrap();
                 let session = client.get_ref().1;
+                let group = session.negotiated_key_exchange_group().unwrap().name();
+                assert_eq!(group == rustls::NamedGroup::X25519MLKEM768, pingap_certificate::pq_supported());
                 assert_eq!(session.alpn_protocol(), Some(&b"http/1.1"[..]));
                 assert_ne!(session.handshake_kind().unwrap(), rustls::HandshakeKind::Resumed);
                 client.write_all(b"GET /route HTTP/1.1\r\nHost: other.example\r\nConnection: close\r\n\r\n").await.unwrap();
@@ -1398,6 +1443,23 @@ mod tests {
                     assert!(response.starts_with(&format!("HTTP/1.1 {expected}")), "{mode} {path}: {response}");
                 }
             }
+            let version = state.forwarding().unwrap().version();
+            let mut receiver = Receiver::default();
+            receiver.set_session(Some(version.session));
+            sites[0].site.as_mut().unwrap().rules.as_mut().unwrap().ssl.as_mut().unwrap().pq_mode = "off".into();
+            let next = receive_version(&mut receiver, version.session, version.authority, version.generation + 1, sites);
+            let pending = state.prepare(next).unwrap().unwrap();
+            let view = Arc::new(View::build(pending.candidate(), cache.path()).unwrap());
+            assert!(state.publish(pending, view).unwrap());
+            let (client, server) = connect(make_client(Some(0), b"http/1.1", true, false, true), "shared.example", state).await;
+            let mut client = client.unwrap();
+            assert_eq!(client.get_ref().1.negotiated_key_exchange_group().unwrap().name(), rustls::NamedGroup::X25519);
+            client.write_all(b"GET /route HTTP/1.1\r\nHost: shared.example\r\nConnection: close\r\n\r\n").await.unwrap();
+            let response = read_closed_tls_response(&mut client).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.ends_with("shared.example"), "{response}");
+            server.await.unwrap().unwrap();
+
             while let Some(result) = tasks.join_next().await {
                 result.unwrap();
             }
@@ -1436,6 +1498,10 @@ mod tests {
     }
 
     async fn origin(socket: TcpListener, marker: &str, check_cookies: bool) {
+        origin_once(&socket, marker, check_cookies).await;
+    }
+
+    async fn origin_once(socket: &TcpListener, marker: &str, check_cookies: bool) {
         loop {
             let (mut io, _) = socket.accept().await.unwrap();
             let request = read_origin_headers(&mut io).await;

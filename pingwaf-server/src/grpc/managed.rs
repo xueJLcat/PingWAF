@@ -270,7 +270,7 @@ async fn build_in_view(
         sites.retain(|site| !large.contains(&site.id));
     }
     let mut config = super::config::assemble_managed_config_for(tx, &sites, supports_compact_ip_groups).await?;
-    super::scope_acme_sites(config.sites.iter_mut().filter_map(|entry| entry.site.as_mut()), agent_id, agent.acme_issuer);
+    super::scope_acme_sites(config.sites.iter_mut().filter_map(|entry| entry.site.as_mut()), agent_id, agent.acme_issuer, agent.version.as_deref());
     if !supports_dynamic_pages { config.sites.retain(|s| s.protected_pages.iter().all(|r| r.dynamic_stage == "off" || r.dynamic_stage.is_empty())); }
     if !supports_page_integrity { config.sites.retain(|site| site.protected_pages.is_empty()); }
     if !config.ip_groups.is_empty() {

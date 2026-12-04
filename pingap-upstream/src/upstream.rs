@@ -64,6 +64,7 @@ use pingora::utils::tls::{WrappedX509, parse_x509};
 #[cfg(feature = "tls-rustls")]
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
@@ -264,6 +265,10 @@ pub struct Upstream {
 
     /// Whether to verify TLS certificates from backend servers
     verify_cert: Option<bool>,
+
+    /// TLS 1.3 key-exchange groups advertised to the origin, in preference
+    /// order. `None` keeps the backend default.
+    curves: Option<Cow<'static, str>>,
 
     /// Application Layer Protocol Negotiation settings (H1, H2, H2H1)
     alpn: ALPN,
@@ -813,6 +818,19 @@ impl Upstream {
             message,
         };
 
+        if let Some(curves) = conf.curves.as_deref().filter(|_| tls) {
+            #[cfg(feature = "tls-rustls")]
+            if curves != "X25519MLKEM768:X25519:P-256" {
+                return Err(invalid(format!("pool {name}: the rustls origin connector cannot enforce key-exchange groups {curves}; use prefer or the OpenSSL backend")));
+            }
+            #[cfg(feature = "openssl")]
+            {
+                use pingora::tls::ssl::{SslContextBuilder, SslMethod};
+                SslContextBuilder::new(SslMethod::tls_client())
+                    .and_then(|mut ctx| ctx.set_groups_list(curves))
+                    .map_err(|error| invalid(format!("pool {name}: unsupported TLS key-exchange groups {curves}: {error}")))?;
+            }
+        }
         let alpn = match conf.alpn.as_deref().map(str::to_uppercase).as_deref()
         {
             None | Some("") | Some("H1") => ALPN::H1,
@@ -941,6 +959,7 @@ impl Upstream {
             idle_timeout: conf.idle_timeout.or(Some(Duration::from_secs(60))),
             write_timeout: conf.write_timeout,
             verify_cert: conf.verify_cert,
+            curves: conf.curves.clone().map(Cow::Owned),
             tcp_recv_buf: conf.tcp_recv_buf.map(|item| item.as_u64() as usize),
             tcp_keepalive,
             tcp_fast_open: conf.tcp_fast_open,
@@ -1177,6 +1196,8 @@ impl Upstream {
         if let Some(verify_cert) = self.verify_cert {
             p.options.verify_cert = verify_cert;
         }
+        // TLS 1.3 group order (post-quantum preference) for this origin.
+        p.options.curves.clone_from(&self.curves);
         // Set protocol negotiation settings
         p.options.alpn = self.alpn.clone();
         // Hop-by-hop / Connection / Upgrade handling for this upstream
@@ -1795,6 +1816,15 @@ mod tests {
         .unwrap();
         assert!(up.backend_stats.is_none());
         assert!(up.circuit_breaker_states.is_none());
+    }
+
+    #[cfg(feature = "tls-rustls")]
+    #[test]
+    fn rustls_origins_reject_group_restrictions_the_connector_cannot_enforce() {
+        for (curves, accepted) in [("X25519MLKEM768", false), ("X25519:P-256", false), ("X25519MLKEM768:X25519:P-256", true)] {
+            let cfg = UpstreamConf { addrs: vec!["127.0.0.1:443".into()], sni: Some("origin.example".into()), curves: Some(curves.into()), ..Default::default() };
+            assert_eq!(Upstream::new("test", &cfg, None).is_ok(), accepted);
+        }
     }
 
     #[test]

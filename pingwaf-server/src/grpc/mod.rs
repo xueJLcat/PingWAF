@@ -101,17 +101,20 @@ pub(crate) fn scope_acme_for_agent(
     config: &mut SiteConfig,
     agent_id: Uuid,
     acme_issuer: bool,
+    version: Option<&str>,
 ) {
-    scope_acme_sites(config.sites.iter_mut(), agent_id, acme_issuer);
+    scope_acme_sites(config.sites.iter_mut(), agent_id, acme_issuer, version);
     config.config_hash.clear();
     config.config_hash = config::fingerprint(config);
 }
 
-fn scope_acme_sites<'a>(sites: impl Iterator<Item = &'a mut pingwaf_proto::control_plane::Site>, agent_id: Uuid, acme_issuer: bool) {
+fn scope_acme_sites<'a>(sites: impl Iterator<Item = &'a mut pingwaf_proto::control_plane::Site>, agent_id: Uuid, acme_issuer: bool, version: Option<&str>) {
+    let pq_wire = agent_uses_pq_ssl_wire(version);
     let agent_id = agent_id.to_string();
     for site in sites {
         let Some(rules) = site.rules.as_mut() else { continue };
         if let Some(ssl) = rules.ssl.as_mut() {
+            ssl.set_pq_wire(pq_wire);
             scope_ssl_for_agent(ssl, &agent_id, acme_issuer);
             rules.config_hash.clear();
             rules.config_hash = config::fingerprint(rules);
@@ -141,6 +144,10 @@ fn scope_ssl_for_agent(ssl: &mut pingwaf_proto::control_plane::SslConfig, agent_
     ssl.acme_challenge_type = 0;
     ssl.acme_dns_provider.clear();
     ssl.acme_dns_config.clear();
+}
+
+fn agent_uses_pq_ssl_wire(version: Option<&str>) -> bool {
+    version.is_some_and(|reported| crate::api::capabilities::version_supports(reported, "0.33.21"))
 }
 
 /// Whether an agent understands the compact IP-group bundle
@@ -194,7 +201,7 @@ pub(crate) async fn repush_agent_config(
 async fn legacy_agent_command(db: &DatabaseConnection, row: &agent::Model) -> Result<ServerCommand, DbErr> {
     let visible = agent_visible_site_ids(db, row).await?;
     let mut config = build_site_config(db, Some(&visible), agent_wants_compact_ip_groups(row.version.as_deref())).await?;
-    scope_acme_for_agent(&mut config, row.id, row.acme_issuer);
+    scope_acme_for_agent(&mut config, row.id, row.acme_issuer, row.version.as_deref());
     Ok(update_site_command(config))
 }
 
@@ -272,7 +279,7 @@ pub(crate) async fn notify_config_changed_for(
                 continue;
             },
         };
-        scope_acme_for_agent(&mut payload, row.id, row.acme_issuer);
+        scope_acme_for_agent(&mut payload, row.id, row.acme_issuer, row.version.as_deref());
         let command = update_site_command(payload);
         if registry.send_command(&row.id, command).await {
             delivered += 1;
@@ -434,7 +441,7 @@ async fn push_visible_bundle(
             config
         },
     };
-    scope_acme_for_agent(&mut payload, row.id, row.acme_issuer);
+    scope_acme_for_agent(&mut payload, row.id, row.acme_issuer, row.version.as_deref());
     registry
         .send_command(&row.id, update_site_command(payload))
         .await
@@ -779,7 +786,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                         ..Default::default()
-                    }),
+                    }.into()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -791,7 +798,7 @@ mod tests {
     #[test]
     fn consumer_bundle_keeps_pem_and_drops_acme_credentials() {
         let mut config = bundle(true);
-        scope_acme_for_agent(&mut config, Uuid::new_v4(), false);
+        scope_acme_for_agent(&mut config, Uuid::new_v4(), false, None);
         let ssl = config.sites[0]
             .rules
             .as_ref()
@@ -808,7 +815,7 @@ mod tests {
     #[test]
     fn issuer_bundle_keeps_acme_credentials() {
         let mut config = bundle(true);
-        scope_acme_for_agent(&mut config, Uuid::new_v4(), true);
+        scope_acme_for_agent(&mut config, Uuid::new_v4(), true, None);
         let ssl = config.sites[0]
             .rules
             .as_ref()
@@ -846,7 +853,7 @@ mod tests {
             ssl.acme_enabled = true;
             ssl.acme_email = "ops@example.com".to_string();
         }
-        scope_acme_for_agent(&mut config, Uuid::new_v4(), false);
+        scope_acme_for_agent(&mut config, Uuid::new_v4(), false, None);
         let ssl = config.sites[0]
             .rules
             .as_ref()
@@ -874,7 +881,7 @@ mod tests {
             .and_then(|rules| rules.ssl.as_mut())
             .expect("the test bundle carries TLS material")
             .acme_issuer_agent_id = designated.to_string();
-        scope_acme_for_agent(&mut config, other, true);
+        scope_acme_for_agent(&mut config, other, true, None);
         let ssl = config.sites[0]
             .rules
             .as_ref()
@@ -892,7 +899,7 @@ mod tests {
             .and_then(|rules| rules.ssl.as_mut())
             .expect("the test bundle carries TLS material")
             .acme_issuer_agent_id = designated.to_string();
-        scope_acme_for_agent(&mut config, designated, false);
+        scope_acme_for_agent(&mut config, designated, false, None);
         let ssl = config.sites[0]
             .rules
             .as_ref()

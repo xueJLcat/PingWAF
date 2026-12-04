@@ -31,7 +31,7 @@ impl TlsSite {
         let http1 = ssl.http1_enabled.unwrap_or(true);
         let http2 = ssl.http2_enabled.unwrap_or(true);
         ensure!(http1 || http2, "no HTTP protocol enabled on HTTPS site");
-        let min = tls_version(&ssl.min_tls_version, 2)?;
+        let min = tls_version(&ssl.min_tls_version, 2)?.max(if ssl.pq_mode == "require" { 3 } else { 2 });
         let max = tls_version(&ssl.max_tls_version, 3)?;
         ensure!(min <= max, "invalid TLS version range");
         let backend = build_backend(ssl, http1, http2, min, max)?;
@@ -106,6 +106,8 @@ pub(super) async fn accept(
         matches!(stream.selected_alpn_proto(), Some(ALPN::H2)) || site.http1,
         "this ingress requires HTTP/2 ALPN"
     );
+    #[cfg(feature = "openssl")]
+    pingap_certificate::record_site_tls_posture(&id.to_string(), stream.ssl());
     Ok(Box::new(stream))
 }
 
@@ -128,6 +130,9 @@ fn build_backend(
 
     let mut acceptor =
         SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
+    if let Some(groups) = pingap_certificate::pq_groups(&ssl.pq_mode).map_err(anyhow::Error::msg)? {
+        acceptor.set_groups_list(groups)?;
+    }
     let version = |v| {
         if v == 2 {
             SslVersion::TLS1_2
@@ -197,7 +202,8 @@ fn build_backend(
         (3, 3) => &[&TLS13][..],
         _ => &[&TLS13, &TLS12][..],
     };
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = Arc::new(super::super::rustls_kx_provider(&ssl.pq_mode, "")
+        .context("invalid managed TLS key-exchange policy")?);
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)?;
     let builder = if ssl.mtls_enabled {

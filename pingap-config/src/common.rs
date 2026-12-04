@@ -393,6 +393,11 @@ pub struct UpstreamConf {
     /// Whether to verify upstream TLS certificates
     pub verify_cert: Option<bool>,
 
+    /// TLS 1.3 key-exchange groups advertised to the origin, in preference
+    /// order (e.g. `X25519MLKEM768:X25519:P-256`). Unset keeps the backend
+    /// default.
+    pub curves: Option<String>,
+
     /// Health check URL to verify upstream server status
     pub health_check: Option<String>,
 
@@ -1291,6 +1296,12 @@ pub struct ServerConf {
     /// Maximum TLS version to use (e.g. "tlsv1.3").
     /// Rejected at config validation under the rustls backend.
     pub tls_max_version: Option<String>,
+
+    /// Downstream post-quantum key-exchange policy: `prefer`, `require` or
+    /// `off`. Unset keeps the backend default (PQ-first on a capable build).
+    /// One listener serves every site, so the control plane aggregates the
+    /// sites' preferences into this value.
+    pub pq_mode: Option<String>,
 
     /// Whether to use global certificates instead of per-server certs
     pub global_certificates: Option<bool>,

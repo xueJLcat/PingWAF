@@ -155,6 +155,11 @@ mod m20240101_000127_static_directory_imports;
 mod m20240101_000128_tagged_delivery;
 mod m20240101_000115_agent_site_tags;
 mod m20240101_000116_site_forwarded_headers;
+mod m20240101_000117_site_ssl_pq_mode;
+mod m20240101_000118_site_upstream_pool_pq_mode;
+mod m20240101_000119_tls_settings;
+mod m20240101_000120_site_ssl_tls_posture;
+mod m20240101_000121_site_ssl_agent_backend;
 
 use sea_orm_migration::prelude::*;
 
@@ -307,10 +312,15 @@ impl MigratorTrait for Migrator {
             Box::new(m20240101_000116_dynamic_review::Migration),
             Box::new(m20240101_000116_site_forwarded_headers::Migration),
             Box::new(m20240101_000117_listener_tls::Migration),
+            Box::new(m20240101_000117_site_ssl_pq_mode::Migration),
             Box::new(m20240101_000118_panel_listeners::Migration),
+            Box::new(m20240101_000118_site_upstream_pool_pq_mode::Migration),
+            Box::new(m20240101_000119_tls_settings::Migration),
             Box::new(m20240101_000119_tunnel_listener_error::Migration),
+            Box::new(m20240101_000120_site_ssl_tls_posture::Migration),
             Box::new(m20240101_000120_syslog::Migration),
             Box::new(m20240101_000121_all_site_listeners::Migration),
+            Box::new(m20240101_000121_site_ssl_agent_backend::Migration),
             Box::new(m20240101_000122_site_cache_gate::Migration),
             Box::new(m20240101_000123_certificate_references::Migration),
             Box::new(m20240101_000124_backup_static_releases::Migration),
@@ -329,7 +339,7 @@ mod tests {
     #[test]
     fn migrations_are_ordered_and_unique() {
         let migrations = Migrator::migrations();
-        assert_eq!(migrations.len(), 141);
+        assert_eq!(migrations.len(), 146);
         let names: Vec<String> =
             migrations.iter().map(|m| m.name().to_owned()).collect();
         let mut sorted = names.clone();

@@ -21,6 +21,7 @@ const intro = {
     pills: [
       { icon: "shield-check", text: "SQLi · XSS · RCE · traversal" },
       { icon: "refresh", text: "Reglas aplicadas en segundos" },
+      { icon: "lock", text: "TLS poscuántico (X25519MLKEM768)" },
     ],
     visual: {
       alt: "Animación de la consola PingWAF con peticiones en vivo, ataques bloqueados, estado de los agentes, tasa de aciertos de caché y curva de tráfico",
@@ -163,6 +164,7 @@ const intro = {
           "ACME HTTP-01 y DNS-01 con renovación",
           "Estado del certificado por sitio en el heartbeat",
           "Emisión y revocación inmediata de mTLS",
+          "Intercambio de claves poscuántico (X25519MLKEM768)",
         ],
         link: { label: "TLS y certificados", path: "/features/#tls" },
       },

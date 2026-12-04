@@ -1,9 +1,8 @@
 # Browser E2E
 
-Playwright tests for the real console and edge. Application setup and
-assertions go through the browser; the shell is only used for containers,
-logs, TLS inspection and database diagnostics. No test calls the PingWAF REST
-API directly.
+Playwright tests for the console and edge. Browser interactions exercise operator
+workflows. Individual tests also use API requests to arrange data, simulate a
+concurrent write or verify the saved result.
 
 ## Coverage
 
@@ -13,7 +12,7 @@ API directly.
 | `specs/proxy-upstream.spec.ts` | multi-origin and health/failover checks |
 | `specs/proxy-protocol.spec.ts` | WebSocket, 1 MiB+ response, request headers, HTTPS origin |
 | `specs/proxy-cache-compression.spec.ts` | edge HIT/MISS via an origin sequence, upstream gzip; brotli is checked with `curl --compressed` because Chromium 156 reports `ERR_CONTENT_DECODING_FAILED` for the fixture |
-| `specs/proxy-errors.spec.ts` | unknown host, path traversal, 1 MiB upload |
+| `specs/proxy-errors.spec.ts` | independent 1 MiB upload with origin SHA-256 verification, plus unknown-host and path boundary checks |
 | `specs/acme-staging.spec.ts` | unreachable upstream + HTTP-01 + staging issuer + HTTPS/HTTP2 |
 
 ## Demo origin
@@ -47,7 +46,7 @@ The native release workflow also runs browser tests against the packaged binary 
 ```bash
 cd e2e
 npm ci
-E2E_ADMIN_PASSWORD='...' E2E_ACME_DOMAIN=mirror.e2e.test npm test
+E2E_ADMIN_PASSWORD='...' npm test
 ```
 
 `E2E_ADMIN_PASSWORD` is required and is never written to a config file. The
@@ -57,8 +56,11 @@ issuer is checked separately with `openssl`.
 
 The suite serialises workers because all tests share one demo control plane.
 Each test creates unique `*-<run>.e2e.test` sites and removes them in a
-`finally` block. The ACME test deletes and recreates the configured domain; it
-must only run against the dedicated demo with a pre-test database snapshot.
+`finally` block. To run the optional public ACME test, use a disposable domain
+you control, with public DNS pointing to the edge and port 80 reachable. Start
+the certificate issuer with `PINGAP_ACME_STAGING=true`, then set
+`E2E_ACME_DOMAIN` in the test runner. The test deletes and recreates the domain
+on the dedicated demo, so take its pre-test database snapshot first.
 
 ## Diagnostics
 

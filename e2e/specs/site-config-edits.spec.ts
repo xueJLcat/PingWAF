@@ -3,6 +3,67 @@ import type { Locator, Route } from '@playwright/test'
 import { expect, test } from '../fixtures/app'
 import { requiredEnv } from '../support/env'
 
+test('global key exchange defaults keep a draft when another default changes', async ({ app }) => {
+  const { page } = app
+  const endpoint = app.adminUrl('/api/v1/settings/tls')
+  let settings = { id: 1, downstream_pq_mode: 'prefer', upstream_pq_mode: 'prefer' }
+  await page.route(endpoint, route => {
+    if (route.request().method() === 'PUT') settings = { ...settings, ...route.request().postDataJSON() }
+    return route.fulfill({ json: settings })
+  })
+  const start = Date.now()
+  await page.clock.setFixedTime(start)
+  await page.goto(app.adminUrl('/settings#tls-pq'))
+  const down = page.getByRole('combobox', { name: 'Downstream default' })
+  const up = page.getByRole('combobox', { name: 'Upstream default' })
+  await down.selectOption('off')
+  settings.upstream_pq_mode = 'require'
+  await page.clock.setFixedTime(start + 60_000)
+  await Promise.all([
+    page.waitForResponse(r => r.url() === endpoint && r.request().method() === 'GET'),
+    page.evaluate(() => window.dispatchEvent(new Event('visibilitychange'))),
+  ])
+  await expect(down).toHaveValue('off')
+  await expect(up).toHaveValue('require')
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.url() === endpoint && r.request().method() === 'PUT'),
+    page.locator('#tls-pq').getByRole('button', { name: 'Save' }).click(),
+  ])
+  expect(response.request().postDataJSON()).toEqual({ downstream_pq_mode: 'off' })
+  await expect(up).toHaveValue('require')
+})
+
+test('site SSL lists the authorized serving node and issuer on page two', async ({ app }) => {
+  const { page } = app
+  const domain = `tls-inventory-${randomUUID()}.e2e.test`
+  const site = await app.createSite({ name: domain, domain, upstream: requiredEnv('E2E_ORIGIN_URL') })
+  const certificate = { id: randomUUID(), site_id: site, domain, auto_renew: true, status: 'active',
+    relation: 'owner', has_certificate: true, acme_issuer_agent_id: null }
+  const nodes = Array.from({ length: 201 }, (_, i) => ({
+    id: randomUUID(), hostname: `tls-node-${i + 1}`, site_scope: 'selected', site_ids: [site], acme_issuer: i === 200,
+  }))
+  try {
+    await page.route(url => url.pathname === '/api/v1/agents' && url.searchParams.get('delivery_candidate_for') === site, route => {
+      const pageNumber = Number(new URL(route.request().url()).searchParams.get('page'))
+      const start = (pageNumber - 1) * 200
+      return route.fulfill({ json: { items: nodes.slice(start, start + 200), page: pageNumber, page_size: 200, total: nodes.length } })
+    })
+    await page.route(app.adminUrl(`/api/v1/sites/${site}/ssl-settings`), async route => {
+      const response = await route.fetch()
+      await route.fulfill({ response, json: { ...await response.json(), certificate_id: certificate.id } })
+    })
+    await page.route(url => url.pathname === `/api/v1/sites/${site}/certificates`, route =>
+      route.fulfill({ json: { items: [certificate], page: 1, page_size: 200, total: 1 } }))
+    await page.goto(app.adminUrl(`/sites/${site}/ssl`))
+    await expect(page.getByRole('checkbox', { name: /tls-node-201\b/ })).toBeChecked()
+    const issuer = page.getByRole('combobox', { name: 'Certificate issuer node' })
+    await expect(issuer.getByRole('option', { name: 'tls-node-201', exact: true })).toHaveCount(1)
+    await expect(issuer.getByRole('option')).toHaveCount(2)
+  } finally {
+    await app.deleteSite(domain)
+  }
+})
+
 test('TLS and HTTP cards preserve independent writes and report same-field conflicts', async ({ app }) => {
   const { page } = app
   const domain = `ssl-cards-${randomUUID()}.e2e.test`
@@ -46,6 +107,19 @@ test('TLS and HTTP cards preserve independent writes and report same-field confl
     await expect(age).toHaveValue('400')
     await age.fill('500')
     expect(await (await save('SSL settings')).json()).toMatchObject({ hsts_max_age: 500, http2_enabled: false })
+
+    const pq = page.getByRole('combobox', { name: 'Post-quantum key exchange', exact: true })
+    await expect(pq).toHaveValue('prefer')
+    await pq.selectOption('off')
+    const pqSaved = await save('SSL settings')
+    expect(pqSaved.request().postDataJSON()).toEqual({ pq_mode: 'off', expected_fields: { pq_mode: 'prefer' } })
+    expect(await pqSaved.json()).toMatchObject({ pq_mode: 'off', hsts_max_age: 500, http2_enabled: false })
+    await pq.selectOption('require')
+    await put({ pq_mode: 'prefer' })
+    expect((await save('SSL settings')).status()).toBe(409)
+    await expect(pq).toHaveValue('require')
+    await discard.click()
+    await expect(pq).toHaveValue('prefer')
   } finally {
     if (!page.isClosed()) expect((await page.request.delete(app.adminUrl(`/api/v1/sites/${id}`), { headers })).ok()).toBe(true)
   }

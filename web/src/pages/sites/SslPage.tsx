@@ -96,6 +96,7 @@ const toHttpsDraft = (s: SslSettings): HttpsDraft => ({
 const toTlsDraft = (s: SslSettings): TlsDraft => ({
   min_tls_version: String(s.min_tls_version),
   max_tls_version: s.max_tls_version ? String(s.max_tls_version) : null,
+  pq_mode: String(s.pq_mode ?? 'prefer'),
   hsts_enabled: s.hsts_enabled,
   hsts_max_age: s.hsts_max_age,
   always_use_https: s.always_use_https,
@@ -282,8 +283,8 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
   // scope. Binding here writes the same `agent_sites` rows the agent page's
   // "manage sites" dialog writes, so either direction stays consistent.
   const agentsQuery = useQuery({
-    queryKey: agentKeys.all,
-    queryFn: () => agentsApi.list({ page_size: 200 }),
+    queryKey: agentKeys.deliveryCandidates(siteId),
+    queryFn: () => agentsApi.inventory({ delivery_candidate_for: siteId }),
     enabled: Boolean(siteId),
   })
   const agents = useMemo(
@@ -473,6 +474,7 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
     mutationFn: () => sslApi.updateSettings(siteId, { clear_certificate: true }),
     onSuccess: (saved) => {
       queryClient.setQueryData(sslKeys.settings(siteId), saved)
+      void queryClient.invalidateQueries({ queryKey: sslKeys.posture(siteId) })
       setDrafts((prev) =>
         prev ? { ...prev, https: { ...prev.https, certificate_id: null } } : prev,
       )
@@ -493,6 +495,7 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
     }) => sslApi.updateSettings(siteId, payload),
     onSuccess: (saved, { scope, payload }) => {
       queryClient.setQueryData(sslKeys.settings(siteId), saved)
+      void queryClient.invalidateQueries({ queryKey: sslKeys.posture(siteId) })
       setDrafts((prev) =>
         prev
           ? {
@@ -794,6 +797,8 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
           deployment default and each pool's own pin. */}
       <OriginVerifyCard siteId={siteId} canWrite={canWrite} />
 
+      <TlsPostureCard siteId={siteId} />
+
       {/* HTTPS + certificate source — the posture that matters most */}
       <Card className="mb-6">
         <CardHeader
@@ -1047,7 +1052,11 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
             <p className="text-[13px] font-medium text-fg">
               {t('pages.ssl.servingAgents')}
             </p>
-            {targetTags.length > 0 ? (
+            {agentsQuery.isError ? (
+              <ErrorState variant="inline" error={agentsQuery.error} onRetry={() => void agentsQuery.refetch()} />
+            ) : agentsQuery.isPending ? (
+              <SkeletonRows rows={2} columns={2} />
+            ) : targetTags.length > 0 ? (
               <div className="flex flex-col gap-1.5 rounded-md border border-line bg-recessed/40 px-3 py-2.5">
                 <p className="text-[13px] text-fg">
                   {t('pages.ssl.deliveryByTags', {
@@ -1062,8 +1071,6 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
                   {t('pages.ssl.deliveryByTagsEdit')}
                 </Link>
               </div>
-            ) : agentsQuery.isPending ? (
-              <SkeletonRows rows={2} columns={2} />
             ) : agents.length === 0 ? (
               <p className="text-xs text-fg-subtle">
                 {t('pages.ssl.noAgents')}
@@ -1117,7 +1124,7 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
                 })}
               </div>
             )}
-            {!agentsQuery.isPending &&
+            {agentsQuery.isSuccess &&
               agents.length > 0 &&
               servingAgents.length === 0 && (
                 <p className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-fg">
@@ -1214,6 +1221,19 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
             {drafts.tls.max_tls_version === null && serverMaxVersion && (
               <p className="-mt-3 text-xs text-fg-subtle">{t('pages.ssl.maxVersionSticky')}</p>
             )}
+
+            <Select
+              label={t('pages.ssl.pqMode')}
+              value={drafts.tls.pq_mode}
+              disabled={!canWrite || savingScope === 'tls'}
+              hint={t('pages.ssl.pqModeHint')}
+              options={[
+                { value: 'prefer', label: t('pages.ssl.pqPrefer') },
+                { value: 'require', label: t('pages.ssl.pqRequire') },
+                { value: 'off', label: t('pages.ssl.pqOff') },
+              ]}
+              onChange={(e) => patchTls({ pq_mode: e.target.value })}
+            />
 
             <Switch
               checked={drafts.tls.hsts_enabled}
@@ -1723,3 +1743,77 @@ function Detail({
 }
 
 export default SslPage
+
+/* ── TLS posture summary: the six facts the PQ feature exposes ── */
+
+function TlsPostureCard({ siteId }: { siteId: string }) {
+  const { t } = useTranslation()
+  const query = useQuery({
+    queryKey: sslKeys.posture(siteId),
+    queryFn: () => sitesApi.getSsl(siteId),
+    enabled: Boolean(siteId),
+  })
+  const ssl = query.data
+  if (!ssl) return null
+
+  const pq =
+    ssl.downstream_pq === 'hybrid'
+      ? t('pages.ssl.pqHybrid')
+      : ssl.downstream_pq === 'unavailable'
+        ? t('pages.ssl.pqUnavailable')
+        : t('pages.ssl.pqClassical')
+  const backend = ssl.openssl_version
+    ? `OpenSSL ${ssl.openssl_version}`
+    : ssl.tls_backend
+  const cert =
+    [ssl.cert_key_type, ssl.cert_signature_algorithm]
+      .filter(Boolean)
+      .join(' / ') || t('pages.ssl.postureUnknown')
+  const upstream =
+    ssl.upstream_pq === null
+      ? t('pages.ssl.postureUnknown')
+      : ssl.upstream_pq
+        ? t('pages.ssl.postureYes')
+        : t('pages.ssl.postureNo')
+
+  const kx =
+    ssl.downstream_kx_source === 'negotiated'
+      ? ssl.downstream_kx_group
+      : `${ssl.downstream_kx_group} (${t('pages.ssl.postureConfigured')})`
+  const rows: Array<[string, string]> = [
+    [
+      t('pages.ssl.postureProtocol'),
+      ssl.negotiated_tls_version
+        ? `${ssl.negotiated_tls_version} (${ssl.min_tls_version} – ${
+            ssl.max_tls_version ?? t('pages.ssl.postureNoUpperBound')
+          })`
+        : `${ssl.min_tls_version} – ${
+            ssl.max_tls_version ?? t('pages.ssl.postureNoUpperBound')
+          }`,
+    ],
+    [t('pages.ssl.postureKx'), kx],
+    [t('pages.ssl.posturePq'), pq],
+    [t('pages.ssl.postureCert'), cert],
+    [t('pages.ssl.postureBackend'), backend],
+    [t('pages.ssl.postureUpstreamPq'), upstream],
+  ]
+
+  return (
+    <Card className="mb-6">
+      <CardHeader
+        title={t('pages.ssl.postureTitle')}
+        description={t('pages.ssl.postureDescription')}
+      />
+      <CardBody>
+        <dl className="grid grid-cols-1 gap-x-8 gap-y-3 sm:grid-cols-2">
+          {rows.map(([label, value]) => (
+            <div key={label} className="flex items-baseline justify-between gap-4 border-b border-line/60 pb-2">
+              <dt className="text-xs text-fg-subtle">{label}</dt>
+              <dd className="pw-mono text-right text-[13px] text-fg">{value}</dd>
+            </div>
+          ))}
+        </dl>
+      </CardBody>
+    </Card>
+  )
+}

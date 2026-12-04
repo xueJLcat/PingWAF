@@ -174,6 +174,7 @@ export const sslKeys = {
   list: (siteId: string) => [...sslKeys.site(siteId), 'list'] as const,
   detail: (siteId: string, id: string) => [...sslKeys.site(siteId), 'detail', id] as const,
   settings: (siteId: string) => [...sslKeys.site(siteId), 'settings'] as const,
+  posture: (siteId: string) => [...sslKeys.site(siteId), 'posture'] as const,
   available: (siteId: string) => [...sslKeys.site(siteId), 'available'] as const,
   global: (query?: CertificateListQuery) => [...sslKeys.all, 'global', query ?? {}] as const,
   summary: () => [...sslKeys.all, 'summary'] as const,

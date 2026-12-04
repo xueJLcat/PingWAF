@@ -1363,6 +1363,7 @@ The effective TLS posture of the site.
   "https_enabled": true,
   "min_tls_version": "1.2",
   "max_tls_version": null,
+  "pq_mode": "prefer",
   "self_signed": false,
   "certificate_id": "uuid",
   "mtls_enabled": false,
@@ -1388,6 +1389,9 @@ original values of the public SSL settings they edited. For example,
 HTTP/2 only if the stored value is still false. A mismatch returns `409` and
 identifies the field. An unknown field in the precondition returns `400`.
 Omitting the map preserves the existing partial-update behavior.
+
+`pq_mode` accepts `prefer`, `require` or `off`. Include its original value in
+`expected_fields` when changing this policy from an open site editor.
 
 **Request:**
 ```json
@@ -5676,6 +5680,46 @@ edit.
 
 **Response (200):** the updated row, same shape as `GET`.
 
+### GET /settings/tls
+
+The deployment-wide post-quantum TLS defaults, stored as a single row.
+Administrators only.
+
+- `downstream_pq_mode` is the policy a new site starts with when it does not
+  choose its own (`prefer`, `require` or `off`).
+- `upstream_pq_mode` is the policy every origin pool with `pq_mode: inherit`
+  follows.
+
+The row is created with both values set to `prefer` on first read.
+
+**Response (200):**
+```json
+{
+  "id": 1,
+  "downstream_pq_mode": "prefer",
+  "upstream_pq_mode": "prefer",
+  "updated_at": "2026-12-04T00:00:00Z"
+}
+```
+
+### PUT /settings/tls
+
+Set the deployment-wide post-quantum defaults. Administrators only. Either or
+both fields may be supplied; a body with neither is rejected with `400`, and
+an unknown mode (including `inherit`, which is pool-level only) is rejected
+with `400`. The upstream value rides inside every rule bundle, so a change
+pushes fresh bundles to the agents immediately.
+
+**Request:**
+```json
+{
+  "downstream_pq_mode": "prefer",
+  "upstream_pq_mode": "require"
+}
+```
+
+**Response (200):** the updated row, same shape as `GET`.
+
 ### GET /settings/server-header
 
 The deployment-wide `Server` response header policy. Administrators only. It
@@ -6122,6 +6166,8 @@ Immediately applies retention to every scope: versions older than 30 days are de
 Administrators only. The encrypted JSON envelope contains the manifest and configuration snapshot for a deployment, global settings or a site. Secrets are protected by an operator-supplied password (minimum 12 characters) using Argon2id and AES-256-GCM, compressed with zstd and verified with SHA-256 checksums. Remote targets receive only this encrypted envelope. Passwords are never stored or logged.
 
 The restorable catalogue covers site policy, shared resources, OIDC providers and visitors, visitor grants and passkeys, notifications, AI, cache, certificates and approved instance settings. Global and deployment snapshots from schema 5 include the response Server header policy. Restoring an earlier snapshot preserves the current header policy. Console users, console API keys and passkeys, agent state, logs, temporary authentication state, environment variables and local GeoIP files are excluded. `instance_settings.jwt_secret` is always excluded. Instance-sealed AI and notification credentials are opened before encryption and re-sealed with the current instance key on restore.
+
+Global and deployment snapshots in schema 7 include the deployment-wide TLS key-exchange policies. Restoring an earlier snapshot preserves the current deployment-wide TLS defaults. Site and deployment backups capture the configured site and upstream pool policies. The most recent TLS handshake and origin probe observations are runtime measurements and are excluded from the backup.
 
 Site and deployment snapshots in schema 6 include page integrity rules, dynamic protection settings and approved versions with their content, digest and approval metadata. The restore preview validates the references and body digests. Candidates, pending reviews and observation events are runtime data. Restoring an older snapshot preserves protection on surviving sites. If a deployment restore removes a protected site, its baselines can be recovered from the new pre-restore backup.
 

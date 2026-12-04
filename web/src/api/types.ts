@@ -245,6 +245,17 @@ export interface UpstreamPool {
    * `origin_settings.verify_cert`; `true`/`false` pin it.
    */
   verify_cert: boolean | null
+  /**
+   * Upstream post-quantum policy: `inherit` follows the deployment setting;
+   * `prefer`/`require`/`off` pin the TLS 1.3 group order for this pool.
+   */
+  pq_mode: 'inherit' | 'prefer' | 'require' | 'off' | string
+  /** Latest origin TLS probe: negotiated key-exchange group. */
+  last_kx_group: string | null
+  /** Latest origin TLS probe: whether the origin negotiated a PQ group. */
+  last_pq: boolean | null
+  /** When the latest origin TLS probe ran. */
+  last_probed_at: string | null
   /** Active HTTP health check; off keeps the agent's default TCP probe. */
   health_check_enabled: boolean
   /** Probe path; always starts with `/`. */
@@ -320,6 +331,28 @@ export interface SslConfig {
   https_enabled: boolean
   min_tls_version: TlsVersion | string
   max_tls_version: TlsVersion | string | null
+  /** Downstream post-quantum policy: prefer, require or off. */
+  pq_mode: 'prefer' | 'require' | 'off' | string
+  /** Whether the control-plane TLS backend can negotiate X25519MLKEM768. */
+  pq_available: boolean
+  /** `openssl` or `rustls`. */
+  tls_backend: string
+  /** OpenSSL runtime version, when the backend is OpenSSL. */
+  openssl_version: string | null
+  /** Key type of the certificate the edge presents. */
+  cert_key_type: string | null
+  /** Signature algorithm of the certificate the edge presents. */
+  cert_signature_algorithm: string | null
+  /** Negotiated TLS 1.3 group, or the configured preference. */
+  downstream_kx_group: string
+  /** `negotiated` when the value came from an agent sample. */
+  downstream_kx_source: string
+  /** Negotiated TLS version from the latest sample, when any. */
+  negotiated_tls_version: string | null
+  /** `hybrid`, `classical` or `unavailable`. */
+  downstream_pq: string
+  /** Every origin pool's latest probe negotiated PQ; null = no probe yet. */
+  upstream_pq: boolean | null
   self_signed: boolean
   /**
    * Whether the certificate the edge actually presents is the generated
@@ -480,6 +513,8 @@ export interface CreatePoolRequest extends PoolHealthCheckFields {
   address_family?: AddressFamily | string
   /** Tunnel connector for this pool's origins; omitted = direct origins. */
   tunnel_id?: string | null
+  /** Upstream PQ policy; omitted = inherit. */
+  pq_mode?: string
 }
 
 export interface UpdatePoolRequest extends PoolHealthCheckFields {
@@ -497,6 +532,8 @@ export interface UpdatePoolRequest extends PoolHealthCheckFields {
   address_family?: AddressFamily | string
   /** Absent leaves the binding alone; an empty string clears it. */
   tunnel_id?: string | null
+  /** Absent leaves the PQ policy alone. */
+  pq_mode?: string
 }
 
 export interface CreateRouteRequest {
@@ -1964,6 +2001,8 @@ export interface SslSettings {
   https_enabled: boolean
   min_tls_version: TlsVersion | string
   max_tls_version: TlsVersion | string | null
+  /** Downstream post-quantum policy: prefer, require or off. */
+  pq_mode: 'prefer' | 'require' | 'off' | string
   self_signed: boolean
   certificate_id: string | null
   mtls_enabled: boolean
@@ -2003,6 +2042,8 @@ export interface UpdateSslSettingsRequest {
   https_enabled?: boolean
   min_tls_version?: TlsVersion | string
   max_tls_version?: TlsVersion | string | null
+  /** Downstream post-quantum policy: prefer, require or off. */
+  pq_mode?: 'prefer' | 'require' | 'off' | string
   self_signed?: boolean
   certificate_id?: string | null
   mtls_enabled?: boolean
@@ -2353,6 +2394,21 @@ export interface OriginSettings {
 
 export interface UpdateOriginSettingsRequest {
   verify_cert: boolean
+}
+
+/** `api::tls_settings::Model` — deployment-wide PQ defaults. */
+export interface TlsSettings {
+  id: number
+  /** Default downstream policy for a site that has not chosen one. */
+  downstream_pq_mode: 'prefer' | 'require' | 'off' | string
+  /** Policy followed by `inherit` origin pools. */
+  upstream_pq_mode: 'prefer' | 'require' | 'off' | string
+  updated_at: string
+}
+
+export interface UpdateTlsSettingsRequest {
+  downstream_pq_mode?: 'prefer' | 'require' | 'off' | string
+  upstream_pq_mode?: 'prefer' | 'require' | 'off' | string
 }
 
 export type ServerHeaderMode = 'default' | 'custom' | 'hidden'

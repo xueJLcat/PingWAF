@@ -6,10 +6,17 @@
 /// agent client must raise their limits to this value.
 pub const MAX_GRPC_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
+mod ssl_fields {
+    include!(concat!(env!("OUT_DIR"), "/ssl/pingwaf.rs"));
+}
+mod ssl_wire;
+pub use ssl_wire::WireSslConfig;
+
 /// Generated gRPC code for PingWAF control plane protocol
 #[allow(clippy::all)]
 #[allow(warnings)]
 pub mod control_plane {
+    pub use crate::ssl_fields::{AcmeChallengeType, SslConfig};
     tonic::include_proto!("pingwaf");
 }
 
@@ -189,6 +196,7 @@ impl ManagedSiteConfig {
             server_header: None,
             sites,
             ip_groups: Vec::new(),
+            upstream_pq_mode: String::new(),
         }
     }
 }

@@ -989,11 +989,14 @@ misconfiguration:
 | `server_url uses http:// but ... serves TLS` | plaintext `http://` against the TLS gRPC port | switch to `https://` and set `server_ca_cert` |
 | `certificate is not trusted` | the signing CA is not trusted by the agent | download the control plane certificate (Settings → Control plane HTTPS) and set `agent.server_ca_cert` |
 | `certificate does not name the host` | no SAN for the host in `server_url` | set `agent.server_tls_name` to a SAN the certificate carries |
-| unreachable variants (connection refused / tcp connect error / timed out / connection reset) | the control plane cannot be reached at all | check `server_url`, port 9090 reachability and the firewall |
+| `certificate is not valid yet` | the node's clock is behind the control plane's, so the pinned certificate's `notBefore` is still in the future | sync the node clock (`timedatectl set-ntp true`, or chrony/ntpd) and reconnect |
+| unreachable variants (connection refused / tcp connect error / timed out / connection reset) | the control plane cannot be reached at all. A **refused** connection (unlike a timeout) means nothing listens on that address — which is also what a control plane bound to `127.0.0.1` looks like | check `server_url`, that port 9090 is open, and the firewall; when the control plane runs on another host, publish its gRPC port (`--listen-public` for the installer, `PINGWAF_GRPC_BIND=0.0.0.0` for compose) and allow this node through |
 
-An empty `hint` means the error was not recognized as a known configuration
-problem — the original `error` and backoff `delay_ms` fields are unchanged
-either way.
+The `error` field carries the whole anyhow chain (for example
+`transport error: tcp connect error: Connection refused (os error 111)`), the
+`server_url` field names the endpoint the node dials, and `delay_ms` the
+backoff. An empty `hint` means the error was not recognized as a known
+configuration problem.
 
 **Diagnose:**
 

@@ -30,8 +30,14 @@ impl DefaultApp {
         grant.run(|_| async {
         #[cfg(feature = "openssl")]
         let stream: pingora::protocols::Stream = match &self.tls {
-            Some((backend, cert)) => Box::new(tokio::time::timeout(std::time::Duration::from_secs(10),
-                pingora::protocols::tls::server::handshake_with_callback(backend, stream, cert)).await??),
+            Some((backend, cert)) => {
+                let stream = tokio::time::timeout(std::time::Duration::from_secs(10),
+                    pingora::protocols::tls::server::handshake_with_callback(backend, stream, cert)).await??;
+                if let super::TlsIdentity::Known(id) = tls {
+                    pingap_certificate::record_site_tls_posture(&id.to_string(), stream.ssl());
+                }
+                Box::new(stream)
+            },
             None => Box::new(stream),
         };
         #[cfg(feature = "tls-rustls")]

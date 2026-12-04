@@ -760,6 +760,21 @@ fn run() -> Result<(), Box<dyn Error>> {
     // Install aws-lc-rs before ACME / any other rustls user can race to install
     // a different CryptoProvider. No-op for the OpenSSL backend.
     install_default_crypto_provider();
+    // Publish the backend facts for the console's TLS posture card. The
+    // server crate cannot depend on `pingap-certificate` (it would have to
+    // pick a TLS backend feature), so the entry point hands the values over.
+    pingwaf_server::tls_posture::set(
+        pingap_certificate::TLS_BACKEND,
+        pingap_certificate::pq_supported(),
+        pingap_certificate::openssl_version_number().map(|version| {
+            format!(
+                "{}.{}.{}",
+                (version >> 28) & 0xf,
+                (version >> 20) & 0xff,
+                (version >> 12) & 0xff
+            )
+        }),
+    );
 
     // sync config to other storage
     if let Some(sync_path) = args.sync {

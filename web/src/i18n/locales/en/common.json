@@ -1786,7 +1786,28 @@
       "noServingAgents": "No node serves this site: it will be unreachable. Check at least one node.",
       "noIssuerAgents": "No issuer node: this certificate cannot be ordered. Mark a node as an issuer on the Agents page first.",
       "deliveryByTags": "This site is delivered by tag: {{tags}} ({{count}} node(s) match)",
-      "deliveryByTagsEdit": "Change delivery scope"
+      "deliveryByTagsEdit": "Change delivery scope",
+      "pqMode": "Post-quantum key exchange",
+      "pqModeHint": "TLS 1.3 prefers X25519MLKEM768; require accepts only the PQ group; off keeps the classical order.",
+      "pqPrefer": "Prefer (default)",
+      "pqRequire": "Require PQ",
+      "pqOff": "Off",
+      "postureTitle": "TLS posture",
+      "postureDescription": "A summary of the certificate, key exchange and post-quantum capability.",
+      "postureProtocol": "TLS protocol",
+      "postureKx": "Key exchange",
+      "posturePq": "Post-quantum",
+      "postureCert": "Certificate signature",
+      "postureBackend": "TLS backend",
+      "postureUpstreamPq": "Upstream PQ",
+      "postureNoUpperBound": "no upper bound",
+      "postureYes": "Yes",
+      "postureNo": "No",
+      "postureUnknown": "Unknown",
+      "pqHybrid": "Hybrid PQ",
+      "pqClassical": "Classical",
+      "pqUnavailable": "Unavailable",
+      "postureConfigured": "configured"
     },
     "traffic": {
       "aiBots": {
@@ -2930,7 +2951,17 @@
       "serverHeaderValue": "Server header value",
       "serverHeaderValueHint": "1–256 characters. Do not include the header name.",
       "serverHeaderScopeHint": "Applies globally to the HTTP and HTTPS listeners of every connected agent. Saving pushes the policy immediately and it applies to the next request — no agent restart is required.",
-      "serverHeaderSaved": "Server header setting saved"
+      "serverHeaderSaved": "Server header setting saved",
+      "tlsPq": "Post-quantum TLS defaults",
+      "tlsPqDescription": "Deployment-wide post-quantum key-exchange defaults. A site SSL page and an origin pool can override them.",
+      "pqDownstream": "Downstream default",
+      "pqDownstreamHint": "Used by a new site that has not chosen one; TLS 1.3 prefers X25519MLKEM768.",
+      "pqUpstream": "Upstream default",
+      "pqUpstreamHint": "Origin pools with pq_mode=inherit follow this value.",
+      "pqPrefer": "Prefer (default)",
+      "pqRequire": "Require PQ",
+      "pqOff": "Off",
+      "tlsPqSaved": "Post-quantum TLS defaults updated"
     },
     "geo": {
       "title": "Geo Restrictions",
@@ -3632,7 +3663,13 @@
       "tunnelHint": "When set, the connector resolves these node addresses inside the private network.",
       "tunnelNone": "Direct (no tunnel)",
       "tunnelOffline": "offline",
-      "tunnelEmpty": "No tunnel yet — create one under Agents → Tunnels."
+      "tunnelEmpty": "No tunnel yet — create one under Agents → Tunnels.",
+      "pqMode": "Upstream PQ policy",
+      "pqModeHint": "inherit follows the deployment setting; prefer/require/off pin this pool's TLS 1.3 group order.",
+      "pqInherit": "Inherit",
+      "pqPrefer": "Prefer PQ",
+      "pqRequire": "Require PQ",
+      "pqOff": "Off"
     },
     "profile": {
       "title": "Account settings",

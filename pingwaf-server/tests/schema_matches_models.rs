@@ -97,6 +97,7 @@ async fn every_model_matches_the_migrated_schema() {
         pingwaf_server::models::site_visitor::Entity,
         pingwaf_server::models::site_routes::Entity,
         pingwaf_server::models::site_ssl::Entity,
+        pingwaf_server::models::tls_settings::Entity,
         pingwaf_server::models::site_upstream_pools::Entity,
         pingwaf_server::models::site_upstreams::Entity,
         pingwaf_server::models::site::Entity,

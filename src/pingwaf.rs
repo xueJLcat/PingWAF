@@ -1083,8 +1083,69 @@ fn cached_rules_to_pingap_config(
     Some(config)
 }
 
-/// Converts the cache as it is, including a cache with nothing to serve: the
-/// listeners stay, with no location, upstream or certificate behind them.
+/// The downstream PQ policy for the shared TLS listener.
+///
+/// One listener serves every site, so the per-site preferences are combined:
+/// any `require` wins, all `off` stays off, and a mixed (or absent) set uses
+/// `prefer` so PQ-capable clients still get the hybrid group.
+fn effective_downstream_pq_mode(cached: &CachedRules) -> String {
+    effective_pq_mode(cached.sites.values().filter_map(|site| {
+        site.ssl_config
+            .as_ref()
+            .filter(|ssl| ssl.enabled)
+            .map(|ssl| ssl.pq_mode.as_str())
+    }))
+}
+
+/// Combines the per-site policies of the HTTPS sites into the listener's mode.
+///
+/// Any `require` wins (a PQ-only client restriction applies to the whole
+/// listener), all `off` stays off, and a mixed/empty set uses `prefer`.
+fn effective_pq_mode<'a>(modes: impl Iterator<Item = &'a str>) -> String {
+    let mut any_require = false;
+    let mut any_prefer = false;
+    let mut any_https = false;
+    for mode in modes {
+        any_https = true;
+        match mode {
+            "require" => any_require = true,
+            "off" => {},
+            // Empty predates the field; the default is prefer.
+            _ => any_prefer = true,
+        }
+    }
+    if any_require {
+        "require".to_string()
+    } else if any_prefer || !any_https {
+        "prefer".to_string()
+    } else {
+        "off".to_string()
+    }
+}
+
+/// The TLS 1.3 group order an origin pool should advertise.
+///
+/// `inherit` (and any older value) keeps the backend default, which is
+/// PQ-first on a capable build; the explicit modes pin the order.
+fn pq_curves(mode: &str, global: &str) -> Option<String> {
+    // `inherit` (and an empty value from an older control plane) follows the
+    // deployment-wide upstream policy; an unknown global keeps the backend
+    // default.
+    let mode = if mode.is_empty() || mode == "inherit" {
+        global
+    } else {
+        mode
+    };
+    match mode {
+        "prefer" if !pingap_certificate::pq_supported() => None,
+        "prefer" => Some("X25519MLKEM768:X25519:P-256".to_string()),
+        "require" => Some("X25519MLKEM768".to_string()),
+        "off" => Some("X25519:P-256".to_string()),
+        _ => None,
+    }
+}
+
+/// Preserve listeners when no sites are configured.
 fn convert_cached_rules(
     cached: &CachedRules,
     cache_dir: &Path,
@@ -1352,6 +1413,7 @@ fn convert_proxy_config_with_handler(
                 // never said", and the global switch could no longer reach a
                 // pool that was created before it existed.
                 verify_cert: up.verify_cert,
+                curves: pq_curves(&up.pq_mode, &cached.upstream_pq_mode),
                 // The pool's address family, in the only spelling
                 // `UpstreamConf` has: `ipv4` pins IPv4, while `auto` and
                 // `ipv6` leave it unset. `auto` then prefers IPv4 in the data
@@ -1798,6 +1860,7 @@ fn convert_proxy_config_with_handler(
                 .then_some(listener_http2),
             http1_enabled: (listener_http1 || listener_http2)
                 .then_some(listener_http1 || !listener_http2),
+            pq_mode: Some(effective_downstream_pq_mode(cached)),
             ..Default::default()
         },
     );
@@ -2566,6 +2629,8 @@ async fn run_data_plane(
     host: IngressHost,
 ) {
     if host.is_none() { return; }
+    #[cfg(any(feature = "openssl", feature = "tls-rustls"))]
+    spawn_tls_probe(host.clone());
     tokio::join!(
         ingress::run(rule_cache.clone(), control_ports, host.clone()),
         async {
@@ -2924,6 +2989,289 @@ pub async fn run(mode: RunMode) -> anyhow::Result<()> {
 /// Shared by the `agent` run mode (all-in-one binary) and the agent-only
 /// `pingwaf-agent` binary, so the two builds cannot drift in how they start,
 /// report or shut the data plane down.
+/// Periodically probes every origin pool's TLS handshake and records the
+/// negotiated key-exchange group for the agent heartbeat.
+#[cfg(any(feature = "openssl", feature = "tls-rustls"))]
+fn spawn_tls_probe(host: IngressHost) {
+    tokio::spawn(async move {
+        // Let the first configuration sync land before probing.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        loop {
+            probe_origins(&host).await;
+            #[cfg(feature = "tls-rustls")]
+            probe_downstream_rustls(&host).await;
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        }
+    });
+}
+
+#[cfg(any(feature = "openssl", feature = "tls-rustls"))]
+async fn probe_origins(_host: &IngressHost) {
+    let Some(agent) = pingwaf_agent::PingWafAgent::instance() else {
+        return;
+    };
+    let cached = agent.rule_cache.all_sites();
+    let global = cached.upstream_pq_mode.clone();
+    #[cfg(target_os = "linux")]
+    let sites = _host.as_ref().map(|host| host.tls_probe_sites()).unwrap_or_else(|| cached.sites.values().cloned().collect());
+    #[cfg(not(target_os = "linux"))]
+    let sites: Vec<_> = cached.sites.values().cloned().collect();
+    for site in sites {
+        for pool in &site.upstreams {
+            let pool = pool.clone();
+            let global = global.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                probe_origin(&pool, &global)
+            })
+            .await;
+        }
+    }
+}
+
+/// One probe: connect to the pool's first origin with a PQ-preferring TLS
+/// client and record the negotiated group. Verification is off on purpose:
+/// the probe asks "what group does the origin negotiate", and a self-signed
+/// origin must still answer it.
+#[cfg(feature = "openssl")]
+fn probe_origin(
+    pool: &pingwaf_agent::cache::UpstreamConfig,
+    global: &str,
+) -> Option<()> {
+    use std::net::ToSocketAddrs;
+
+    if pool.sni.is_empty()
+        || pool.peers.is_empty()
+        || !pool.tunnel_id.is_empty()
+    {
+        return None;
+    }
+    let address = &pool.peers[0].address;
+    let address = if address.contains(':') {
+        address.clone()
+    } else {
+        format!("{address}:443")
+    };
+    let sock_addr = address.to_socket_addrs().ok()?.next()?;
+    let tcp = std::net::TcpStream::connect_timeout(
+        &sock_addr,
+        std::time::Duration::from_secs(3),
+    )
+    .ok()?;
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok()?;
+    let mut builder =
+        openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls())
+            .ok()?;
+    builder.set_verify(openssl::ssl::SslVerifyMode::NONE);
+    if let Some(curves) = pq_curves(&pool.pq_mode, global) {
+        builder.set_groups_list(&curves).ok()?;
+    }
+    let connector = builder.build();
+    let stream = connector.connect(&pool.sni, tcp).ok()?;
+    let group = pingap_certificate::negotiated_group(stream.ssl())?;
+    let pq = group.contains("MLKEM");
+    pingap_core::record_upstream_posture(pingap_core::UpstreamTlsPosture {
+        pool_id: pool.pool_id.clone(),
+        kx_group: Some(group),
+        pq: Some(pq),
+    });
+    Some(())
+}
+
+/// One probe with the rustls backend: same intent as the OpenSSL probe, but
+/// the group order comes from the aws-lc-rs provider's `kx_groups`.
+#[cfg(feature = "tls-rustls")]
+fn probe_origin(
+    pool: &pingwaf_agent::cache::UpstreamConfig,
+    global: &str,
+) -> Option<()> {
+    use std::net::ToSocketAddrs;
+    use std::sync::Arc;
+
+    if pool.sni.is_empty()
+        || pool.peers.is_empty()
+        || !pool.tunnel_id.is_empty()
+    {
+        return None;
+    }
+    let address = &pool.peers[0].address;
+    let address = if address.contains(':') {
+        address.clone()
+    } else {
+        format!("{address}:443")
+    };
+    let sock_addr = address.to_socket_addrs().ok()?.next()?;
+    let mut tcp = std::net::TcpStream::connect_timeout(
+        &sock_addr,
+        std::time::Duration::from_secs(3),
+    )
+    .ok()?;
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok()?;
+
+    let provider = Arc::new(rustls_kx_provider(&pool.pq_mode, global)?);
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+            .with_no_client_auth();
+    let server_name =
+        rustls::pki_types::ServerName::try_from(pool.sni.clone()).ok()?;
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(config), server_name).ok()?;
+    conn.complete_io(&mut tcp).ok()?;
+    let group = conn.negotiated_key_exchange_group()?;
+    let name = format!("{:?}", group.name());
+    let pq = name.contains("MLKEM");
+    pingap_core::record_upstream_posture(pingap_core::UpstreamTlsPosture {
+        pool_id: pool.pool_id.clone(),
+        kx_group: Some(name),
+        pq: Some(pq),
+    });
+    Some(())
+}
+
+/// The rustls provider with the group order the pool asked for.
+#[cfg(feature = "tls-rustls")]
+fn rustls_kx_provider(
+    mode: &str,
+    global: &str,
+) -> Option<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let mode = if mode.is_empty() || mode == "inherit" {
+        global
+    } else {
+        mode
+    };
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = match mode {
+        "prefer" | "" => rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS.to_vec(),
+        "require" => vec![kx_group::X25519MLKEM768],
+        "off" => vec![kx_group::X25519, kx_group::SECP256R1],
+        _ => return None,
+    };
+    Some(provider)
+}
+
+/// Accepts any origin certificate: the probe only asks which group the
+/// origin negotiates, so a self-signed origin must still answer.
+#[cfg(feature = "tls-rustls")]
+#[derive(Debug)]
+struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
+
+#[cfg(feature = "tls-rustls")]
+impl rustls::client::danger::ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+    {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+    {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Self-probe of the local HTTPS listener for the rustls backend.
+///
+/// pingora 0.9.1's rustls `TlsRef` does not expose the negotiated group, so
+/// the OpenSSL handshake callback has no rustls counterpart. Connecting to
+/// the listener with each site's SNI measures exactly what a client sees —
+/// the listener's configured group order and the negotiated result — without
+/// a pingora patch.
+#[cfg(feature = "tls-rustls")]
+async fn probe_downstream_rustls(_host: &IngressHost) {
+    #[cfg(target_os = "linux")]
+    if let Some(host) = _host {
+        for (addr, site, domain) in host.downstream_probe_targets() {
+            let _ = tokio::task::spawn_blocking(move || probe_downstream_one(addr, &site, &domain)).await;
+        }
+    }
+}
+
+#[cfg(feature = "tls-rustls")]
+fn probe_downstream_one(
+    addr: std::net::SocketAddr,
+    site_id: &str,
+    domain: &str,
+) -> Option<()> {
+    use std::sync::Arc;
+
+    let mut tcp = std::net::TcpStream::connect_timeout(
+        &addr,
+        std::time::Duration::from_secs(3),
+    )
+    .ok()?;
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok()?;
+    let provider = Arc::new(rustls_kx_provider("prefer", "")?);
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+            .with_no_client_auth();
+    let server_name =
+        rustls::pki_types::ServerName::try_from(domain.to_string()).ok()?;
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(config), server_name).ok()?;
+    conn.complete_io(&mut tcp).ok()?;
+    let group = conn.negotiated_key_exchange_group()?;
+    let name = format!("{:?}", group.name());
+    let version = conn.protocol_version().map(|version| match version {
+        rustls::ProtocolVersion::TLSv1_3 => "TLSv1.3".to_string(),
+        rustls::ProtocolVersion::TLSv1_2 => "TLSv1.2".to_string(),
+        other => format!("{other:?}"),
+    });
+    pingap_core::record_tls_posture(
+        site_id,
+        pingap_core::TlsPostureSample {
+            tls_version: version,
+            kx_group: Some(name.clone()),
+            pq: Some(name.contains("MLKEM")),
+        },
+    );
+    Some(())
+}
+
 pub(crate) async fn run_agent(config: AgentConfig) -> anyhow::Result<()> {
     info!(target: LOG_TARGET,
         server_url = %config.server_url,
@@ -3168,6 +3516,41 @@ fn log_directives(rust_log: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_mode_aggregation_prefers_require() {
+        assert_eq!(effective_pq_mode(std::iter::empty()), "prefer");
+        assert_eq!(effective_pq_mode(["off"].into_iter()), "off");
+        assert_eq!(effective_pq_mode(["off", "prefer"].into_iter()), "prefer");
+        assert_eq!(
+            effective_pq_mode(["off", "require"].into_iter()),
+            "require"
+        );
+        // Empty predates the field; it must not turn the listener off.
+        assert_eq!(effective_pq_mode(["", "off"].into_iter()), "prefer");
+    }
+
+    #[test]
+    fn pq_curves_map_the_pool_policy() {
+        assert_eq!(
+            pq_curves("prefer", "prefer").as_deref(),
+            Some("X25519MLKEM768:X25519:P-256")
+        );
+        assert_eq!(
+            pq_curves("require", "prefer").as_deref(),
+            Some("X25519MLKEM768")
+        );
+        assert_eq!(pq_curves("off", "prefer").as_deref(), Some("X25519:P-256"));
+        // `inherit` follows the deployment policy; an empty value from an
+        // older control plane does too.
+        assert_eq!(
+            pq_curves("inherit", "off").as_deref(),
+            Some("X25519:P-256")
+        );
+        assert_eq!(pq_curves("", "require").as_deref(), Some("X25519MLKEM768"));
+        assert_eq!(pq_curves("inherit", ""), None);
+    }
+
     #[cfg(not(feature = "edge"))]
     use clap::Parser as _;
 
@@ -3382,6 +3765,7 @@ mod tests {
             verify_cert: None,
             address_family: "auto".to_string(),
             tunnel_id: String::new(),
+            pq_mode: String::new(),
             is_default: false,
         }
     }
@@ -5523,6 +5907,7 @@ mod tests {
             acme_fallback: false,
             acme_email: "admin@example.com".to_string(),
             acme_challenge_type: "AcmeHttp01".to_string(),
+            pq_mode: String::new(),
             acme_dns_provider: String::new(),
             acme_dns_config: HashMap::new(),
             min_tls_version: String::new(),

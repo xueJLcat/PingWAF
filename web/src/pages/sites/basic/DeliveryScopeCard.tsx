@@ -41,7 +41,7 @@ export function DeliveryScopeCard({ site }: { site: Site }) {
   const [input, setInput] = useState('')
 
   const agentsQuery = useQuery({
-    queryKey: [...agentKeys.all, 'delivery-candidates', site.id],
+    queryKey: agentKeys.deliveryCandidates(site.id),
     queryFn: () => agentsApi.inventory({ delivery_candidate_for: site.id }),
     enabled: canWrite || draft.mode === 'tags',
   })
