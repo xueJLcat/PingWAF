@@ -1451,7 +1451,7 @@ mod tests {
             let pending = state.prepare(next).unwrap().unwrap();
             let view = Arc::new(View::build(pending.candidate(), cache.path()).unwrap());
             assert!(state.publish(pending, view).unwrap());
-            let (client, server) = connect(make_client(Some(0), b"http/1.1", true, false, true), "shared.example", state).await;
+            let (client, server) = connect(make_client(Some(0), b"http/1.1", true, false, true), "shared.example", state.clone()).await;
             let mut client = client.unwrap();
             assert_eq!(client.get_ref().1.negotiated_key_exchange_group().unwrap().name(), rustls::NamedGroup::X25519);
             client.write_all(b"GET /route HTTP/1.1\r\nHost: shared.example\r\nConnection: close\r\n\r\n").await.unwrap();
