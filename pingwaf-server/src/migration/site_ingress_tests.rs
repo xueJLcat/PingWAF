@@ -68,7 +68,11 @@ async fn upgrade_local55_preserves_certificate_selection() {
         scalar::<uuid::Uuid>(&db, "SELECT id FROM site_certificates").await).await;
     let names = vec!["selected.test".to_string(), "www.selected.test".to_string()];
     let key = rcgen::KeyPair::generate().unwrap();
-    let leaf = rcgen::CertificateParams::new(names).unwrap().self_signed(&key).unwrap().pem();
+    let mut ca = rcgen::CertificateParams::default();
+    ca.distinguished_name.push(rcgen::DnType::CommonName, "Fixture issuer");
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let issuer = rcgen::Issuer::new(ca, rcgen::KeyPair::generate().unwrap());
+    let leaf = rcgen::CertificateParams::new(names).unwrap().signed_by(&key, &issuer).unwrap().pem();
     let key_pem = key.serialize_pem();
     let order = "SELECTED.test,www.selected.test";
     use crate::acme_state_sync::sync_certificate;

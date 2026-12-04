@@ -2488,16 +2488,18 @@ pub(super) async fn assemble_managed_config_for(
                     pool.pq_mode.clone_from(&upstream_pq_mode);
                 }
             }
-            let ranges: HashMap<_,_> = groups.iter().map(|g| (g.group_key.as_str(), &g.ip_ranges)).collect();
-            for rule in &mut rules.ip_access_rules {
-                if !rule.group_key.is_empty() {
-                    rule.ip_ranges.clone_from(ranges.get(rule.group_key.as_str())
-                        .ok_or_else(|| DbErr::Custom("site rule references an unavailable IP group".into()))?);
-                    rule.group_key.clear();
+            if !groups.is_empty() {
+                let ranges: HashMap<_,_> = groups.iter().map(|g| (g.group_key.as_str(), &g.ip_ranges)).collect();
+                for rule in &mut rules.ip_access_rules {
+                    if !rule.group_key.is_empty() {
+                        rule.ip_ranges.clone_from(ranges.get(rule.group_key.as_str())
+                            .ok_or_else(|| DbErr::Custom("site rule references an unavailable IP group".into()))?);
+                        rule.group_key.clear();
+                    }
                 }
+                rules.ip_groups.clone_from(&groups);
+                rules.ip_group_keys.clear();
             }
-            rules.ip_groups.clone_from(&groups);
-            rules.ip_group_keys.clear();
             expanded.encode_to_vec()
         };
         envelope.site_revision = hex::encode(sha2::Sha256::digest(canonical));
