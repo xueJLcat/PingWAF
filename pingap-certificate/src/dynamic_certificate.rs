@@ -397,13 +397,6 @@ impl GlobalCertificate {
             );
         }
         if let Some(mode) = params.pq_mode.as_deref() {
-            if mode == "require" {
-                if tls_settings.max_proto_version().is_some_and(|v| v != SslVersion::TLS1_3) {
-                    return Err(Error::Invalid { category: "new_tls_settings".into(), message: format!("server {name}: pq_mode=require needs TLS 1.3") });
-                }
-                tls_settings.set_min_proto_version(Some(SslVersion::TLS1_3))
-                    .map_err(|e| invalid("set PQ minimum TLS version", &e))?;
-            }
             match pq_groups(mode) {
                 Ok(Some(groups)) => {
                     tls_settings

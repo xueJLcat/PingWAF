@@ -31,12 +31,29 @@ impl TlsSite {
         let http1 = ssl.http1_enabled.unwrap_or(true);
         let http2 = ssl.http2_enabled.unwrap_or(true);
         ensure!(http1 || http2, "no HTTP protocol enabled on HTTPS site");
-        let min = tls_version(&ssl.min_tls_version, 2)?.max(if ssl.pq_mode == "require" { 3 } else { 2 });
-        let max = tls_version(&ssl.max_tls_version, 3)?;
-        ensure!(min <= max, "invalid TLS version range");
+        let (min, max) = version_range(&ssl.min_tls_version, &ssl.max_tls_version, &ssl.pq_mode)?;
         let backend = build_backend(ssl, http1, http2, min, max)?;
         Ok(Self { backend, http1 })
     }
+}
+
+fn version_range(min: &str, max: &str, pq_mode: &str) -> anyhow::Result<(u8, u8)> {
+    let min = tls_version(min, 2)?;
+    let max = tls_version(max, 3)?;
+    if pq_mode == "require" {
+        return Ok((3, 3));
+    }
+    ensure!(min <= max, "invalid TLS version range");
+    Ok((min, max))
+}
+
+#[cfg(test)]
+#[test]
+fn required_pq_overrides_legacy_tls_ceiling() {
+    assert_eq!(version_range("1.2", "1.2", "require").unwrap(), (3, 3));
+    assert_eq!(version_range("1.2", "1.2", "prefer").unwrap(), (2, 2));
+    assert!(version_range("1.3", "1.2", "off").is_err());
+    assert!(version_range("", "bad", "require").is_err());
 }
 
 fn tls_version(value: &str, default: u8) -> anyhow::Result<u8> {

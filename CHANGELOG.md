@@ -8,6 +8,11 @@ PingWAF entries are listed first. The `pingap` history below the divider is
 inherited from the upstream proxy that provides PingWAF's data plane; it is kept
 verbatim for reference and attribution, and is not maintained here.
 
+## Local changes based on PingWAF 0.33.29
+
+Managed HTTPS listeners now apply TLS 1.3 as both bounds when post-quantum
+key exchange is required, including for sites with a saved TLS 1.2 ceiling.
+
 ## Local changes based on PingWAF 0.33.22
 
 - Restore older site snapshots on databases that predate targeting labels. Port conflict validation now returns its specific API error when the historical schema has no label column.
