@@ -411,7 +411,6 @@ export function GlobalSslPage() {
   }
 
   const submit = () => {
-    const domain = effectiveDomain.trim()
     const siteId = form.siteId
     // ACME issuance serves a site's hostnames through its challenge, so it
     // needs a site up front; manual PEM uploads can stay unbound for now.
@@ -429,17 +428,18 @@ export function GlobalSslPage() {
       setFormError(t('pages.sslGlobal.acmeEmailRequired'))
       return
     }
-    if (!domain) {
-      setFormError(t('pages.ssl.domainRequired'))
-      return
-    }
     const payload: CreateSslRequest = {
       ...(siteId ? { site_id: siteId } : {}),
-      domain,
       // `activate` switches the site's TLS choice, which needs a site.
       ...(siteId ? { activate: form.activate } : {}),
     }
     if (form.mode === 'acme') {
+      const domain = effectiveDomain.trim()
+      if (!domain) {
+        setFormError(t('pages.ssl.domainRequired'))
+        return
+      }
+      payload.domain = domain
       payload.auto_renew = form.autoRenew
       payload.acme_challenge_type = form.challengeType
       payload.acme_email = acmeEmail
@@ -447,7 +447,10 @@ export function GlobalSslPage() {
         payload.acme_dns_provider = form.dnsProvider
         const config = Object.fromEntries(
           form.dnsConfig
-            .map((row) => [row.key.trim(), row.value.trim()] as const)
+            .map(({ key, value }) => {
+              const name = key.trim()
+              return [name, form.dnsProvider === 'he' && name === 'password' ? value : value.trim()] as const
+            })
             .filter(([key]) => key.length > 0),
         )
         if (Object.keys(config).length > 0) {
@@ -1055,18 +1058,20 @@ export function GlobalSslPage() {
                 setFormError(null)
               }}
             />
-            <Input
-              label={t('pages.ssl.domain')}
-              placeholder="example.com"
-              containerClassName="pw-mono"
-              value={effectiveDomain}
-              hint={
-                form.siteId
-                  ? t('pages.ssl.domainAutofillHint')
-                  : t('pages.sslGlobal.domainHint')
-              }
-              onChange={(e) => setForm((f) => ({ ...f, domain: e.target.value }))}
-            />
+            {form.mode === 'acme' && (
+              <Input
+                label={t('pages.ssl.domain')}
+                placeholder="example.com"
+                containerClassName="pw-mono"
+                value={effectiveDomain}
+                hint={
+                  form.siteId
+                    ? t('pages.ssl.domainAutofillHint')
+                    : t('pages.sslGlobal.domainHint')
+                }
+                onChange={(e) => setForm((f) => ({ ...f, domain: e.target.value }))}
+              />
+            )}
           </div>
 
           {selectedSite && (
@@ -1179,10 +1184,19 @@ export function GlobalSslPage() {
                     hint={t('pages.sslGlobal.dnsProviderHint')}
                     options={[
                       { value: '', label: t('pages.ssl.manualDns') },
-                      ...ACME_DNS_PROVIDERS.map((p) => ({ value: p, label: p })),
+                      ...ACME_DNS_PROVIDERS.map((p) => ({ value: p, label: p === 'he' ? 'Hurricane Electric' : p })),
                     ]}
                     value={form.dnsProvider}
-                    onChange={(e) => setForm((f) => ({ ...f, dnsProvider: e.target.value }))}
+                    onChange={(e) => {
+                      const dnsProvider = e.target.value
+                      setForm((f) => ({
+                        ...f,
+                        dnsProvider,
+                        dnsConfig: dnsProvider === 'he'
+                          ? [{ key: 'username', value: '' }, { key: 'password', value: '' }]
+                          : f.dnsProvider === 'he' ? [] : f.dnsConfig,
+                      }))
+                    }}
                   />
                   {form.dnsProvider && (
                     <div className="flex flex-col gap-2">
@@ -1207,7 +1221,9 @@ export function GlobalSslPage() {
                       <p className="text-xs text-fg-subtle">
                         {t(form.dnsProvider === 'route53'
                           ? 'pages.sslGlobal.dnsConfigRoute53Hint'
-                          : 'pages.sslGlobal.dnsConfigHint')}
+                          : form.dnsProvider === 'he'
+                            ? 'pages.sslGlobal.dnsConfigHeHint'
+                            : 'pages.sslGlobal.dnsConfigHint')}
                       </p>
                       {form.dnsProvider === 'huawei' && (
                         <p className="text-xs text-fg-subtle">
@@ -1217,7 +1233,7 @@ export function GlobalSslPage() {
                       {form.dnsConfig.map((row, i) => (
                         <div key={i} className="flex items-start gap-2">
                           <Input
-                            placeholder="token"
+                            placeholder={form.dnsProvider === 'he' ? 'username / password' : 'token'}
                             value={row.key}
                             onChange={(e) =>
                               setForm((f) => ({
@@ -1230,6 +1246,7 @@ export function GlobalSslPage() {
                           />
                           <Input
                             placeholder="••••••"
+                            type={form.dnsProvider === 'he' && row.key.trim() === 'password' ? 'password' : 'text'}
                             value={row.value}
                             onChange={(e) =>
                               setForm((f) => ({

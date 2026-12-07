@@ -110,6 +110,8 @@ Only an agent marked as an ACME issuer receives the DNS provider credentials and
 
 DNS-01 with Amazon Route 53 is supported from 0.33.2: select `dns-01` + `route53`, optionally pin `acme_dns_config.hosted_zone_id`, and give the issuing process an AWS credential (an EC2 instance role is the simplest). The issuer needs `GetHostedZone`, `ListResourceRecordSets` and `ChangeResourceRecordSets` on the zone (plus `ListHostedZones` for discovery); consumer agents need no AWS permission.
 
+Every DNS-01 provider resolves the TXT record's hosted zone instead of assuming the registrable domain: `*.mh.example.com` is published as `_acme-challenge.mh` in `example.com`, or as `_acme-challenge` in `mh.example.com` when that subdomain is delegated as its own zone. No configuration change is needed; Aliyun and Tencent discover the zone from the provider's "domain does not exist" answer, so existing credentials keep working.
+
 The installer copies `--server-ca-cert` to `/etc/pingwaf/grpc-ca.pem` and references that durable path; the console's generated command does not include the CA or `--server-tls-name`, so add them for a self-signed control plane.
 
 ## Tunnels (internal services without an inbound port)

@@ -29,6 +29,7 @@ pingap-certificate = { workspace = true }
 pingap-config = { workspace = true }
 pingap-core = { workspace = true }
 pingora = { workspace = true }
+regex = { workspace = true, features = ["std", "unicode-case", "unicode-perl"] }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 scopeguard = { workspace = true }

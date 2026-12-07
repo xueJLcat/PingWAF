@@ -19,7 +19,7 @@ use arc_swap::ArcSwapOption;
 use bytes::BytesMut;
 use http::header;
 use http::{HeaderName, HeaderValue};
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use pingora::http::RequestHeader;
 use pingora::proxy::Session;
 use snafu::{ResultExt, Snafu};
@@ -455,6 +455,35 @@ pub fn get_remote_addr(session: &Session) -> Option<(String, u16)> {
         .map(|addr| (canonical_ip(addr.ip()).to_string(), addr.port()))
 }
 
+/// An IPv4-mapped prefix is the IPv4 network it stands for.
+///
+/// `::ffff:192.168.1.0/120` is `192.168.1.0/24`. A peer address is
+/// canonicalised before it is compared (see [`canonical_ip`]), and an
+/// [`IpNet`] never contains an address of the other family, so a mapped
+/// prefix has to be stored in the IPv4 form its lookups use or it matches
+/// nothing. A prefix shorter than 96 also holds addresses that are not
+/// mapped, and stays IPv6. An IPv4 network is returned as it was written.
+///
+/// Keep this in sync with the other copies of `canonical_net` in the tree;
+/// the `< 96` guard is load-bearing (a shorter prefix also covers non-mapped
+/// addresses).
+fn canonical_net(net: IpNet) -> IpNet {
+    let IpNet::V6(v6) = net else {
+        return net;
+    };
+    if v6.prefix_len() < 96 {
+        return net;
+    }
+    let Some(addr) = v6.network().to_ipv4_mapped() else {
+        return net;
+    };
+    // 96..=128 minus 96 is 0..=32, which an IPv4 prefix accepts.
+    IpNet::V4(
+        Ipv4Net::new(addr, v6.prefix_len() - 96)
+            .expect("mapped prefix is 0..=32"),
+    )
+}
+
 /// Parsed trusted downstream proxy addresses: individual IPs plus CIDR
 /// networks. Kept small and local since it is only used by `get_client_ip`.
 struct TrustedProxies {
@@ -470,9 +499,12 @@ impl TrustedProxies {
         let mut ips = AHashSet::new();
         for item in values {
             if let Ok(net) = IpNet::from_str(item) {
-                nets.push(net);
+                // The peer is canonicalised before it is compared, so a
+                // mapped prefix (and a mapped single address) has to be
+                // stored as the IPv4 network / address it stands for.
+                nets.push(canonical_net(net));
             } else if let Ok(ip) = IpAddr::from_str(item) {
-                ips.insert(ip);
+                ips.insert(ip.to_canonical());
             }
         }
         Self { nets, ips }
@@ -480,6 +512,8 @@ impl TrustedProxies {
 
     /// Returns true if `peer` is one of the trusted proxies.
     fn contains(&self, peer: IpAddr) -> bool {
+        // The entries are stored canonical, so the lookup has to be too.
+        let peer = peer.to_canonical();
         self.ips.contains(&peer)
             || self.nets.iter().any(|net| net.contains(&peer))
     }
@@ -537,6 +571,32 @@ fn is_plausible_internal_proxy(peer: IpAddr) -> bool {
                     .is_some_and(|v4| v4.is_loopback() || v4.is_private())
         },
     }
+}
+
+/// Whether `basic.trusted_proxies` is set.
+#[inline]
+pub fn has_trusted_proxies() -> bool {
+    TRUSTED_PROXIES_ENABLED.load(Ordering::Relaxed)
+}
+
+/// The address to check a request by when the check grants something to the
+/// few, such as the allow list of the cache's `PURGE`.
+///
+/// With trusted proxies configured this is the client ip, which a client
+/// can not choose then. Without them the forwarded headers are simply what
+/// the request says, so the address is the peer's own: a list that allows
+/// `127.0.0.1` used to be satisfied by a request from a loopback or
+/// private-range peer - a load balancer on the private network - carrying
+/// `X-Forwarded-For: 127.0.0.1`, so any client behind it passed the check.
+#[inline]
+pub fn ensure_verified_client_ip<'a>(
+    session: &Session,
+    ctx: &'a mut Ctx,
+) -> &'a str {
+    if has_trusted_proxies() {
+        return ensure_client_ip(session, ctx);
+    }
+    ctx.conn.remote_addr.as_deref().unwrap_or_default()
 }
 
 /// Ensures `ctx.conn.client_ip` is populated and returns a borrowed reference.
@@ -670,8 +730,14 @@ impl ProxyTrust {
                 .filter_map(|range| {
                     let raw = range.trim();
                     raw.parse::<IpNet>()
-                        .map(|net| net.trunc())
-                        .or_else(|_| raw.parse::<IpAddr>().map(IpNet::from))
+                        // Same reason as `TrustedProxies::parse`: peers are
+                        // compared in canonical form, so a mapped prefix has
+                        // to be the IPv4 network it stands for.
+                        .map(|net| canonical_net(net).trunc())
+                        .or_else(|_| {
+                            raw.parse::<IpAddr>()
+                                .map(|ip| IpNet::from(ip.to_canonical()))
+                        })
                         .ok()
                 })
                 .collect(),
@@ -681,6 +747,9 @@ impl ProxyTrust {
     /// Whether the direct peer is allowed to influence the client-IP
     /// resolution. An empty range list trusts nothing.
     pub fn peer_is_trusted(&self, peer: IpAddr) -> bool {
+        // The ranges are stored canonical (`canonical_net`), so a mapped
+        // peer has to be collapsed to its IPv4 form before the comparison.
+        let peer = peer.to_canonical();
         self.trusted_ranges.iter().any(|net| net.contains(&peer))
     }
 }
@@ -1085,6 +1154,91 @@ pub fn remove_query_from_header(
     Ok(())
 }
 
+/// Whether `path` has anything for `normalize_path` to do: a `%`, an empty
+/// segment (`//`), or a segment that is `.` or `..`.
+fn path_needs_normalizing(path: &[u8]) -> bool {
+    let mut after_slash = false;
+    for (index, byte) in path.iter().enumerate() {
+        match byte {
+            b'%' => return true,
+            b'/' if after_slash => return true,
+            b'.' if after_slash => {
+                let rest = &path[index + 1..];
+                let rest = rest.strip_prefix(b".").unwrap_or(rest);
+                if rest.first().is_none_or(|next| *next == b'/') {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+        after_slash = *byte == b'/';
+    }
+    false
+}
+
+/// The path of a request in the form it is matched by: percent-encoding
+/// decoded, `.` and `..` segments resolved, repeated slashes merged.
+///
+/// Which location a request belongs to is decided on this form, because it
+/// is the form most upstreams go on to serve. Matching the path as it was
+/// sent let `/%61dmin`, `//admin` and `/public/../admin` slip past a
+/// location for `/admin`, and whatever plugins guard it, on their way to
+/// an upstream that reads all three as `/admin`. Only the matching uses
+/// it; the request is forwarded as it came.
+///
+/// A path with nothing to change, which is nearly every path, is returned
+/// as it is.
+pub fn normalize_path(path: &str) -> Cow<'_, str> {
+    let bytes = path.as_bytes();
+    if !path.starts_with('/') || !path_needs_normalizing(bytes) {
+        return Cow::Borrowed(path);
+    }
+    let hex = |byte: Option<&u8>| {
+        byte.and_then(|byte| (*byte as char).to_digit(16))
+            .map(|value| value as u8)
+    };
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let (Some(high), Some(low)) =
+                (hex(bytes.get(index + 1)), hex(bytes.get(index + 2)))
+        {
+            decoded.push(high << 4 | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+
+    let mut segments: Vec<&[u8]> = vec![];
+    // Whether the path ends in a directory, `/a/` as well as `/a/.`.
+    let mut trailing_slash = false;
+    for segment in decoded.split(|byte| *byte == b'/') {
+        trailing_slash = true;
+        match segment {
+            b"" | b"." => {},
+            b".." => {
+                segments.pop();
+            },
+            _ => {
+                segments.push(segment);
+                trailing_slash = false;
+            },
+        }
+    }
+    let mut normalized = Vec::with_capacity(decoded.len());
+    for segment in segments.iter() {
+        normalized.push(b'/');
+        normalized.extend_from_slice(segment);
+    }
+    if trailing_slash || normalized.is_empty() {
+        normalized.push(b'/');
+    }
+    Cow::Owned(String::from_utf8_lossy(&normalized).into_owned())
+}
+
 /// Takes `names` out of what the `Connection` header of a request
 /// nominates, for the headers the proxy itself has put on the request.
 ///
@@ -1282,6 +1436,38 @@ mod tests {
         assert_eq!("http", identity.scheme);
     }
 
+    /// Issue #138: `forwarded_identity` is the path the proxy uses for the
+    /// per-site WAF/rate-limit identity, so a custom trusted header must work
+    /// there too — not only in `resolve_client_ip_with_trust`.
+    #[tokio::test]
+    async fn forwarded_identity_reads_a_custom_trusted_header() {
+        let trust =
+            ProxyTrust::new(true, "cdn-src-ip", true, &["10.0.0.0/8".into()]);
+        let ctx = Ctx::default();
+        let session = new_test_session_with_peer(
+            &["Host: example.test", "CDN-Src-IP: 203.0.113.10"],
+            "/",
+            "10.0.0.2".parse().unwrap(),
+        )
+        .await;
+        let identity =
+            forwarded_identity(&session, &ctx, Some(&trust)).unwrap();
+        assert_eq!("203.0.113.10", identity.client);
+        assert_eq!("203.0.113.10, 10.0.0.2", identity.chain);
+
+        // The same header from an untrusted peer is ignored.
+        let session = new_test_session_with_peer(
+            &["Host: example.test", "CDN-Src-IP: 203.0.113.10"],
+            "/",
+            "198.51.100.9".parse().unwrap(),
+        )
+        .await;
+        let identity =
+            forwarded_identity(&session, &ctx, Some(&trust)).unwrap();
+        assert_eq!("198.51.100.9", identity.client);
+        assert_eq!("198.51.100.9", identity.chain);
+    }
+
     #[tokio::test]
     async fn test_resolve_client_ip_with_trust() {
         // The mock peer sits inside the trusted ranges, so forwarded
@@ -1346,6 +1532,89 @@ mod tests {
         // resolution.
         let session = new_test_session(&["Host: github.com"], "/").await;
         assert_eq!(None, resolve_client_ip_with_trust(&session, &trust));
+    }
+
+    /// Issue #138: a site may name its own trusted forwarded header — a CDN
+    /// that sends `CDN-Src-IP` instead of `X-Forwarded-For`. The header is
+    /// read only for a peer inside the site's trusted ranges, and anything
+    /// unusable falls back to the peer rather than to a client-supplied value.
+    #[tokio::test]
+    async fn test_resolve_client_ip_with_custom_header() {
+        let ranges = &["10.0.0.0/8".to_string()];
+        let trust = ProxyTrust::new(true, "cdn-src-ip", true, ranges);
+
+        // A trusted proxy's custom header is the client IP. The header name
+        // is matched case-insensitively; the policy keeps it lower-case.
+        let session = new_test_session_with_peer(
+            &["Host: app.test", "CDN-Src-IP: 203.0.113.10"],
+            "/",
+            "10.0.0.1".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(
+            Some("203.0.113.10".to_string()),
+            resolve_client_ip_with_trust(&session, &trust)
+        );
+
+        // A peer outside the trusted ranges controls its own header, so the
+        // header is ignored and the peer itself is the client IP.
+        let session = new_test_session_with_peer(
+            &["Host: app.test", "CDN-Src-IP: 203.0.113.10"],
+            "/",
+            "203.0.113.50".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(
+            Some("203.0.113.50".to_string()),
+            resolve_client_ip_with_trust(&session, &trust)
+        );
+
+        // Duplicate fields are ambiguous (a client could try to smuggle a
+        // second value through): fall back to the peer.
+        let session = new_test_session_with_peer(
+            &[
+                "Host: app.test",
+                "CDN-Src-IP: 203.0.113.10",
+                "CDN-Src-IP: 203.0.113.11",
+            ],
+            "/",
+            "10.0.0.1".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(
+            Some("10.0.0.1".to_string()),
+            resolve_client_ip_with_trust(&session, &trust)
+        );
+
+        // A value that is not an address is never surfaced; the peer wins.
+        let session = new_test_session_with_peer(
+            &["Host: app.test", "CDN-Src-IP: not-an-ip"],
+            "/",
+            "10.0.0.1".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(
+            Some("10.0.0.1".to_string()),
+            resolve_client_ip_with_trust(&session, &trust)
+        );
+
+        // `last_hop_only` selects an entry of the `X-Forwarded-For` list; a
+        // single-value header has no hops, so it changes nothing here.
+        for last_hop_only in [true, false] {
+            let trust =
+                ProxyTrust::new(true, "cdn-src-ip", last_hop_only, ranges);
+            let session = new_test_session_with_peer(
+                &["Host: app.test", "CDN-Src-IP: 203.0.113.10"],
+                "/",
+                "10.0.0.1".parse().unwrap(),
+            )
+            .await;
+            assert_eq!(
+                Some("203.0.113.10".to_string()),
+                resolve_client_ip_with_trust(&session, &trust),
+                "last_hop_only = {last_hop_only}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1748,6 +2017,63 @@ mod tests {
         assert_eq!("/?name=pingap", req.uri.to_string());
     }
 
+    #[test]
+    fn test_normalize_path() {
+        // Nothing to do: the very same string comes back.
+        for path in [
+            "/",
+            "/admin",
+            "/admin/",
+            "/a/b.c/d",
+            "/.well-known/acme-challenge/token",
+            "/.env",
+            "/a/..b/c",
+            "/a/b../c",
+            "/a/...",
+            "*",
+            "",
+        ] {
+            assert_eq!(
+                true,
+                matches!(normalize_path(path), Cow::Borrowed(value) if value == path),
+                "{path}"
+            );
+        }
+        for (path, expected) in [
+            // what a location for `/admin` used to miss
+            ("/%61dmin", "/admin"),
+            ("/%61dmin/users", "/admin/users"),
+            ("//admin", "/admin"),
+            ("/./admin", "/admin"),
+            ("/public/../admin", "/admin"),
+            ("/public/%2e%2e/admin", "/admin"),
+            ("/public/%2E%2E%2Fadmin", "/admin"),
+            ("/public/..%2fadmin/x", "/admin/x"),
+            // above the root is the root
+            ("/../../admin", "/admin"),
+            ("/..", "/"),
+            ("/.", "/"),
+            ("//", "/"),
+            // the end of the path keeps its shape
+            ("/admin//", "/admin/"),
+            ("/admin/.", "/admin/"),
+            ("/admin/x/..", "/admin/"),
+            ("/admin/x/../", "/admin/"),
+            // decoded once, not until nothing is left to decode
+            ("/%2561dmin", "/%61dmin"),
+            // not an escape: left alone
+            ("/100%", "/100%"),
+            ("/a%zzb", "/a%zzb"),
+            ("/a%4", "/a%4"),
+            ("/%E6%96%87%E6%A1%A3/menu", "/文档/menu"),
+            ("/a%20b", "/a b"),
+        ] {
+            assert_eq!(expected, normalize_path(path), "{path}");
+        }
+        // Bytes that are no text still give a path to match against.
+        assert_eq!("/\u{fffd}/x", normalize_path("/%ff/x"));
+    }
+
     #[tokio::test]
     async fn test_get_client_ip() {
         // Default mode: a private-range direct peer (internal LB shape)
@@ -1845,6 +2171,51 @@ mod tests {
         // Not an address: handed back unchanged so callers keep their own
         // error handling.
         assert_eq!(canonical_ip_str("unknown"), "unknown");
+    }
+
+    /// A trusted-proxy range written in the IPv4-mapped form is the IPv4
+    /// network it stands for, because the peer it is compared against has
+    /// already been canonicalised. `::/0` is still every IPv6 address only.
+    #[test]
+    fn test_trusted_proxies_mapped_prefix() {
+        let parse = |value: &str| value.parse::<IpAddr>().unwrap();
+
+        // The same network, written in the mapped form.
+        let trusted = TrustedProxies::parse(&["::ffff:192.168.1.0/120".into()]);
+        assert!(trusted.contains(parse("192.168.1.7")));
+        assert!(trusted.contains(parse("::ffff:192.168.1.7")));
+        assert!(!trusted.contains(parse("192.168.2.1")));
+        assert!(!trusted.contains(parse("2001:db8::1")));
+
+        // A single mapped address is the IPv4 host it stands for.
+        let trusted = TrustedProxies::parse(&["::ffff:203.0.113.7".into()]);
+        assert!(trusted.contains(parse("203.0.113.7")));
+        assert!(trusted.contains(parse("::ffff:203.0.113.7")));
+        assert!(!trusted.contains(parse("203.0.113.8")));
+
+        // A prefix shorter than 96 also covers addresses that are not mapped,
+        // so it stays IPv6-only: no IPv4 peer matches `::/0`.
+        let v6_all = TrustedProxies::parse(&["::/0".into()]);
+        assert!(v6_all.contains(parse("fe80::1")));
+        assert!(!v6_all.contains(parse("8.8.8.8")));
+        assert!(!v6_all.contains(parse("::ffff:8.8.8.8")));
+
+        // A prefix written as IPv4 is unchanged.
+        let v4 = TrustedProxies::parse(&["192.168.1.0/24".into()]);
+        assert!(v4.contains(parse("192.168.1.7")));
+        assert!(v4.contains(parse("::ffff:192.168.1.7")));
+        assert!(!v4.contains(parse("192.168.2.7")));
+
+        // The per-site policy normalises its ranges the same way.
+        let trust = ProxyTrust::new(
+            true,
+            "x-forwarded-for",
+            false,
+            &["::ffff:10.0.0.0/120".to_string()],
+        );
+        assert!(trust.peer_is_trusted(parse("10.0.0.1")));
+        assert!(trust.peer_is_trusted(parse("::ffff:10.0.0.1")));
+        assert!(!trust.peer_is_trusted(parse("10.0.1.1")));
     }
 
     /// An IPv4 client behind the dual-stack `[::]` listener must still resolve

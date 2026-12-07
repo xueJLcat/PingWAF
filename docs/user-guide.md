@@ -163,13 +163,38 @@ trusted header instead:
 | Setting | Description |
 |---------|-------------|
 | Front-end CDN / reverse proxy | Enables header-based client IP resolution |
-| Trusted header | Which header carries the client IP; defaults to `X-Forwarded-For` (`CF-Connecting-IP`, `X-Real-IP`, `True-Client-IP` and `Forwarded` are also offered) |
-| Trust last hop only | Use only the right-most value of the header and discard everything else |
+| Trusted header | Which header carries the client IP. `X-Forwarded-For` is the default; `CF-Connecting-IP`, `X-Real-IP` and `True-Client-IP` are presets, and **Custom…** accepts any other header your CDN sets (e.g. `cdn-src-ip`) |
+| Trust last hop only | Use only the right-most `X-Forwarded-For` value and discard everything else. Ignored for any other header |
+| Trusted proxy ranges | Addresses/CIDRs (or IP groups) whose connections may set the trusted header; empty trusts no one |
 
 With trust enabled, IP block lists, rate limiting (CC), access rules and the
 client IP recorded in logs are all derived from that header. Only enable it
 when every request really passes through the proxy — otherwise visitors could
 spoof their IP by sending the header themselves.
+
+**Custom trusted header.** A CDN that does not use one of the four presets
+(e.g. it sets `CDN-Src-IP`) is configured by choosing **Custom…** and typing
+the name. The value is trimmed and lower-cased, must be a valid HTTP header
+name of at most 64 characters, and is read as a **single** address — a request
+carrying that header twice falls back to the TCP peer instead of picking one.
+Names that cannot carry a client IP are refused with `400`: hop-by-hop and
+framing headers (`connection`, `transfer-encoding`, `host`,
+`content-length`, …), credential headers (`authorization`, `cookie`,
+`set-cookie`) and the standardized `Forwarded` header. `Forwarded` is
+rejected because the data plane does not parse its `for=` syntax; use
+`X-Forwarded-For`, which carries the same information in the de-facto format.
+Clearing the field (or turning trust off) resets it to `X-Forwarded-For`.
+
+**Trusted peers are required.** The header is believed only when the direct
+TCP peer falls inside the trusted proxy ranges; every other connection keeps
+its own address and the header is ignored. Two consequences follow:
+
+- The ranges must list the proxy hop that actually connects to the edge —
+  Cloudflare's edge ranges (use the built-in IP group) for a Cloudflare
+  front, the load balancer's subnet for an internal one.
+- Keep the ranges as narrow as possible. A broad range (`0.0.0.0/0`, a whole
+  cloud region) lets any host inside it forge the header and impersonate a
+  visitor's IP, which defeats IP block lists and CC rules.
 
 ### Forwarded headers to the origin
 
@@ -632,6 +657,22 @@ looks like `http.request.uri.path matches "(?i)\.(?:png|jpg)$"` — and
 disables the preset so the same requests are not matched twice. Use it when
 a preset is almost right but needs conditions the preset cannot express.
 
+### Response Compression
+
+Use **Site → Caching → Response compression** to let the edge compress
+eligible HTTP responses when the client advertises gzip, Brotli, or Zstandard
+support. PingWAF can compress a plain response from the origin and passes
+through responses that already have a content encoding. Compression happens
+when sending the response, so it works with or without caching, including
+on cache hits. The switch defaults to off for each site.
+
+Long-lived `text/event-stream` responses are left uncompressed — a compressor
+would buffer the events — as are responses carrying `Cache-Control:
+no-transform` or a byte range. Plain responses get `Vary: Accept-Encoding` so
+a shared cache cannot reuse an identity response for a client that accepts
+compression. Compression can enable BREACH-style attacks when a response mixes
+a secret with attacker-controlled input; keep the switch off for such pages.
+
 ### Image Optimization
 
 **Site → Cache → Image optimization** switches on the data plane's
@@ -709,6 +750,24 @@ Sites → [site] → Certificates → Add → Let's Encrypt
   - DNSPod (Tencent Cloud) — `tencent`
   - Huawei Cloud — `huawei`
   - Amazon Route 53 — `route53`
+  - Hurricane Electric — `he`
+
+Hurricane Electric uses the dns.he.net account login password for hosted DNS
+record management. Use a dedicated account instead of a personal account.
+Accounts with two-factor authentication (2FA) cannot use this form login.
+Set `username` and `password` in the DNS provider configuration. Prefer
+`$ENV:HE_Password` and set `HE_Password` in the issuing process's environment.
+
+A literal password is stored in clear text in the control-plane database under
+`acme_dns_config`, can appear in certificate API responses and backups, and
+is sent to the issuer agent in its configuration. In standalone Pingap,
+`dns_service_url` holds the literal password in clear text in the configured
+file or etcd storage. With an environment reference, these settings carry the
+reference and the issuer resolves it at runtime.
+
+This provider is best-effort. It uses the dns.he.net HTML management forms
+because there is no official hosted-record management API for this workflow.
+A page change can break zone discovery or TXT record creation and cleanup.
 
 Route 53 uses the AWS SDK credential chain of the issuing process (an EC2
 instance role on AWS, or the standard `AWS_*` environment/configuration). Set
@@ -719,6 +778,18 @@ checks the zone's public NS delegation. A wildcard and its apex share one
 the CA validates the order. For manual DNS-01, select manual TXT verification and publish the requested record.
 An older DNS-01 order with an unsupported provider retains its settings until
 an administrator chooses a supported provider.
+
+The TXT record's zone is resolved per provider, not by splitting the hostname
+at the first dot. The public suffix list narrows the candidates
+(`mh.example.com`, `example.com` for `_acme-challenge.mh.example.com`) and the
+provider's own hosted zones decide the longest match, so a certificate for
+`*.mh.example.com` works whether `example.com` or `mh.example.com` is the
+hosted zone. Aliyun and Tencent discover the zone from the provider's
+"domain does not exist" answer, so existing credentials need no extra
+permission; Cloudflare and Huawei query each candidate. If no candidate
+matches, the failure names the provider, the record name and the candidates
+tried instead of silently calling the DNS API. No configuration change is
+needed.
 
 The control plane imports the issuer's local ACME state only when the entry is
 ACME-managed, matches the certificate row's hostname set, and is currently
@@ -749,10 +820,10 @@ stays `pending` until an issuer is designated or the PEM is uploaded.
 Sites → [site] → Certificates → Add → Upload
 ```
 
-Provide:
-- Certificate (PEM format, including chain)
-- Private key (PEM format)
-- Domain names covered
+Provide the PEM certificate chain with the leaf first, and its matching PEM
+private key. The leaf must contain at least one DNS Subject Alternative Name
+(SAN). The server derives the covered domains from the DNS SANs, and the
+console displays them after upload.
 
 ### Upload without a site, bind later
 
@@ -762,7 +833,7 @@ multi-hostname SAN certificate) will serve several sites. The row lands
 **unbound**: no site owns it, nothing serves it, and its status follows its
 own validity dates. From there:
 
-1. **Upload** — `POST /api/v1/certificates` with `domain`, `cert_pem` and
+1. **Upload** — `POST /api/v1/certificates` with `cert_pem` and
    `key_pem` (no `site_id`).
 2. **Bind each site** — `POST /api/v1/certificates/{id}/bindings` with
    `{"site_id": "…"}`. Binding fails with `400` when the certificate does not
@@ -1828,7 +1899,7 @@ fallback:
 | Mode | Downstream / upstream behaviour |
 |------|---------------------------------|
 | **Prefer** (default) | Offers `X25519MLKEM768` first, then `X25519`/`P-256`; a client or origin without PQ support still connects. |
-| **Require** | Accepts only the hybrid group (TLS 1.3). Non-PQ peers fail the handshake. |
+| **Require** | OpenSSL downstream listener: accepts only the hybrid group (TLS 1.3); non-PQ peers fail the handshake. The rustls backend and origin pools keep TLS 1.2 (see below). |
 | **Off** | Classical groups only. |
 
 The downstream mode is set on the site's **SSL** page; each origin pool has
@@ -1836,6 +1907,21 @@ its own policy on the pool dialog (`Inherit` follows the deployment default).
 OpenSSL needs **3.5+** (the container image ships it); on an older runtime
 `prefer` falls back to classical and `require` is refused. The rustls build
 uses the **aws-lc-rs** provider with `prefer-post-quantum`.
+
+The TLS 1.3 floor is enforced by the **OpenSSL downstream listener**. The
+rustls backend ignores `require`/`off` (it keeps the provider's PQ-first
+default and TLS 1.2), and an origin pool's `require` only pins the TLS 1.3
+group list, so a TLS 1.2 origin can still complete a classical handshake;
+pingora 0.9.1 exposes no version floor for those two paths. With `require`,
+the listener forces both the TLS floor and ceiling to 1.3, so a site's
+`max_tls_version=1.2` is raised instead of leaving a range that accepts no
+protocol.
+
+A `pq_mode` change is pushed to the edge immediately but takes effect when
+the data plane rebuilds its TLS listener, i.e. on the next edge restart; a
+running listener keeps the groups it started with. Plan a restart when
+switching to `require` (or away from it) so a non-PQ peer is refused from the
+moment the console says it is.
 
 The site's **SSL** page shows a **TLS posture** card: protocol, the
 negotiated key-exchange group (or the configured preference before the first

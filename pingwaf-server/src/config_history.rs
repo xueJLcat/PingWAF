@@ -247,8 +247,13 @@ pub(crate) fn restorable_snapshot_hash(
                 match name.as_str() {
                     // The restore path gives these missing legacy fields the
                     // same values. Keep explicit cache gates and custom values.
-                    "sites" if row.get("cache_enabled") == Some(&Value::Null) => {
-                        row.remove("cache_enabled");
+                    "sites" => {
+                        if row.get("cache_enabled") == Some(&Value::Null) {
+                            row.remove("cache_enabled");
+                        }
+                        if row.get("response_compression_enabled") == Some(&Value::Bool(false)) {
+                            row.remove("response_compression_enabled");
+                        }
                     }
                     "site_upstreams" => {
                         row.remove("health_status");
@@ -540,13 +545,14 @@ mod tests {
             "site_upstreams":{"id":"u"}, "cache_rules":{"id":"c"}
         }});
         let mut current = json!({"schema":6,"tables":{
-            "sites":[{"id":"s","cache_enabled":null}],
+            "sites":[{"id":"s","cache_enabled":null,"response_compression_enabled":false}],
             "site_upstreams":[{"id":"u","name":""}],
             "cache_rules":[{"id":"c","disk_quota_mb":0}]
         }});
         let original = restorable_snapshot_hash(&legacy).unwrap();
         assert_eq!(original, restorable_snapshot_hash(&current).unwrap());
         for (table, field, value) in [("sites","cache_enabled",json!(false)),
+            ("sites","response_compression_enabled",json!(true)),
             ("site_upstreams","name",json!("custom")), ("cache_rules","disk_quota_mb",json!(100))] {
             let old = current["tables"][table][0][field].clone();
             current["tables"][table][0][field] = value;

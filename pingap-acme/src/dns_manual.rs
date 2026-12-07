@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::dns_zone::RecordName;
 use super::{AcmeDnsTask, Error, LOG_TARGET};
 use async_trait::async_trait;
 use nanoid::nanoid;
@@ -39,9 +40,20 @@ impl ManualDnsTask {
 #[async_trait]
 impl AcmeDnsTask for ManualDnsTask {
     async fn add_txt_record(&self, domain: &str, value: &str) -> Result<()> {
+        // The full record name and the value are what an operator has to
+        // paste into the DNS console; the suggested zone is the registrable
+        // domain, which is where the record usually belongs unless the
+        // subdomain is delegated.
+        let name = RecordName::parse("manual", domain)?;
+        let suggested_zone =
+            name.candidates().last().cloned().unwrap_or_default();
         info!(
             target: LOG_TARGET,
-            "set the DNS record {domain} IN TXT {value}",
+            record_name = name.fqdn(),
+            value,
+            suggested_zone,
+            "add this DNS record manually: {} IN TXT \"{value}\"",
+            name.fqdn()
         );
         let name = nanoid!(8);
         let conf = StorageConf {

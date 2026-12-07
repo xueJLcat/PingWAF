@@ -15,6 +15,7 @@
 use super::{AcmeDnsTask, Error, LOG_TARGET, Result, get_value_from_env};
 use crate::dns_ali::AliDnsTask;
 use crate::dns_cf::CfDnsTask;
+use crate::dns_he::HeDnsTask;
 use crate::dns_huawei::HuaweiDnsTask;
 use crate::dns_manual::{MANUAL_DNS_REMARK, ManualDnsTask};
 use crate::dns_route53::Route53DnsTask;
@@ -1026,6 +1027,17 @@ fn order_is_actionable(status: &OrderStatus) -> bool {
 /// 6. Submits the CSR and retrieves the signed certificate
 ///
 /// Returns a tuple of (certificate_chain_pem, private_key_pem)
+/// The full TXT record name of a DNS-01 challenge identifier.
+///
+/// A wildcard is validated through its base domain (`*.example.com` by
+/// publishing `_acme-challenge.example.com`), so the `*.` prefix is not part
+/// of the record name. Everything below the base domain stays: `*.mh.xxx.com`
+/// publishes `_acme-challenge.mh.xxx.com`.
+fn dns01_record_name(identifier: &str) -> String {
+    let identifier = identifier.strip_prefix("*.").unwrap_or(identifier);
+    format!("_acme-challenge.{identifier}")
+}
+
 async fn new_lets_encrypt(
     config_manager: Arc<ConfigManager>,
     production: bool,
@@ -1144,10 +1156,8 @@ async fn new_lets_encrypt(
                         message: "Dns01 challenge not found".to_string(),
                     })?;
                 let identifier = challenge.identifier().to_string();
-                let identifier =
-                    identifier.strip_prefix("*.").unwrap_or(&identifier);
                 let dns_txt_value = challenge.key_authorization().dns_value();
-                let acme_dns_name = format!("_acme-challenge.{identifier}");
+                let acme_dns_name = dns01_record_name(&identifier);
                 let task: Box<dyn AcmeDnsTask> = match params
                     .dns_provider
                     .as_str()
@@ -1162,6 +1172,7 @@ async fn new_lets_encrypt(
                     "huawei" => {
                         Box::new(HuaweiDnsTask::new(&params.dns_service_url)?)
                     },
+                    "he" => Box::new(HeDnsTask::new(&params.dns_service_url)?),
                     "route53" => {
                         Box::new(Route53DnsTask::new(&params.dns_service_url).await?)
                     },
@@ -1685,5 +1696,85 @@ mod tests {
         assert!(!order_is_actionable(&OrderStatus::Processing));
         assert!(!order_is_actionable(&OrderStatus::Valid));
         assert!(!order_is_actionable(&OrderStatus::Invalid));
+    }
+
+    /// The full DNS-01 flow, minus the CA: for every certificate shape the
+    /// bug report names, the TXT name the challenge publishes and the
+    /// `(zone, rr)` pair every provider API receives.
+    ///
+    /// A: apex. B: wildcard. C: apex + wildcard (one TXT name, two values).
+    /// D: multi-level wildcard with the registrable domain hosted.
+    /// E: the same name with `mh.xxx.com` delegated as its own hosted zone.
+    #[test]
+    fn test_dns01_names_and_zones_for_every_order_shape() {
+        use super::dns01_record_name;
+        use crate::dns_zone::{DnsRecord, RecordName, select_zone};
+
+        let resolve = |name: &str, hosted: &[&str]| {
+            let name = RecordName::parse("test", name).expect("record name");
+            let available: Vec<(String, usize)> = hosted
+                .iter()
+                .enumerate()
+                .map(|(index, zone)| ((*zone).to_string(), index))
+                .collect();
+            let (zone, _) =
+                select_zone("test", name.fqdn(), &available).expect("zone");
+            let record = DnsRecord::new("test", name.fqdn(), zone, "value")
+                .expect("record");
+            (record.fqdn, record.zone, record.rr)
+        };
+
+        // A: an apex certificate.
+        assert_eq!(
+            (
+                "_acme-challenge.example.com".to_string(),
+                "example.com".to_string(),
+                "_acme-challenge".to_string()
+            ),
+            resolve(&dns01_record_name("example.com"), &["example.com"])
+        );
+
+        // B: a wildcard is validated through its base domain.
+        assert_eq!(
+            "_acme-challenge.example.com",
+            dns01_record_name("*.example.com")
+        );
+
+        // C: apex and wildcard share one TXT name; both values live there.
+        let apex = dns01_record_name("example.com");
+        let wildcard = dns01_record_name("*.example.com");
+        assert_eq!(apex, wildcard);
+        let first = DnsRecord::new("test", &apex, "example.com", "value-apex")
+            .expect("first");
+        let second =
+            DnsRecord::new("test", &apex, "example.com", "value-wildcard")
+                .expect("second");
+        assert_eq!(first.zone, second.zone);
+        assert_eq!(first.rr, second.rr);
+        assert_ne!(first.value, second.value);
+
+        // D: a multi-level wildcard keeps the subdomain in the relative name
+        // when only the registrable domain is hosted.
+        assert_eq!(
+            (
+                "_acme-challenge.mh.xxx.com".to_string(),
+                "xxx.com".to_string(),
+                "_acme-challenge.mh".to_string()
+            ),
+            resolve(&dns01_record_name("*.mh.xxx.com"), &["xxx.com"])
+        );
+
+        // E: the same name with `mh.xxx.com` delegated as its own zone.
+        assert_eq!(
+            (
+                "_acme-challenge.mh.xxx.com".to_string(),
+                "mh.xxx.com".to_string(),
+                "_acme-challenge".to_string()
+            ),
+            resolve(
+                &dns01_record_name("*.mh.xxx.com"),
+                &["xxx.com", "mh.xxx.com"]
+            )
+        );
     }
 }

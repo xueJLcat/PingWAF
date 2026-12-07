@@ -12,6 +12,13 @@ describe('certificate bind / unbind / delete UI contract', () => {
   const page = read('src/pages/GlobalSslPage.tsx')
   const sslApi = read('src/api/ssl.ts')
 
+  it('limits domain input and domain submission to ACME orders', () => {
+    const submit = page.slice(page.indexOf('const submit ='), page.indexOf('const expiryCell ='))
+    expect(submit).toMatch(/const payload: CreateSslRequest = \{[^}]*site_id[\s\S]*?\n\s+\}\n\s+if \(form\.mode === 'acme'\) \{[\s\S]*?payload\.domain = domain/)
+    expect(submit.match(/payload\.domain\s*=/g)).toHaveLength(1)
+    expect(page).toMatch(/\{form\.mode === 'acme' && \(\s*<Input\s+label=\{t\('pages\.ssl\.domain'\)\}/)
+  })
+
   it('delegates the three flow decisions to the pure helpers in lib/certFlow', () => {
     expect(page).toMatch(/import \{[^}]*bindingKind[^}]*deleteBlockers[^}]*mergeBindResults[^}]*\} from '(@\/lib\/certFlow|\.\.\/lib\/certFlow)'/)
     expect(page).toContain('bindingKind(')
@@ -153,5 +160,14 @@ describe('certificate flow i18n keys exist in every language', () => {
       expect(parsed.pages.ssl.renewSharedHint, `${lang}.ssl.renewSharedHint`).toBeTruthy()
       expect(parsed.pages.ssl.clearFirst, `${lang}.ssl.clearFirst`).toBeTruthy()
     }
+  })
+})
+
+describe('Hurricane Electric DNS-01 setup', () => {
+  it('prefills an empty username and a masked password field', () => {
+    const page = read('src/pages/GlobalSslPage.tsx')
+    expect(page).toContain("p === 'he' ? 'Hurricane Electric' : p")
+    expect(page).toMatch(/dnsProvider === 'he'\s*\? \[\{ key: 'username', value: '' \}, \{ key: 'password', value: '' \}\]/)
+    expect(page).toContain("row.key.trim() === 'password' ? 'password' : 'text'")
   })
 })

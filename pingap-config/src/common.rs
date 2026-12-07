@@ -142,7 +142,63 @@ pub fn normalize_dns_provider(value: &str) -> Option<&'static str> {
         "tencent" | "dnspod" => Some("tencent"),
         "huawei" => Some("huawei"),
         "route53" => Some("route53"),
+        "he" | "hurricane" | "hurricane-electric" => Some("he"),
         _ => None,
+    }
+}
+
+pub const HE_SERVICE_URL: &str = "https://dns.he.net";
+
+/// Parses the credentials carried in a Hurricane Electric service URL.
+pub fn parse_he_service_url(value: &str) -> Result<(String, String)> {
+    let invalid = || {
+        Error::Invalid {
+        message: "Hurricane Electric DNS requires username and password at https://dns.he.net".into(),
+    }
+    };
+    let url = url::Url::parse(value).map_err(|_| invalid())?;
+    if url.origin().ascii_serialization() != HE_SERVICE_URL
+        || url.path() != "/"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    let mut username = None;
+    let mut password = None;
+    for (key, value) in url.query_pairs() {
+        let slot = match key.as_ref() {
+            "username" => &mut username,
+            "password" => &mut password,
+            _ => return Err(invalid()),
+        };
+        if slot.is_some() || value.trim().is_empty() {
+            return Err(invalid());
+        }
+        *slot = Some(value.into_owned());
+    }
+    username.zip(password).ok_or_else(invalid)
+}
+
+#[cfg(test)]
+mod he_service_url_tests {
+    use super::parse_he_service_url;
+
+    #[test]
+    fn rejects_invalid_he_service_urls_without_echoing_credentials() {
+        for url in [
+            "https://dns.he.net?username=user&password=mock-secret&extra=1",
+            "https://other.example?username=user&password=mock-secret",
+            "https://user:mock-secret@dns.he.net?username=user&password=other",
+            "https://dns.he.net?username=user&password=mock-secret#fragment",
+            "https://dns.he.net?username=user&password=mock-secret&password=other",
+            "https://dns.he.net?username=&password=mock-secret",
+            "https://dns.he.net?username=user&password=",
+        ] {
+            let error = parse_he_service_url(url).expect_err("invalid HE URL");
+            assert!(!error.to_string().contains("mock-secret"));
+        }
     }
 }
 
@@ -333,7 +389,7 @@ impl Validate for CertificateConf {
         {
             return Err(Error::Invalid {
                 message: format!(
-                    "Invalid dns_provider({dns_provider}), expect one of: ali, cf, tencent, huawei, route53, manual"
+                    "Invalid dns_provider({dns_provider}), expect one of: ali, cf, tencent, huawei, route53, he, manual"
                 ),
             });
         }
@@ -349,6 +405,18 @@ impl Validate for CertificateConf {
                 .filter(|url| !url.is_empty())
         {
             parse_route53_service_url(url)?;
+        }
+
+        if self
+            .dns_provider
+            .as_deref()
+            .and_then(normalize_dns_provider)
+            == Some("he")
+        {
+            let url = self.dns_service_url.as_deref().unwrap_or_default();
+            if !url.starts_with("$ENV:") {
+                parse_he_service_url(url)?;
+            }
         }
 
         Ok(())

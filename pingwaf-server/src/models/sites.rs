@@ -15,20 +15,113 @@ pub mod site_status {
     }
 }
 
-/// Forwarded headers accepted in `sites.trusted_header`.
+/// Validation for `sites.trusted_header`.
+///
+/// The data plane reads the client IP from whatever name the site stores
+/// (`pingap_core::http_header::ProxyTrust::header` is a free-form
+/// string), so the console offers four presets plus a custom entry. Any name
+/// the HTTP grammar allows is accepted, except the ones that cannot safely
+/// carry a client address:
+///
+/// - hop-by-hop / framing headers (`connection`, `transfer-encoding`, `host`,
+///   …): proxies consume or rewrite them, so whatever arrives is not an
+///   address the peer put there;
+/// - credential headers (`authorization`, `cookie`, `set-cookie`): resolving
+///   an IP from them would copy a secret into the access log;
+/// - the standardized `Forwarded` header: this proxy does not parse its
+///   `for=` syntax, so trusting it would silently resolve nothing. Use
+///   `x-forwarded-for` (which carries the same information in the de-facto
+///   format) instead.
 pub mod trusted_header {
     pub const X_FORWARDED_FOR: &str = "x-forwarded-for";
     pub const X_REAL_IP: &str = "x-real-ip";
     pub const CF_CONNECTING_IP: &str = "cf-connecting-ip";
     pub const TRUE_CLIENT_IP: &str = "true-client-ip";
 
-    pub const ALL: [&str; 4] =
+    /// Presets the console offers; every other valid name is a custom entry.
+    pub const PRESETS: [&str; 4] =
         [X_FORWARDED_FOR, X_REAL_IP, CF_CONNECTING_IP, TRUE_CLIENT_IP];
 
     pub const DEFAULT: &str = X_FORWARDED_FOR;
 
-    pub fn is_valid(value: &str) -> bool {
-        ALL.contains(&value)
+    /// Longest accepted header name, in bytes.
+    pub const MAX_LEN: usize = 64;
+
+    /// The standardized `Forwarded` header, rejected for the reason above.
+    const FORWARDED: &str = "forwarded";
+
+    /// Names that never carry the client IP (see the module docs).
+    pub const DENIED: [&str; 14] = [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+        "content-length",
+        "expect",
+        "authorization",
+        "cookie",
+        "set-cookie",
+    ];
+
+    /// Trims, lower-cases and validates a configured header name.
+    ///
+    /// An empty (or whitespace-only) value resets to [`DEFAULT`], which is
+    /// how the console clears a custom entry. Errors are the operator-facing
+    /// `400` message, so they name the offending value and the reason.
+    pub fn normalize(value: &str) -> Result<String, String> {
+        let header = value.trim().to_ascii_lowercase();
+        if header.is_empty() {
+            return Ok(DEFAULT.to_string());
+        }
+        validate(&header)?;
+        Ok(header)
+    }
+
+    /// Validates an already trimmed and lower-cased header name.
+    pub fn validate(header: &str) -> Result<(), String> {
+        if header.is_empty() {
+            return Err("trusted header must not be empty".to_string());
+        }
+        if header.len() > MAX_LEN {
+            return Err(format!(
+                "trusted header must be at most {MAX_LEN} characters"
+            ));
+        }
+        // Lower-casing only touches ASCII, so a non-ASCII name keeps its
+        // multi-byte characters here and is rejected below.
+        if !header.bytes().all(is_token_char) {
+            return Err(format!(
+                "trusted header '{header}' is not a valid HTTP header name"
+            ));
+        }
+        if header == FORWARDED {
+            return Err(
+                "trusted header 'forwarded' is not supported: this proxy does not parse the standardized Forwarded syntax, use x-forwarded-for instead"
+                    .to_string(),
+            );
+        }
+        if DENIED.contains(&header) {
+            return Err(format!(
+                "trusted header '{header}' cannot carry the client IP: it is a hop-by-hop, framing or credential header"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `header` is one of the presets (the console renders a custom
+    /// input for everything else).
+    pub fn is_preset(header: &str) -> bool {
+        PRESETS.contains(&header)
+    }
+
+    /// RFC 7230 `tchar`: the characters an HTTP header name may contain.
+    fn is_token_char(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
     }
 }
 
@@ -96,13 +189,19 @@ pub mod sites {
         /// switch, output formats and encoder qualities. `None` = never
         /// configured; an object with `enabled = false` is a deliberate off.
         pub image_optimization: Option<Json>,
+        pub response_compression_enabled: bool,
         /// The site sits behind a CDN / reverse proxy: security features key
         /// on the forwarded-header client IP, not the direct TCP peer.
         pub trust_proxy_headers: bool,
-        /// Lower-case forwarded header the client IP is read from.
+        /// Lower-case forwarded header the client IP is read from: one of
+        /// [`trusted_header::PRESETS`] or any other HTTP header name the
+        /// operator's CDN uses (e.g. `cdn-src-ip`). Validated by
+        /// [`trusted_header::normalize`].
         pub trusted_header: String,
-        /// Take the last XFF entry (nearest proxy) instead of the first one,
-        /// which the client can spoof.
+        /// Take the last `x-forwarded-for` entry (nearest proxy) instead of
+        /// the first one, which the client can spoof. Ignored for every other
+        /// header: a custom header is read as a single address, and a
+        /// duplicate header falls back to the TCP peer.
         pub trust_last_hop: bool,
         /// Behaviour while the control plane is unreachable and the host has
         /// no synced rule bundle: `inherit` (follow the global default),
@@ -508,5 +607,126 @@ impl ResponseReplaceConfig {
     /// failing to build its whole configuration over one bad row.
     pub fn from_json(value: &Json) -> Option<Self> {
         serde_json::from_value(value.clone()).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trusted_header;
+
+    #[test]
+    fn presets_pass_through_unchanged() {
+        for preset in trusted_header::PRESETS {
+            assert_eq!(preset, trusted_header::normalize(preset).unwrap());
+            assert!(trusted_header::is_preset(preset));
+        }
+        assert!(!trusted_header::is_preset("cdn-src-ip"));
+    }
+
+    #[test]
+    fn a_custom_cdn_header_is_accepted() {
+        // Issue #138: a CDN that names its own header (Bunny/Fastly style)
+        // must be usable instead of only the four presets.
+        assert_eq!(
+            "cdn-src-ip",
+            trusted_header::normalize("cdn-src-ip").unwrap()
+        );
+        assert_eq!(
+            "x-cdn-client-ip",
+            trusted_header::normalize("X-CDN-Client-IP").unwrap()
+        );
+    }
+
+    #[test]
+    fn surrounding_whitespace_is_trimmed_and_the_name_lowercased() {
+        assert_eq!(
+            "cdn-src-ip",
+            trusted_header::normalize("  CDN-Src-IP  ").unwrap()
+        );
+        assert_eq!(
+            "x-real-ip",
+            trusted_header::normalize("\tX-Real-IP\r\n").unwrap()
+        );
+    }
+
+    #[test]
+    fn an_empty_value_resets_to_the_default() {
+        assert_eq!(
+            trusted_header::DEFAULT,
+            trusted_header::normalize("").unwrap()
+        );
+        assert_eq!(
+            trusted_header::DEFAULT,
+            trusted_header::normalize("   \t ").unwrap()
+        );
+    }
+
+    #[test]
+    fn an_overlong_name_is_rejected() {
+        let longest = "x".repeat(trusted_header::MAX_LEN);
+        assert_eq!(longest, trusted_header::normalize(&longest).unwrap());
+
+        let too_long = "x".repeat(trusted_header::MAX_LEN + 1);
+        let error = trusted_header::normalize(&too_long).unwrap_err();
+        assert!(error.contains("at most 64 characters"), "{error}");
+    }
+
+    #[test]
+    fn names_outside_the_http_token_grammar_are_rejected() {
+        for value in [
+            "x real ip",
+            "x-real-ip:",
+            "x-real-ip,",
+            "x-real-ip\r\nx-injected: 1",
+            "café",
+            "x\"real\"",
+            "(x-real-ip)",
+        ] {
+            let error = trusted_header::normalize(value).unwrap_err();
+            assert!(
+                error.contains("not a valid HTTP header name"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn hop_by_hop_framing_and_credential_names_are_rejected() {
+        for denied in trusted_header::DENIED {
+            let error = trusted_header::normalize(denied).unwrap_err();
+            assert!(error.contains(denied), "{denied}: {error}");
+            assert!(error.contains("cannot carry the client IP"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_standardized_forwarded_header_is_rejected() {
+        // The console used to advertise `forwarded`; the data plane never
+        // parsed its `for=` syntax, so a site configured with it silently
+        // resolved nothing.
+        let error = trusted_header::normalize("Forwarded").unwrap_err();
+        assert!(error.contains("not supported"), "{error}");
+        assert!(error.contains("x-forwarded-for"), "{error}");
+        // Its de-facto sibling stays the supported spelling.
+        assert!(trusted_header::normalize("x-forwarded-for").is_ok());
+    }
+
+    #[test]
+    fn every_rfc_7230_token_character_is_accepted() {
+        // `!#$%&'*+-.^_`|~` are all legal in a header name; the validator
+        // must not be narrower than the grammar the data plane accepts.
+        assert_eq!(
+            "x!#$%&'*+-.^_`|~ip",
+            trusted_header::normalize("x!#$%&'*+-.^_`|~ip").unwrap()
+        );
+    }
+
+    #[test]
+    fn an_empty_name_fails_validation_but_resets_through_normalize() {
+        assert!(trusted_header::validate("").is_err());
+        assert_eq!(
+            trusted_header::DEFAULT,
+            trusted_header::normalize("").unwrap()
+        );
     }
 }

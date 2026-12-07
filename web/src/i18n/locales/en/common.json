@@ -1552,6 +1552,10 @@
         "other": "Other types",
         "html": "HTML pages"
       },
+      "compressionTitle": "Response compression",
+      "compressionSwitch": "Compress responses at the edge",
+      "compressionHint": "Use gzip, Brotli, or Zstandard for eligible responses when the client supports it. Works with caching on or off.",
+      "compressionSaved": "Response compression setting saved",
       "imageOptimTitle": "Image optimization",
       "imageOptimHint": "Re-encode JPEG and PNG responses into a smaller format the browser already accepts. Runs after the cache: a hit is served as stored, a miss is optimized on the way out.",
       "imageOptimSwitch": "Optimize images on the way out",
@@ -3036,7 +3040,7 @@
       "renewFailed": "Could not start the renewal",
       "deleteFailed": "Could not delete the certificate",
       "dnsProviderHint": "Pick a provider to automate DNS validation; leave it empty to add the TXT record yourself.",
-      "certPemHint": "PEM certificate chain, including intermediates.",
+      "certPemHint": "Paste the PEM chain with the leaf first. Domains come from the leaf's DNS SANs.",
       "keyPemHint": "PEM private key. It is write-only — it can be uploaded but never read back.",
       "event_created": "Certificate created",
       "event_renewal_requested": "Renewal requested",
@@ -3054,6 +3058,7 @@
       "eventDetails": "Details",
       "dnsConfigLabel": "DNS provider credentials",
       "dnsConfigHint": "Key–value pairs passed to the provider API (e.g. token, access_key_id, access_key_secret). An `endpoint` entry overrides the API host.",
+      "dnsConfigHeHint": "Add username and password for your dns.he.net account. The issuer discovers the hosted zone automatically.",
       "dnsConfigRoute53Hint": "Set hosted_zone_id to select a public hosted zone, or omit it for discovery. The agent uses AWS credentials from its runtime, such as an EC2 instance role.",
       "dnsProviderNone": "Select a provider",
       "issuerAgent": "Issuer node",
@@ -3614,7 +3619,18 @@
         "headerXff": "X-Forwarded-For (default)",
         "headerRealIp": "X-Real-IP",
         "headerCf": "CF-Connecting-IP (Cloudflare)",
-        "headerTrueClient": "True-Client-IP"
+        "headerTrueClient": "True-Client-IP",
+        "headerCustom": "Custom…",
+        "headerCustomLabel": "Custom header name",
+        "headerCustomHint": "Any HTTP header name your CDN sets, e.g. cdn-src-ip. Trimmed and lower-cased; the data plane reads it as a single address.",
+        "lastHopXffOnly": "Only applies to X-Forwarded-For: a custom header is read as a single address, and a duplicated header falls back to the peer address.",
+        "headerErrors": {
+          "empty": "Enter the header name your CDN sets for the client IP",
+          "tooLong": "The header name must be at most 64 characters",
+          "invalidChars": "A header name may only contain letters, digits and !#$%&'*+-.^_`|~",
+          "denied": "This header cannot carry the client IP: it is a hop-by-hop, framing or credential header",
+          "forwarded": "The standardized Forwarded header is not parsed — use X-Forwarded-For instead"
+        }
       },
       "downstreamTimeout": {
         "title": "Downstream timeout",
@@ -3678,6 +3694,12 @@
     "notFound": {
       "title": "Page not found",
       "description": "The page you are looking for doesn't exist or has been moved.",
+      "backToDashboard": "Back to dashboard"
+    },
+    "routeError": {
+      "title": "Something went wrong",
+      "description": "The console hit an unexpected error. Reload the page, or return to the dashboard and try again.",
+      "reload": "Reload page",
       "backToDashboard": "Back to dashboard"
     },
     "pathExceptions": {

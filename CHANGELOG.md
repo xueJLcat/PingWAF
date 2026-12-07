@@ -60,6 +60,165 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+## [PingWAF 0.33.29] — 2026-12-07
+
+### Fixed
+
+- **WAF custom-rules search no longer misreports an empty rule pack.** The
+  posture banner and the "No WAF rules" empty state now use the site's whole
+  rule set; a search with no matches shows "No matching rules" instead of
+  claiming the site has no rules, and the banner keeps its `N of N` count
+  while the filter is active.
+- **A disabled tunnel is shown as disabled.** The status badge checked
+  `paired` before `status`, so a tunnel disabled before its first pairing kept
+  saying "Pending pairing" while its action button already said Enable.
+- **`strip_prefix` also strips a prefix matched through the normalized path.**
+  A route `/admin` with strip enabled now removes the prefix from
+  `/%61dmin/x` and `//admin/x`, not only from `/admin/x`; the request path is
+  still forwarded as a normalized path only when the prefix actually matched.
+
+## [PingWAF 0.33.28] — 2026-12-06
+
+### Added
+
+- **Custom per-site trusted header.** Site → Basic → Proxy trust now offers the
+  four presets plus a `Custom…` entry, so a CDN that reports the visitor IP in
+  its own header (for example `CDN-Src-IP`, `Fastly-Client-IP` or
+  `X-Azure-ClientIP`) can be used. The name is trimmed, lower-cased and
+  validated as a 1–64 character HTTP token; hop-by-hop, framing and credential
+  headers are rejected, as is the standardized `Forwarded` syntax this proxy
+  does not parse. The header is only honoured when the direct TCP peer is in
+  the site's trusted ranges or IP groups, and `trust_last_hop` applies only to
+  `x-forwarded-for`; the existing four presets keep their behaviour.
+- **`uri_block` plugin.** Blocks scanner and sensitive-file probes by path and
+  query regex, matching the raw and the normalized URI (percent-decoding, dot
+  segments, `//`, backslash and `;parameters`), with method filters, presets
+  and a dry-run mode.
+- **`maintenance` plugin.** Answers a location with a maintenance notice
+  (status, `Retry-After`, message or HTML) while letting operators through by
+  trusted IP/CIDR or a shared-secret header (constant-time compare).
+
+### Fixed
+
+- **Manual TLS uploads derive certificate details from the PEM.** Upload a
+  certificate with at least one DNS SAN on the leaf and its matching key. The
+  server derives `domain`, `issuer`, `not_before`, and `expires_at`. Updating
+  these fields on a manual certificate requires a replacement PEM. Existing
+  manual uploads are backfilled, including the expiry status of unowned
+  certificates.
+- **IPv4-mapped prefixes now match their IPv4 network.** A range written as
+  `::ffff:192.168.1.0/120` is stored as `192.168.1.0/24` in `IpRules` and the
+  trusted-proxy ranges, and lookups canonicalize both the peer and the
+  configured value, so trusted proxies, IP allow/deny lists, rate-limit IP
+  lists, location IP conditions, the WAF CIDR matchers and bot-verification
+  ranges no longer silently miss it. IPv4-written prefixes are stored
+  unchanged, and `::/0` remains IPv6-only.
+- **The cache eviction manager follows `max_size` on hot reload.** The manager
+  was created once for the first configured size, so a reload that resized the
+  memory cache kept evicting against the old capacity; it is now keyed by the
+  configured size.
+- **Access-control gaps closed (upstream `fd6fe1a3`).** Locations are matched
+  against the normalized path, so `/%61dmin`, `//admin` and
+  `/public/../admin` can no longer skip the plugins of `/admin` on their way
+  to an upstream that reads them as `/admin`. Cache `PURGE` and the
+  `maintenance` allow-list now check the peer address unless
+  `basic.trusted_proxies` is configured, so a forwarded header alone cannot
+  authorize either. The geo lookup canonicalizes IPv4-mapped addresses and
+  treats an unparsable client IP as unknown (allow lists deny it).
+
+## [PingWAF 0.33.27] — 2026-12-04
+
+### Added
+
+- Hurricane Electric DNS-01 issuance and renewal (`he`) using the dns.he.net
+  management forms. The provider discovers delegated zones, recovers existing
+  challenge TXT values, and removes matching copies after validation.
+- **Per-site response compression.** A site can now ask the edge to compress
+  eligible responses for clients that advertise gzip, Brotli or Zstandard.
+  The switch is off by default, lives in the console's Caching page and works
+  with or without caching; the edge reuses the existing `pingap:compression`
+  plugin, respects `no-transform`, range responses and origin
+  `Content-Encoding`, and adds `Vary: Accept-Encoding` to plain responses so a
+  shared cache cannot serve an identity response to a client that accepts
+  compression. Long-lived `text/event-stream` responses are left uncompressed,
+  since a compressor would buffer the events. Configuration and certificate
+  storage are unchanged.
+
+## [PingWAF 0.33.26] — 2026-12-04
+
+### Fixed
+
+- **Editing a large subscription IP group no longer crashes the console.**
+  The edit dialog initialized the selected sites inside React Query's
+  `select` callback, which calls `setState` during render; toggling "Apply
+  globally (all sites)" enabled that query and React 19 stopped the route with
+  "Too many re-renders" (error #301), including on the next open of the same
+  group. The selection is now initialized from an effect, range validation is
+  deferred so a 100k-line textarea stays responsive, and an edit that does not
+  touch the ranges no longer resends them — which is what made a
+  subscription-synced group unsaveable against the API's 10,000-range
+  manual-payload cap. That cap is now 250,000 and shared with the subscription
+  sync, and the router has a custom error page instead of React Router's
+  developer screen.
+- **DNS-01 resolves the DNS provider's hosted zone instead of cutting the
+  record name at the first dot.** `*.mh.xxx.com` publishes
+  `_acme-challenge.mh.xxx.com`; when `xxx.com` is the hosted zone the request
+  is now `DomainName=xxx.com, RR=_acme-challenge.mh` (Aliyun previously sent
+  `DomainName=mh.xxx.com` and was refused with `InvalidDomainName.NoExist`),
+  and when `mh.xxx.com` is delegated as its own zone it is
+  `DomainName=mh.xxx.com, RR=_acme-challenge`. Aliyun, Cloudflare, DNSPod,
+  Huawei Cloud and Route 53 share one resolver (`pingap-acme/src/dns_zone.rs`);
+  Aliyun and Tencent discover the zone from the provider's own "domain does
+  not exist" answer so existing credentials need no extra permission, Huawei
+  merges multiple TXT values into one recordset, and a zone that cannot be
+  determined fails with the provider, record name and candidates tried instead
+  of calling the DNS API blindly. Configuration, credentials and certificate
+  storage are unchanged.
+- **The WAF base engine no longer fails closed on every site without a
+  posture row.** The generated `pingwaf:waf` plugin config omitted `mode`, and
+  the plugin's `parse_mode("")` fell through to block, so a site with no
+  `waf_settings` row — or any config push that did not carry the per-site
+  posture — answered the block page even when the site was set to monitor or
+  off. The generated config now states the documented `monitor` default; a
+  site's explicit `block` still blocks.
+- **A client that sends no SNI no longer fails the handshake.** The listener
+  marks the certificate with the smallest domain as the default (deterministic
+  even though the site map is a HashMap), so a health check or an old client
+  without SNI receives a certificate (and the usual name-mismatch warning at
+  the client) instead of an alert.
+- **`pq_mode = require` forces TLS 1.3 on the OpenSSL downstream listener.**
+  ML-KEM exists only in TLS 1.3, and the mode previously left TLS 1.2 enabled:
+  a classical client completed an ECDHE handshake that the group list never
+  saw, so the PQ-only promise was bypassable. Both the minimum and maximum
+  protocol version are now 1.3 for that mode (a site's `max_tls_version=1.2`
+  is raised, not left as an unsatisfiable range). The rustls backend and
+  origin pools do not get a version floor — pingora 0.9.1 exposes none — so
+  they still negotiate TLS 1.2.
+
+## [PingWAF 0.33.25] — 2026-12-04
+
+### Fixed
+
+- **The TLS posture probes also run in all-in-one mode.** All-in-one starts
+  the embedded agent directly instead of going through `run_agent`, so the
+  probe task was never spawned there and the posture stayed empty; the probe
+  is now started in both paths.
+
+
+## [PingWAF 0.33.24] — 2026-12-04
+
+### Fixed
+
+- **The TLS posture probe no longer depends on OpenSSL's group-name symbol.**
+  The release binaries link OpenSSL statically, so `dlsym(RTLD_DEFAULT)` cannot
+  see `SSL_get0_group_name` and the posture stayed empty on a real deployment.
+  The downstream self-probe and the origin probe now use the rustls client for
+  both TLS backends; the server-side handshake callback remains a best-effort
+  extra for dynamically linked builds.
+
+
+## [PingWAF 0.33.23] — 2026-12-04
+
 ### Fixed
 
 - **TLS posture samples are recorded even when the WAF blocks the request.**
@@ -69,9 +228,8 @@ verbatim for reference and attribution, and is not maintained here.
   site. A blocked request therefore still contributes its negotiated group to
   the posture card.
 
-## [PingWAF 0.33.22] — 2026-12-04
 
-### Fixed
+## [PingWAF 0.33.22] — 2026-12-04
 
 ### Fixed
 

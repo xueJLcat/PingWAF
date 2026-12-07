@@ -651,6 +651,7 @@ fn site_cache_settings_to_proto(
         && type_limits.is_none()
         && type_policy.is_none()
         && image_optimization.is_none()
+        && !site.response_compression_enabled
     {
         return None;
     }
@@ -661,6 +662,7 @@ fn site_cache_settings_to_proto(
         type_max_file_size_mb: type_limits.unwrap_or_default(),
         type_policy,
         image_optimization,
+        response_compression_enabled: site.response_compression_enabled,
     })
 }
 
@@ -2524,6 +2526,54 @@ mod tests {
         // Rows that predate the column keep the agent's legacy default.
         assert_eq!(forwarded_headers_proto(""), 0);
         assert_eq!(forwarded_headers_proto("unknown"), 0);
+    }
+
+    /// The per-site compression switch must travel in the site cache
+    /// settings, including when it is the only non-default field: otherwise
+    /// the bundle would omit the settings and the edge would never see it.
+    #[test]
+    fn response_compression_reaches_the_site_cache_settings() {
+        let timestamp = Utc::now();
+        let mut site = crate::models::site::Model {
+            id: Uuid::nil(),
+            user_id: Uuid::nil(),
+            name: "site".to_string(),
+            domain: "example.com".to_string(),
+            alternate_domains: Vec::new(),
+            ingress_port: None,
+            ingress_protocol: None,
+            additional_ingresses: Vec::new(),
+            cache_enabled: None,
+            site_handler: None,
+            target_tags: Vec::new(),
+            status: "active".to_string(),
+            plan: "free".to_string(),
+            cache_quota_mb: 1024,
+            cache_max_file_size_mb: None,
+            cache_type_limits_mb: None,
+            cache_type_policy: None,
+            image_optimization: None,
+            response_compression_enabled: false,
+            trust_proxy_headers: false,
+            trusted_header: crate::models::trusted_header::DEFAULT.to_string(),
+            trust_last_hop: true,
+            failover_policy: "inherit".to_string(),
+            trusted_proxy_ranges: Vec::new(),
+            forwarded_headers: "append".to_string(),
+            trusted_proxy_group_ids: Vec::new(),
+            origin_verify_cert: None,
+            downstream_timeout_secs: 60,
+            response_replace: None,
+            created_at: timestamp,
+            updated_at: timestamp,
+        };
+        // Every cache field at its default: the bundle stays absent, so an
+        // older agent sees exactly what it saw before the field existed.
+        assert!(site_cache_settings_to_proto(&site).is_none());
+
+        site.response_compression_enabled = true;
+        let proto = site_cache_settings_to_proto(&site).expect("settings");
+        assert!(proto.response_compression_enabled);
     }
 
     #[test]

@@ -28,6 +28,7 @@ import type { Tunnel, TunnelPairing, TunnelSettings } from '@/api/types'
 import { useCanWrite, useNow } from '@/hooks'
 import { cn } from '@/lib/utils'
 import { formatDateTime, formatRelative } from '@/lib/format'
+import { tunnelState } from '@/lib/tunnelState'
 
 /** 30s — the tunnel list is a live status view, like the agent inventory. */
 const REFRESH_MS = 30_000
@@ -38,20 +39,6 @@ const STATUS_TONE: Record<string, 'success' | 'warning' | 'neutral' | 'danger'> 
   disabled: 'neutral',
 }
 
-/**
- * The state a row actually is in.
- *
- * `status` alone is not enough: a tunnel that was never paired is `pending`,
- * and one whose credential was revoked goes back to `pending` too — rendering
- * `status` verbatim as "Paired" would claim a connector that cannot connect.
- * `paired` is the field that answers "is there a credential at all".
- */
-function stateOf(tunnel: Tunnel): 'active' | 'pending' | 'disabled' {
-  if (tunnel.status === 'disabled') return 'disabled'
-  if (!tunnel.paired) return 'pending'
-  if (!tunnel.enabled) return 'disabled'
-  return 'active'
-}
 
 /**
  * Tunnel connectors, managed next to the edge agents.
@@ -180,8 +167,8 @@ export function TunnelsTab({
       accessor: (tunnel) => tunnel.status,
       cell: (tunnel) => (
         <div className="flex flex-wrap items-center gap-1.5">
-          <Badge tone={STATUS_TONE[stateOf(tunnel)] ?? 'neutral'}>
-            {t(`pages.tunnels.status_${stateOf(tunnel)}`, stateOf(tunnel))}
+          <Badge tone={STATUS_TONE[tunnelState(tunnel)] ?? 'neutral'}>
+            {t(`pages.tunnels.status_${tunnelState(tunnel)}`, tunnelState(tunnel))}
           </Badge>
           {tunnelsDisabled && tunnel.status !== 'disabled' && (
             <Badge tone="neutral">{t('pages.tunnels.disabledGlobally')}</Badge>
@@ -429,8 +416,8 @@ export function TunnelsTab({
         {liveDetail && (
           <div className="flex flex-col gap-4">
           <div className="flex flex-wrap items-center gap-2">
-              <Badge tone={STATUS_TONE[stateOf(liveDetail)] ?? 'neutral'}>
-                {t(`pages.tunnels.status_${stateOf(liveDetail)}`, stateOf(liveDetail))}
+              <Badge tone={STATUS_TONE[tunnelState(liveDetail)] ?? 'neutral'}>
+                {t(`pages.tunnels.status_${tunnelState(liveDetail)}`, tunnelState(liveDetail))}
               </Badge>
               <Badge tone={liveDetail.connector_online ? 'success' : 'neutral'}>
                 {liveDetail.connector_online

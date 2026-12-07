@@ -1255,6 +1255,36 @@ impl GeoRule {
 // Bot protection (user-agent classification)
 // ─────────────────────────────────────────────────────────────
 
+/// An IPv4-mapped prefix is the IPv4 network it stands for.
+///
+/// `::ffff:192.168.1.0/120` is `192.168.1.0/24`. The client address is
+/// canonicalised before it is compared (a dual-stack listener reports an IPv4
+/// client as `::ffff:a.b.c.d`), and an [`IpNet`] never contains an address of
+/// the other family, so a configured range written in the mapped form has to
+/// be stored as the IPv4 network or it matches nothing. A prefix shorter than
+/// 96 also holds addresses that are not mapped, and stays IPv6. An IPv4
+/// network is returned as it was written.
+///
+/// Keep this in sync with the other copies of `canonical_net` in the tree;
+/// the `< 96` guard is load-bearing (a shorter prefix also covers non-mapped
+/// addresses).
+fn canonical_net(net: IpNet) -> IpNet {
+    let IpNet::V6(v6) = net else {
+        return net;
+    };
+    if v6.prefix_len() < 96 {
+        return net;
+    }
+    let Some(addr) = v6.network().to_ipv4_mapped() else {
+        return net;
+    };
+    // 96..=128 minus 96 is 0..=32, which an IPv4 prefix accepts.
+    IpNet::V4(
+        ipnet::Ipv4Net::new(addr, v6.prefix_len() - 96)
+            .expect("mapped prefix is 0..=32"),
+    )
+}
+
 /// What bot protection does with a non-browser user agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BotAction {
@@ -1313,8 +1343,15 @@ impl BotPolicy {
                 .iter()
                 .filter_map(|range| {
                     let raw = range.trim();
+                    // A range written in the IPv4-mapped form is the IPv4
+                    // network it stands for; the peer is compared in
+                    // canonical form below.
                     raw.parse::<IpNet>()
-                        .or_else(|_| raw.parse::<IpAddr>().map(IpNet::from))
+                        .map(canonical_net)
+                        .or_else(|_| {
+                            raw.parse::<IpAddr>()
+                                .map(|ip| IpNet::from(ip.to_canonical()))
+                        })
                         .ok()
                 })
                 .collect(),
@@ -1351,7 +1388,12 @@ impl BotPolicy {
         user_agent: &str,
     ) -> BotDecision {
         if let Some(ip) = client_ip
-            && self.verified_ranges.iter().any(|range| range.contains(&ip))
+            // The ranges are stored canonical (`canonical_net`), so a mapped
+            // peer has to be collapsed to its IPv4 form before the check.
+            && self
+                .verified_ranges
+                .iter()
+                .any(|range| range.contains(&ip.to_canonical()))
         {
             return BotDecision::Pass;
         }
@@ -7290,6 +7332,27 @@ ml_threshold = 0.75
         assert!(v.matched_rules.contains(&"PINGWAF-1010".to_string()));
     }
 
+    /// The site-level posture reaches the plugin: a row with `mode=monitor`
+    /// selects the site engine and its mode, while a site without a posture
+    /// row falls back to the plugin-level base engine (whose generated config
+    /// states the documented monitor default, not the old fail-closed block).
+    #[test]
+    fn site_level_mode_reaches_the_engine() {
+        let mut cfg = cache_waf_config(false, Vec::new(), Vec::new());
+        cfg.mode = CacheWafMode::Monitor;
+        cfg.custom_rules =
+            vec![custom_rule("block-it", CacheWafMode::Block, "blocked")];
+        let rules = site_rules(Some(cfg));
+        let ctx = SiteContext::build(&rules);
+        assert_eq!(ctx.waf_mode, Some(CacheWafMode::Monitor));
+        assert!(matches!(ctx.choice(&rules), EngineChoice::Site(_)));
+
+        let no_posture = site_rules(None);
+        let base = SiteContext::build(&no_posture);
+        assert_eq!(base.waf_mode, None);
+        assert!(matches!(base.choice(&no_posture), EngineChoice::Base));
+    }
+
     fn custom_rule(id: &str, mode: CacheWafMode, needle: &str) -> WafRule {
         WafRule {
             id: id.into(),
@@ -10823,6 +10886,67 @@ inspect_body = true"###,
                 .await,
             BotDecision::Deny(_)
         ));
+    }
+
+    /// A trusted-crawler range written in the IPv4-mapped form is the IPv4
+    /// network it stands for, so a mapped prefix verifies the IPv4 client it
+    /// covers (and a mapped peer is matched as its IPv4 form). It used to be
+    /// stored as IPv6 and match nothing.
+    #[tokio::test]
+    async fn bot_ip_verification_mapped_range_matches_ipv4_client() {
+        let policy = BotPolicy::build(&CacheBotProtection {
+            enabled: true,
+            action: CacheWafAction::Block,
+            known_bots_whitelist: Vec::new(),
+            verified_bot_ranges: vec![
+                "::ffff:192.168.1.0/120".to_string(),
+                "::ffff:203.0.113.10".to_string(),
+                "::/0".to_string(),
+                "not-a-range".to_string(),
+            ],
+            dns_verification_enabled: false,
+        })
+        .unwrap();
+        // The malformed entry is still dropped; the mapped ones compile.
+        assert_eq!(policy.verified_ranges.len(), 3);
+
+        // Inside the mapped range, both spellings of the client address.
+        for ip in ["192.168.1.7", "::ffff:192.168.1.7"] {
+            assert!(
+                matches!(
+                    policy
+                        .evaluate(Some(ip.parse().unwrap()), "curl/8.4.0")
+                        .await,
+                    BotDecision::Pass
+                ),
+                "{ip}"
+            );
+        }
+        // A single mapped address is the IPv4 host it stands for.
+        assert!(matches!(
+            policy
+                .evaluate(Some("203.0.113.10".parse().unwrap()), "curl/8.4.0")
+                .await,
+            BotDecision::Pass
+        ));
+        // `::/0` stays IPv6-only: it covers an IPv6 client, not an IPv4 one.
+        assert!(matches!(
+            policy
+                .evaluate(Some("2001:db8::1".parse().unwrap()), "curl/8.4.0")
+                .await,
+            BotDecision::Pass
+        ));
+        for ip in ["192.168.2.1", "203.0.113.11", "8.8.8.8"] {
+            assert!(
+                matches!(
+                    policy
+                        .evaluate(Some(ip.parse().unwrap()), "curl/8.4.0")
+                        .await,
+                    BotDecision::Deny(_)
+                ),
+                "{ip}"
+            );
+        }
     }
 
     #[test]

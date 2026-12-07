@@ -74,6 +74,10 @@ entry is per-encoding.
 - `Accept-Encoding` is matched on token boundaries and honours `q=0`, using the
   same helper as [`accept_encoding`](accept_encoding.md), so `x-gzip` does not
   enable gzip and `gzip;q=0` is treated as "not acceptable".
+- Downstream mode leaves `no-transform` responses, `206`/`Content-Range`
+  responses and `text/event-stream` uncompressed, and adds
+  `Vary: Accept-Encoding` to plain responses so a shared cache does not reuse
+  an identity response for a client that accepts compression.
 - Compressing already-compressed formats (JPEG, PNG, MP4, `.gz`) wastes CPU.
   Upstream mode's content-type list handles this; in downstream mode rely on
   upstream `Content-Type` correctness.

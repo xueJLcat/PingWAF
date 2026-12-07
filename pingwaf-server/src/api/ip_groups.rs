@@ -14,6 +14,7 @@ use sea_orm::{
     QueryTrait, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::api::common::{
@@ -327,16 +328,37 @@ async fn list_for_site(
     Ok(Json(groups))
 }
 
-const MAX_IP_RANGES: usize = 10_000;
+/// Hard ceiling for an IP group's ranges.
+///
+/// The edit API and the subscription sync enforce the same value: a group the
+/// sync can store must also be saveable from the console. 250k entries are
+/// roughly 5 MiB of JSON, inside the API's 10 MiB request-body limit.
+pub const MAX_IP_RANGES: usize = 250_000;
+
+/// Rejects a subscription payload the edit API could not save back.
+fn enforce_range_limit(ranges: Vec<String>) -> Result<Vec<String>, String> {
+    if ranges.len() > MAX_IP_RANGES {
+        Err(format!(
+            "subscription returned {} IP ranges, more than the {MAX_IP_RANGES} limit",
+            ranges.len()
+        ))
+    } else {
+        Ok(ranges)
+    }
+}
 
 /// Validates IP/CIDR ranges (basic format check).
 fn validate_ip_ranges(ranges: &[String]) -> Result<Vec<String>, ApiError> {
     if ranges.len() > MAX_IP_RANGES {
-        return Err(ApiError::BadRequest(
-            "an IP group may contain at most 10000 IP ranges".to_string(),
-        ));
+        return Err(ApiError::BadRequest(format!(
+            "an IP group may contain at most {MAX_IP_RANGES} IP ranges"
+        )));
     }
     let mut out = Vec::with_capacity(ranges.len());
+    // Duplicate detection used `out.contains`, which is O(n²): the old 10k
+    // cap kept that at ~10^8 comparisons, while a 108k subscription group
+    // would have been ~10^10. A set keeps the larger, aligned cap cheap.
+    let mut seen: HashSet<&str> = HashSet::with_capacity(ranges.len());
     for range in ranges {
         let trimmed = range.trim();
         if trimmed.is_empty() {
@@ -353,7 +375,7 @@ fn validate_ip_ranges(ranges: &[String]) -> Result<Vec<String>, ApiError> {
                 "invalid IP address or CIDR: '{trimmed}'"
             )));
         }
-        if !out.contains(&trimmed.to_string()) {
+        if seen.insert(trimmed) {
             out.push(trimmed.to_string());
         }
     }
@@ -952,9 +974,9 @@ async fn append_range(
         return Ok(Json(row));
     }
     if row.ip_ranges.len() >= MAX_IP_RANGES {
-        return Err(ApiError::BadRequest(
-            "an IP group may contain at most 10000 IP ranges".to_string(),
-        ));
+        return Err(ApiError::BadRequest(format!(
+            "an IP group may contain at most {MAX_IP_RANGES} IP ranges"
+        )));
     }
     let mut ranges = std::mem::take(&mut row.ip_ranges);
     ranges.push(range);
@@ -1041,6 +1063,11 @@ async fn sync_subscription(
                 .await
         },
     };
+
+    // The edit API enforces the same ceiling, so a group the sync stores is
+    // always editable. An oversized source keeps the previous ranges and
+    // records the refusal instead of creating an uneditable group.
+    let fetched = fetched.and_then(enforce_range_limit);
 
     let mut active: ip_groups::ActiveModel = group.clone().into();
     match fetched {
@@ -1298,6 +1325,49 @@ mod tests {
         }
         // Valid entries still pass.
         assert!(validate_ip_ranges(&["10.0.0.0/32".to_string()]).is_ok());
+    }
+
+    /// Issue #135: a subscription group can hold 100k+ ranges, so the edit
+    /// API must accept more than the old 10k ceiling, and the duplicate check
+    /// must not be O(n²).
+    #[test]
+    fn large_ip_groups_are_accepted_and_deduplicated() {
+        let ranges: Vec<String> = (0..12_000)
+            .map(|i| {
+                format!("10.{}.{}.{}/32", i / 65536, (i / 256) % 256, i % 256)
+            })
+            .collect();
+        let mut input = ranges.clone();
+        input.push(ranges[0].clone());
+        input.push("  10.0.0.0/8  ".to_string());
+
+        let out = validate_ip_ranges(&input).expect("12k ranges are valid");
+        assert_eq!(12_001, out.len());
+        assert_eq!(ranges[0], out[0]);
+        assert_eq!(ranges[11_999], out[11_999]);
+        assert_eq!("10.0.0.0/8", out[12_000]);
+    }
+
+    /// The sync path and the edit path share one ceiling: a group the sync
+    /// stores must be editable from the console.
+    #[test]
+    fn the_range_ceiling_matches_the_subscription_path() {
+        assert!(enforce_range_limit(vec!["10.0.0.1/32".to_string()]).is_ok());
+        let err = enforce_range_limit(vec![
+            "10.0.0.1/32".to_string();
+            MAX_IP_RANGES + 1
+        ])
+        .unwrap_err();
+        assert!(err.contains(&MAX_IP_RANGES.to_string()), "{err}");
+        let ranges = vec!["10.0.0.1/32".to_string(); MAX_IP_RANGES + 1];
+        let err = validate_ip_ranges(&ranges).unwrap_err();
+        let ApiError::BadRequest(message) = &err else {
+            panic!("expected a bad request for an oversized group");
+        };
+        assert!(
+            message.contains(&MAX_IP_RANGES.to_string()),
+            "the error must name the ceiling: {message}"
+        );
     }
 
     #[test]

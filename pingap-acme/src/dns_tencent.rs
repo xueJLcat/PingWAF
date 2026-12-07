@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{AcmeDnsTask, Error, new_dns_http_client};
+use super::dns_zone::{DnsRecord, RecordName, ZoneProbe, fail, resolve_zone};
+use super::{AcmeDnsTask, Error, LOG_TARGET, new_dns_http_client};
 use async_trait::async_trait;
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
@@ -20,6 +21,7 @@ use reqwest::header::{CONTENT_TYPE, HOST};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
+use tracing::info;
 use url::Url;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -54,22 +56,56 @@ struct CreateRecordResponse {
 const SERVICE: &str = "dnspod";
 const API_VERSION: &str = "2021-03-23";
 
+/// The codes DNSPod answers when the domain is not one the account added.
+/// They are how a credential without `DescribeDomainList` permission still
+/// finds the hosted zone: try the longest candidate, and only on one of
+/// these move on.
+const ZONE_MISSING_CODES: [&str; 5] = [
+    // CreateRecord with a Domain the account has not added.
+    "InvalidParameterValue.DomainNotExists",
+    "InvalidParameter.DomainInvalid",
+    "InvalidParameter.DomainNotExist",
+    "InvalidParameter.DomainNotInAccount",
+    "ResourceNotFound.NoDataOfDomain",
+];
+
+fn zone_missing(code: &str) -> bool {
+    ZONE_MISSING_CODES.contains(&code) || code.contains("DomainNotExist")
+}
+
 fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hex::encode(hasher.finalize())
 }
 
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC key error");
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key)
+        .map_err(|e| new_error(format!("invalid HMAC key: {e}")))?;
     mac.update(msg);
-    mac.finalize().into_bytes().to_vec()
+    Ok(mac.finalize().into_bytes().to_vec())
 }
 
 fn new_error(err: impl ToString) -> Error {
     Error::Fail {
         category: "tencent".to_string(),
         message: err.to_string(),
+    }
+}
+
+/// A DNSPod request that failed: the business code when the API returned
+/// one, so a missing zone can be told apart from a permission failure.
+struct ApiError {
+    code: Option<String>,
+    message: String,
+}
+
+impl ApiError {
+    fn new(message: impl ToString) -> Self {
+        Self {
+            code: None,
+            message: message.to_string(),
+        }
     }
 }
 
@@ -81,7 +117,7 @@ async fn tencent_cloud_api_request(
     secret_key: &str,
     action: &str,
     payload_str: &str,
-) -> Result<String> {
+) -> std::result::Result<String, ApiError> {
     // One clock reading for both: taken separately, a request straddling
     // midnight signed with one day and stamped with the next.
     let now = Utc::now();
@@ -111,11 +147,16 @@ async fn tencent_cloud_api_request(
     );
 
     let secret_date =
-        hmac_sha256(format!("TC3{secret_key}").as_bytes(), date.as_bytes());
-    let secret_service = hmac_sha256(&secret_date, SERVICE.as_bytes());
-    let secret_signing = hmac_sha256(&secret_service, "tc3_request".as_bytes());
-    let signature =
-        hex::encode(hmac_sha256(&secret_signing, string_to_sign.as_bytes()));
+        hmac_sha256(format!("TC3{secret_key}").as_bytes(), date.as_bytes())
+            .map_err(|e| ApiError::new(e.to_string()))?;
+    let secret_service = hmac_sha256(&secret_date, SERVICE.as_bytes())
+        .map_err(|e| ApiError::new(e.to_string()))?;
+    let secret_signing = hmac_sha256(&secret_service, "tc3_request".as_bytes())
+        .map_err(|e| ApiError::new(e.to_string()))?;
+    let signature = hex::encode(
+        hmac_sha256(&secret_signing, string_to_sign.as_bytes())
+            .map_err(|e| ApiError::new(e.to_string()))?,
+    );
 
     // authorization header
     let authorization = format!(
@@ -133,48 +174,55 @@ async fn tencent_cloud_api_request(
         .body(payload_str.to_string())
         .send()
         .await
-        .map_err(new_error)?;
+        .map_err(|e| ApiError::new(e.without_url()))?;
 
     let status = response.status();
     if status.is_success() {
-        let body = response.text().await.map_err(new_error)?;
+        let body = response.text().await.map_err(ApiError::new)?;
         // check error
         let parsed_resp: TencentResponse<serde_json::Value> =
-            serde_json::from_str(&body).map_err(new_error)?;
+            serde_json::from_str(&body)
+                .map_err(|e| ApiError::new(format!("invalid response: {e}")))?;
         if let Some(error) = parsed_resp.response.error {
-            return Err(new_error(format!(
-                "Tencent API Error: {} - {}",
-                error.code, error.message
-            )));
+            return Err(ApiError {
+                message: format!(
+                    "Tencent API Error: {} - {}",
+                    error.code, error.message
+                ),
+                code: Some(error.code),
+            });
         }
         Ok(body)
     } else {
-        let body = response.text().await.map_err(new_error)?;
-        Err(new_error(format!("HTTP Error: {status} - {body}")))
+        let body = response.text().await.map_err(ApiError::new)?;
+        Err(ApiError::new(format!("HTTP Error: {status} - {body}")))
     }
 }
 
+/// Creates the TXT record in the first candidate zone DNSPod accepts.
+///
+/// A domain not added to the account is `NotHosted`, so the caller can try
+/// the next, shorter candidate. A domain-scoped CAM policy can refuse the
+/// longer candidate without saying whether it exists (`Unknown`); the parent
+/// is still tried, and the refusal is reported if nothing matches. Every
+/// other refusal is an error and is not retried under another zone.
 async fn add_tencent_dns_record(
     client: &reqwest::Client,
     host: &str,
     endpoint: &str,
     access_key_id: &str,
     access_key_secret: &str,
-    domain: &str,
-    value: &str,
-) -> Result<u64> {
-    let (rr, domain_name) =
-        domain.split_once(".").ok_or(new_error("invalid domain"))?;
-
+    record: &DnsRecord,
+) -> Result<ZoneProbe<u64>> {
     let payload = serde_json::json!({
-        "Domain": domain_name,
-        "SubDomain": rr,
-        "RecordType": "TXT",
+        "Domain": record.zone.clone(),
+        "SubDomain": record.rr.clone(),
+        "RecordType": record.record_type.clone(),
         "RecordLine": "默认",
-        "Value": value,
+        "Value": record.value.clone(),
         "TTL": 600
     });
-    let body = tencent_cloud_api_request(
+    match tencent_cloud_api_request(
         client,
         host,
         endpoint,
@@ -184,13 +232,42 @@ async fn add_tencent_dns_record(
         &payload.to_string(),
     )
     .await
-    .map_err(new_error)?;
-    let resp: TencentResponse<CreateRecordResponse> =
-        serde_json::from_str(&body).map_err(new_error)?;
-    if let Some(data) = resp.response.data {
-        return Ok(data.record_id);
+    {
+        Ok(body) => {
+            let resp: TencentResponse<CreateRecordResponse> =
+                serde_json::from_str(&body).map_err(|e| {
+                    fail(
+                        "tencent",
+                        "create_record",
+                        &record.zone,
+                        format!("invalid response: {e}"),
+                    )
+                })?;
+            match resp.response.data {
+                Some(data) => Ok(ZoneProbe::Found(data.record_id)),
+                None => Err(fail(
+                    "tencent",
+                    "create_record",
+                    &record.zone,
+                    "add dns fail, response is invalid",
+                )),
+            }
+        },
+        Err(e) if e.code.as_deref().is_some_and(zone_missing) => {
+            Ok(ZoneProbe::NotHosted)
+        },
+        Err(e)
+            if e.code.as_deref().is_some_and(|code| {
+                code.starts_with("OperationDenied")
+                    || code == "UnauthorizedOperation"
+            }) =>
+        {
+            Ok(ZoneProbe::Unknown(e.message))
+        },
+        Err(e) => {
+            Err(fail("tencent", "create_record", &record.zone, e.message))
+        },
     }
-    Err(new_error("add dns fail, response is invalid"))
 }
 
 async fn delete_tencent_dns_record(
@@ -199,13 +276,11 @@ async fn delete_tencent_dns_record(
     endpoint: &str,
     access_key_id: &str,
     access_key_secret: &str,
-    domain: &str,
+    zone: &str,
     record_id: u64,
 ) -> Result<()> {
-    let (_, domain_name) =
-        domain.split_once(".").ok_or(new_error("invalid domain"))?;
     let payload = serde_json::json!({
-        "Domain": domain_name,
+        "Domain": zone,
         "RecordId": record_id
     });
     tencent_cloud_api_request(
@@ -217,7 +292,8 @@ async fn delete_tencent_dns_record(
         "DeleteRecord",
         &payload.to_string(),
     )
-    .await?;
+    .await
+    .map_err(|e| fail("tencent", "delete_record", zone, e.message))?;
     Ok(())
 }
 
@@ -228,7 +304,7 @@ pub(crate) struct TencentDnsTask {
     endpoint: String,
     access_key_id: String,
     access_key_secret: String,
-    domain: Mutex<String>,
+    zone: Mutex<String>,
     record: Mutex<u64>,
 }
 
@@ -264,7 +340,7 @@ impl TencentDnsTask {
             endpoint,
             access_key_id,
             access_key_secret,
-            domain: Mutex::new(String::new()),
+            zone: Mutex::new(String::new()),
             record: Mutex::new(0),
         })
     }
@@ -273,24 +349,37 @@ impl TencentDnsTask {
 #[async_trait]
 impl AcmeDnsTask for TencentDnsTask {
     async fn add_txt_record(&self, domain: &str, value: &str) -> Result<()> {
-        let record_id = add_tencent_dns_record(
-            &self.client,
-            &self.host,
-            &self.endpoint,
-            &self.access_key_id,
-            &self.access_key_secret,
-            domain,
-            value,
-        )
-        .await?;
-        let mut acme_domain = self.domain.lock().await;
-        *acme_domain = domain.to_string();
-        let mut record = self.record.lock().await;
-        *record = record_id;
+        let name = RecordName::parse("tencent", domain)?;
+        let (record, record_id) =
+            resolve_zone("tencent", &name, value, |record| async move {
+                add_tencent_dns_record(
+                    &self.client,
+                    &self.host,
+                    &self.endpoint,
+                    &self.access_key_id,
+                    &self.access_key_secret,
+                    &record,
+                )
+                .await
+            })
+            .await?;
+        info!(
+            target: LOG_TARGET,
+            provider = "tencent",
+            fqdn = record.fqdn,
+            zone = record.zone,
+            rr = record.rr,
+            "dns txt record added"
+        );
+        let mut zone = self.zone.lock().await;
+        *zone = record.zone;
+        let mut record_guard = self.record.lock().await;
+        *record_guard = record_id;
         Ok(())
     }
+
     async fn done(&self) -> Result<()> {
-        let mut domain = self.domain.lock().await;
+        let mut zone = self.zone.lock().await;
         let mut record = self.record.lock().await;
         if *record == 0 {
             return Ok(());
@@ -301,12 +390,194 @@ impl AcmeDnsTask for TencentDnsTask {
             &self.endpoint,
             &self.access_key_id,
             &self.access_key_secret,
-            &domain,
+            &zone,
             *record,
         )
         .await?;
-        *domain = String::new();
+        zone.clear();
         *record = 0;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AcmeDnsTask, TencentDnsTask, hmac_sha256, sha256_hex};
+    use crate::test_server::{Request, Server};
+    use pretty_assertions::assert_eq;
+
+    fn task(url: &str) -> TencentDnsTask {
+        let mut task = TencentDnsTask::new(url).expect("task");
+        task.client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        task
+    }
+
+    fn refused(url: &str) -> String {
+        match TencentDnsTask::new(url) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("{url} was accepted"),
+        }
+    }
+
+    #[test]
+    fn test_tencent_dns_url() {
+        let bad = refused("not a url");
+        assert_eq!(true, bad.contains("category: tencent"), "{bad}");
+        for url in [
+            "https://dnspod.tencentcloudapi.com",
+            "https://dnspod.tencentcloudapi.com?access_key_id=id",
+            "https://dnspod.tencentcloudapi.com?access_key_secret=secret",
+        ] {
+            let err = refused(url);
+            assert_eq!(
+                true,
+                err.contains(
+                    "access_key_id and access_key_secret are required"
+                ),
+                "{url}: {err}"
+            );
+        }
+        let task = task(
+            "https://dnspod.tencentcloudapi.com/?access_key_id=id&access_key_secret=secret",
+        );
+        assert_eq!("dnspod.tencentcloudapi.com", task.host);
+        assert_eq!("https://dnspod.tencentcloudapi.com", task.endpoint);
+        assert_eq!("id", task.access_key_id);
+        assert_eq!("secret", task.access_key_secret);
+    }
+
+    /// The two helpers the TC3 signature is built from.
+    #[test]
+    fn test_tencent_dns_signing() {
+        assert_eq!(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            sha256_hex(b"")
+        );
+        assert_eq!(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            sha256_hex(b"abc")
+        );
+        // RFC 4231, test case 1.
+        let key = [0x0bu8; 20];
+        assert_eq!(
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+            hex::encode(hmac_sha256(&key, b"Hi There").expect("hmac"))
+        );
+    }
+
+    /// A delegated zone is used as the DNSPod domain and the subdomain keeps
+    /// the labels below it.
+    #[tokio::test]
+    async fn test_add_uses_a_delegated_zone() {
+        let server = Server::start(|request: &Request| {
+            let body = request.json();
+            match request.headers.iter().find(|(k, _)| k == "x-tc-action") {
+                Some((_, action)) if action == "CreateRecord" => {
+                    assert_eq!("mh.xxx.com", body["Domain"]);
+                    assert_eq!("_acme-challenge", body["SubDomain"]);
+                    assert_eq!("TXT", body["RecordType"]);
+                    assert_eq!("v1", body["Value"]);
+                    (
+                        200,
+                        r#"{"Response":{"RecordId":11,"RequestId":"r"}}"#
+                            .to_string(),
+                    )
+                },
+                Some((_, action)) if action == "DeleteRecord" => {
+                    assert_eq!("mh.xxx.com", body["Domain"]);
+                    assert_eq!(Some(11), body["RecordId"].as_u64());
+                    (200, r#"{"Response":{"RequestId":"r"}}"#.to_string())
+                },
+                other => panic!("unexpected action {other:?}"),
+            }
+        })
+        .await;
+        let url = server.url("access_key_id=id&access_key_secret=secret");
+        let task = task(&url);
+        task.add_txt_record("_acme-challenge.mh.xxx.com", "v1")
+            .await
+            .expect("add");
+        task.done().await.expect("done");
+        assert_eq!(2, server.take().len());
+    }
+
+    /// When the account only has the parent domain, the missing-domain code
+    /// makes the caller try the next candidate.
+    #[tokio::test]
+    async fn test_add_falls_back_to_the_parent_zone() {
+        let server = Server::start(|request: &Request| {
+            let body = request.json();
+            match body["Domain"].as_str().unwrap_or_default() {
+                "mh.xxx.com" => (
+                    200,
+                    r#"{"Response":{"Error":{"Code":"InvalidParameterValue.DomainNotExists","Message":"The domain is not in the account."},"RequestId":"r"}}"#
+                        .to_string(),
+                ),
+                "xxx.com" => {
+                    assert_eq!("_acme-challenge.mh", body["SubDomain"]);
+                    (
+                        200,
+                        r#"{"Response":{"RecordId":12,"RequestId":"r"}}"#
+                            .to_string(),
+                    )
+                },
+                other => panic!("unexpected domain {other}"),
+            }
+        })
+        .await;
+        let url = server.url("access_key_id=id&access_key_secret=secret");
+        let task = task(&url);
+        task.add_txt_record("_acme-challenge.mh.xxx.com", "v2")
+            .await
+            .expect("add");
+        let calls = server.take();
+        assert_eq!(2, calls.len());
+        assert_eq!("mh.xxx.com", calls[0].json()["Domain"]);
+        assert_eq!("xxx.com", calls[1].json()["Domain"]);
+        assert_eq!("_acme-challenge.mh", calls[1].json()["SubDomain"]);
+    }
+
+    /// An authentication failure is not a missing zone and is reported with
+    /// the provider, stage and zone.
+    #[tokio::test]
+    async fn test_add_reports_auth_failures() {
+        let server = Server::start(|_: &Request| {
+            (
+                200,
+                r#"{"Response":{"Error":{"Code":"AuthFailure.SignatureFailure","Message":"The signature is invalid."},"RequestId":"r"}}"#
+                    .to_string(),
+            )
+        })
+        .await;
+        let url = server.url("access_key_id=id&access_key_secret=secret");
+        let task = task(&url);
+        let error = task
+            .add_txt_record("_acme-challenge.mh.xxx.com", "v3")
+            .await
+            .expect_err("auth failure")
+            .to_string();
+        assert!(error.contains("provider=tencent"), "{error}");
+        assert!(error.contains("stage=create_record"), "{error}");
+        assert!(error.contains("zone=mh.xxx.com"), "{error}");
+        assert!(error.contains("AuthFailure.SignatureFailure"), "{error}");
+        assert_eq!(1, server.take().len());
+    }
+
+    /// A name that is only a zone is refused before any request.
+    #[tokio::test]
+    async fn test_tencent_dns_stops_before_a_request() {
+        let task = task(
+            "https://dnspod.tencentcloudapi.com?access_key_id=id&access_key_secret=secret",
+        );
+        task.done().await.expect("done with no record");
+        let error = task
+            .add_txt_record("example.com", "v")
+            .await
+            .expect_err("a name that is only a zone was accepted")
+            .to_string();
+        assert!(error.contains("invalid record name"), "{error}");
     }
 }

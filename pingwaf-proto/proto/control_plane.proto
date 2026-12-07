@@ -790,6 +790,8 @@ message SiteCacheSettings {
   optional CacheTypePolicy type_policy = 3;
   // Image optimization policy; absent when unconfigured.
   optional ImageOptimization image_optimization = 4;
+  // Enable downstream HTTP response compression for this site.
+  bool response_compression_enabled = 5;
 }
 
 // How one site behaves while the control plane is unreachable and the host

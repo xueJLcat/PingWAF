@@ -15,6 +15,7 @@ use crate::api::path_exceptions::{
 };
 use crate::api::rules::validate_rule;
 use crate::models::{action, mode};
+use crate::pki::{mtls::CertMeta, tls};
 
 /// Upper bound on a rule expression (bytes).
 ///
@@ -152,7 +153,7 @@ pub(crate) fn check_path_exception_fields(
     Ok((path, match_type, layers))
 }
 
-/// Validates one PEM bundle (a leaf/chain or a CA anchor).
+/// Validates one PEM bundle and returns metadata for its first certificate.
 ///
 /// Every certificate in the bundle is parsed, not just the leaf: an agent
 /// verifies against the whole anchor, so a broken second block fails every
@@ -160,7 +161,7 @@ pub(crate) fn check_path_exception_fields(
 pub(crate) fn validate_pem_bundle(
     cert_pem: &str,
     what: &str,
-) -> Result<(), ApiError> {
+) -> Result<CertMeta, ApiError> {
     if cert_pem.trim().is_empty() {
         return Err(ApiError::BadRequest(format!("{what} must not be empty")));
     }
@@ -175,14 +176,14 @@ pub(crate) fn validate_pem_bundle(
     // certificate, fine". An anchor the agent cannot fully load would then be
     // stored and fail every handshake.
     let blocks = pem_blocks(cert_pem)?;
-    if blocks.is_empty() {
+    let Some((leaf, rest)) = blocks.split_first() else {
         return Err(ApiError::BadRequest(format!(
             "{what} contains no certificate"
         )));
-    }
+    };
     // `parse_chain` is still run so the acceptance criterion is the reader the
     // edge actually uses, and its result must account for every block.
-    let chain = crate::pki::tls::parse_chain(cert_pem).map_err(|err| {
+    let chain = tls::parse_chain(cert_pem).map_err(|err| {
         ApiError::BadRequest(format!("{what} is not valid: {err}"))
     })?;
     if chain.len() != blocks.len() {
@@ -192,21 +193,16 @@ pub(crate) fn validate_pem_bundle(
             chain.len()
         )));
     }
-    describe_bundle(&blocks, what)?;
-    Ok(())
-}
-
-/// Runs [`crate::pki::tls::describe`] over every PEM block in a bundle.
-///
-/// The edge re-verifies client certificates against the whole anchor, so each
-/// block has to be a well-formed X.509 certificate on its own.
-fn describe_bundle(blocks: &[String], what: &str) -> Result<(), ApiError> {
-    for block in blocks {
-        crate::pki::tls::describe(block).map_err(|err| {
+    let describe = |block: &str| {
+        tls::describe(block).map_err(|err| {
             ApiError::BadRequest(format!("{what} is not valid: {err}"))
-        })?;
+        })
+    };
+    let (meta, _) = describe(leaf)?;
+    for block in rest {
+        describe(block)?;
     }
-    Ok(())
+    Ok(meta)
 }
 
 /// Splits a concatenated PEM bundle into its individual certificate blocks.
@@ -258,52 +254,39 @@ fn pem_blocks(cert_pem: &str) -> Result<Vec<String>, ApiError> {
 /// Validates that `cert_pem` is a usable certificate and, when a key is
 /// supplied, that the two belong together.
 ///
-/// `certify` gates the key check: an update that replaces only one half of the
-/// stored pair validates against the other half, so a mismatched pair can
-/// never be assembled one request at a time.
+/// An update that replaces only one half validates against the stored half.
 pub(crate) fn validate_pem_pair(
     cert_pem: &str,
     key_pem: Option<&str>,
-) -> Result<(), ApiError> {
-    validate_pem_bundle(cert_pem, "cert_pem")?;
+) -> Result<CertMeta, ApiError> {
+    let meta = validate_pem_bundle(cert_pem, "cert_pem")?;
     let Some(key_pem) = key_pem.filter(|pem| !pem.trim().is_empty()) else {
-        return Ok(());
+        return Ok(meta);
     };
     if key_pem.len() > MAX_PEM_LEN {
         return Err(ApiError::BadRequest(format!(
             "key_pem must be at most {MAX_PEM_LEN} bytes"
         )));
     }
-    crate::pki::tls::certified_key(cert_pem, key_pem).map_err(|err| {
+    tls::certified_key(cert_pem, key_pem).map_err(|err| {
         ApiError::BadRequest(format!(
             "cert_pem and key_pem cannot be used together: {err}"
         ))
     })?;
-    Ok(())
+    Ok(meta)
 }
 
-/// Validates an uploaded certificate/key pair, both halves required.
+/// Validates a PEM pair for an import that requires the private key.
 pub(crate) fn validate_certificate_and_key(
     cert_pem: &str,
     key_pem: &str,
 ) -> Result<(), ApiError> {
-    validate_pem_bundle(cert_pem, "cert_pem")?;
     if key_pem.trim().is_empty() {
         return Err(ApiError::BadRequest(
             "key_pem must not be empty".to_string(),
         ));
     }
-    if key_pem.len() > MAX_PEM_LEN {
-        return Err(ApiError::BadRequest(format!(
-            "key_pem must be at most {MAX_PEM_LEN} bytes"
-        )));
-    }
-    crate::pki::tls::certified_key(cert_pem, key_pem).map_err(|err| {
-        ApiError::BadRequest(format!(
-            "cert_pem and key_pem cannot be used together: {err}"
-        ))
-    })?;
-    Ok(())
+    validate_pem_pair(cert_pem, Some(key_pem)).map(|_| ())
 }
 
 #[cfg(test)]
@@ -458,16 +441,16 @@ mod tests {
         let first_key = first.key_pem.as_deref().unwrap();
         let second_key = second.key_pem.as_deref().unwrap();
 
-        validate_certificate_and_key(&first.cert_pem, first_key)
+        validate_pem_pair(&first.cert_pem, Some(first_key))
             .expect("a matching pair must validate");
         assert!(
-            validate_certificate_and_key(&first.cert_pem, second_key).is_err(),
+            validate_pem_pair(&first.cert_pem, Some(second_key)).is_err(),
             "a certificate and a key from another pair must be rejected"
         );
-        assert!(validate_certificate_and_key("not a pem", first_key).is_err());
+        assert!(validate_pem_pair("not a pem", Some(first_key)).is_err());
         assert!(validate_certificate_and_key(&first.cert_pem, "").is_err());
         // A private key is not a certificate.
-        assert!(validate_certificate_and_key(first_key, first_key).is_err());
+        assert!(validate_pem_pair(first_key, Some(first_key)).is_err());
     }
 
     #[test]
@@ -487,8 +470,10 @@ mod tests {
         let first = self_signed("one");
         let second = self_signed("two");
         let bundle = format!("{}\n{}", first.cert_pem, second.cert_pem);
-        validate_pem_bundle(&bundle, "mtls_client_ca")
+        let meta = validate_pem_bundle(&bundle, "mtls_client_ca")
             .expect("a two-certificate bundle must validate");
+        assert_eq!(meta, first.meta);
+        assert_ne!(meta.issuer_dn, second.meta.issuer_dn);
         // A valid leaf followed by a truncated block is the case rustls reads
         // as "one certificate, fine"; the block count catches it.
         let truncated = format!(

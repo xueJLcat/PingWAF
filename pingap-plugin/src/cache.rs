@@ -27,7 +27,8 @@ use pingap_cache::{HttpCache, new_cache_backend};
 use pingap_config::{PluginCategory, PluginConf};
 use pingap_core::{
     Ctx, HttpResponse, Plugin, PluginStep, RequestPluginResult,
-    ResponsePluginResult, ensure_client_ip, get_cache_key, get_host,
+    ResponsePluginResult, ensure_client_ip, ensure_verified_client_ip,
+    get_cache_key, get_host,
 };
 use pingap_util::IpRules;
 use pingora::cache::CacheOptionOverrides;
@@ -91,8 +92,14 @@ fn cache_directory(conf: &PluginConf) -> String {
 // Singleton instances using OnceCell for thread-safe lazy initialization
 // Predictor: Determines if a response should be cached based on patterns/rules
 static PREDICTOR: OnceLock<Predictor<32>> = OnceLock::new();
-// EvictionManager: Handles removing entries when cache is full using LRU strategy
-static EVICTION_MANAGER: OnceLock<Manager> = OnceLock::new();
+// EvictionManager: Handles removing entries when cache is full using LRU
+// strategy. `session.cache.enable` wants a `&'static` manager, so one is leaked
+// per distinct `max_size` and reused from then on. Keying by size (instead of
+// one process-wide instance) is what lets a hot reload that changes `max_size`
+// take effect; the number of leaked managers stays bounded by the number of
+// distinct sizes ever configured, not by the number of reloads.
+static EVICTION_MANAGERS: LazyLock<Mutex<HashMap<u64, &'static Manager>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 // CacheLock: Prevents multiple requests from generating the same cache entry
 // simultaneously. `session.cache.enable` wants a `&'static` lock, so one is
 // leaked per distinct duration and reused from then on — bounded by the number
@@ -465,18 +472,32 @@ pub struct Cache {
     cache_rules_sweep: HostCacheSweep,
 }
 
-/// Helper function to initialize or retrieve the eviction manager singleton.
-/// This manager handles the LRU (Least Recently Used) cache eviction strategy.
+/// Helper function to initialize or retrieve the eviction manager for a cache
+/// size. This manager handles the LRU (Least Recently Used) cache eviction
+/// strategy.
 ///
 /// # Returns
-/// Returns a static reference to the Manager instance that handles cache eviction.
+/// Returns a static reference to the Manager instance that handles cache
+/// eviction for exactly `cache_max_size` bytes.
 ///
 /// # Implementation Details
-/// - Uses the configured cache size from current config if available
-/// - Falls back to MAX_MEMORY_SIZE (100MB) if not configured
-/// - Ensures only one instance is created using OnceCell
+/// - Managers are keyed by `max_size`, so a hot reload that changes the size
+///   gets a manager sized for the new value instead of the one the first
+///   configuration created. The old manager stays alive (it is `&'static`)
+///   but is no longer handed out.
+/// - Each distinct size is created once and leaked, which is what the
+///   `&'static` requirement of `session.cache.enable` needs.
 fn get_eviction_manager(cache_max_size: u64) -> &'static Manager {
-    EVICTION_MANAGER.get_or_init(|| Manager::new(cache_max_size as usize))
+    let mut managers = EVICTION_MANAGERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(manager) = managers.get(&cache_max_size) {
+        return manager;
+    }
+    let manager: &'static Manager =
+        Box::leak(Box::new(Manager::new(cache_max_size as usize)));
+    managers.insert(cache_max_size, manager);
+    manager
 }
 
 /// Returns the cache lock for `lock`, creating it on first use.
@@ -1015,7 +1036,9 @@ impl Plugin for Cache {
 
         // Handle PURGE requests with IP-based access control
         if method == *METHOD_PURGE {
-            let ip = ensure_client_ip(session, ctx);
+            // Not the plain client ip: without trusted proxies that can be
+            // a forwarded header the request itself supplied.
+            let ip = ensure_verified_client_ip(session, ctx);
             let found = match self.purge_ip_rules.is_match(ip) {
                 Ok(matched) => matched,
                 Err(e) => {
@@ -1619,9 +1642,9 @@ max_ttl = "1m"
         let mut session = Session::new_h1(Box::new(mock_io));
         session.read_request().await.unwrap();
         let mut ctx = Ctx::default();
-        // The mock io has no peer address, so the ip check is satisfied
-        // explicitly instead of through `get_client_ip`.
-        ctx.conn.client_ip = Some("127.0.0.1".to_string());
+        // The mock io has no peer address; the proxy records it here when
+        // the request comes in.
+        ctx.conn.remote_addr = Some("127.0.0.1".to_string());
         let result = cache
             .handle_request(PluginStep::Request, &mut session, &mut ctx)
             .await
@@ -1712,6 +1735,49 @@ purge_ip_list = ["127.0.0.1"]
         // An exact purge responds 204 whether or not the entry existed.
         let resp = purge(&cache, "/vicanso/pingap").await;
         assert_eq!(StatusCode::NO_CONTENT, resp.status);
+    }
+
+    /// Regression: without trusted proxies the address of a `PURGE` is the
+    /// peer's. It used to be the client ip, which is then the first entry
+    /// of `X-Forwarded-For`: sending the header was enough to purge.
+    #[tokio::test]
+    async fn test_purge_ignores_forged_forwarded_for() {
+        let cache = Cache::try_from(
+            &toml::from_str::<PluginConf>(
+                r###"
+namespace = "purge-forged"
+purge_ip_list = ["127.0.0.1"]
+"###,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let status = async |remote_addr: &str, headers: &str| {
+            let input_header =
+                format!("PURGE /vicanso/pingap HTTP/1.1\r\n{headers}\r\n");
+            let mock_io = Builder::new().read(input_header.as_bytes()).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let mut ctx = Ctx::default();
+            ctx.conn.remote_addr = Some(remote_addr.to_string());
+            let result = cache
+                .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap();
+            let RequestPluginResult::Respond(resp) = result else {
+                panic!("purge must respond, got a pass-through");
+            };
+            resp.status
+        };
+        let forged = "X-Forwarded-For: 127.0.0.1\r\nX-Real-IP: 127.0.0.1\r\n";
+        assert_eq!(StatusCode::FORBIDDEN, status("9.9.9.9", forged).await);
+        assert_eq!(StatusCode::FORBIDDEN, status("9.9.9.9", "").await);
+        // From the allowed address, with or without the headers.
+        assert_eq!(StatusCode::NO_CONTENT, status("127.0.0.1", "").await);
+        assert_eq!(
+            StatusCode::NO_CONTENT,
+            status("127.0.0.1", "X-Forwarded-For: 9.9.9.9\r\n").await
+        );
     }
 
     #[tokio::test]
@@ -1903,7 +1969,7 @@ purge_ip_list = ["192.168.1.1"]
             .into_iter()
             .collect(),
             type_policy: None,
-            image_optimization: None,
+            ..Default::default()
         });
         let compiled = build_site_cache_rules(&site);
         assert_eq!(Some(8 * 1024 * 1024), compiled.max_file_size);
@@ -1945,7 +2011,7 @@ purge_ip_list = ["192.168.1.1"]
             max_file_size_mb: None,
             type_max_file_size_mb: HashMap::new(),
             type_policy: Some(policy),
-            image_optimization: None,
+            ..Default::default()
         });
         let compiled = build_site_cache_rules(&site);
 
@@ -2050,5 +2116,40 @@ purge_ip_list = ["192.168.1.1"]
             ],
             cookies
         );
+    }
+
+    /// Regression: the eviction manager used to be one process-wide
+    /// `OnceLock`, so the first `max_size` ever seen won for good and a hot
+    /// reload that resized the cache kept evicting against the old ceiling.
+    /// Managers are keyed by size now: a new size gets a new manager, the
+    /// same size reuses the one it already has.
+    #[test]
+    fn test_eviction_manager_keyed_by_max_size() {
+        // Sizes no other test configures, so the assertions cannot see a
+        // manager another test already admitted entries into.
+        let small = get_eviction_manager(1_234_567);
+        let large = get_eviction_manager(98_765_432);
+        assert!(
+            !std::ptr::eq(small, large),
+            "a new max_size must get a new eviction manager"
+        );
+        assert!(
+            std::ptr::eq(small, get_eviction_manager(1_234_567)),
+            "the same max_size must reuse its eviction manager"
+        );
+
+        // The capacities are independent: an entry that does not fit the
+        // small ceiling is evicted from it, and fits the large one.
+        let admit = |manager: &'static Manager, size: usize| {
+            manager.admit(
+                pingora::cache::eviction::CacheEntryKey::default(),
+                size,
+                std::time::SystemTime::now() + Duration::from_secs(60),
+            )
+        };
+        assert_eq!(1, admit(small, 2_000_000).len());
+        assert_eq!(0, small.total_size());
+        assert!(admit(large, 2_000_000).is_empty());
+        assert_eq!(2_000_000, large.total_size());
     }
 }

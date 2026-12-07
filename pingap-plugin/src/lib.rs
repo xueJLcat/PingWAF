@@ -266,6 +266,7 @@ mod ip_restriction;
 mod jwt;
 mod key_auth;
 mod limit;
+mod maintenance;
 mod mock;
 mod oidc;
 mod path_filter;
@@ -278,6 +279,7 @@ mod rewrite;
 mod sub_filter;
 mod traffic_splitting;
 mod ua_restriction;
+mod uri_block;
 mod visitor_auth;
 pub(crate) mod waf;
 
@@ -419,5 +421,29 @@ mod tests {
         assert_eq!(false, accepts_encoding("gzipx", "gzip"));
         // Explicit q=0 means "not acceptable".
         assert_eq!(false, accepts_encoding("br;q=0", "br"));
+    }
+
+    /// The plugins ported from upstream are reachable by the `category` a
+    /// configuration names: a `mod` without the `register_plugin!` (or the
+    /// other way round) compiles and then fails on the first reload.
+    #[test]
+    fn test_ported_plugins_are_registered() {
+        let factory = super::get_plugin_factory();
+        for (category, conf) in [
+            ("uri_block", "category = \"uri_block\"\npaths = ['x']"),
+            ("maintenance", "category = \"maintenance\""),
+        ] {
+            assert!(
+                factory.supported_plugins().iter().any(|c| c == category),
+                "{category} is not registered"
+            );
+            let conf = toml::from_str::<pingap_config::PluginConf>(conf)
+                .expect("test configuration parses");
+            assert_eq!(
+                true,
+                factory.create(&conf).is_ok(),
+                "{category} cannot be created"
+            );
+        }
     }
 }

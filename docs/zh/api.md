@@ -135,12 +135,10 @@
 
 ### POST /certificates
 
-**不带站点**上传证书（仅管理员）。请求体与手动上传相同——`domain` 与 PEM 对必填，
-省略 `site_id`：
+**不带站点**上传证书（仅管理员）。请求提交 PEM 证书和私钥。服务端从叶证书的 DNS SAN 提取域名，证书至少需要有一条 DNS SAN。
 
 ```json
 {
-  "domain": "example.com",
   "cert_pem": "-----BEGIN CERTIFICATE-----\n...",
   "key_pem": "-----BEGIN PRIVATE KEY-----\n..."
 }
@@ -149,9 +147,22 @@
 **响应（201）：** 保存后的未绑定证书——`site_id: null`、空 `warnings`
 数组（覆盖率是对站点主机名度量的，尚未绑定）。之后用
 [`POST /certificates/{cert_id}/bindings`](../api.md#post-certificatescert_idbindings)
-挂载站点。未绑定行也可以更新（错误的域名或轮换的 PEM 可以在投入使用前修正）；
-仅跳过 ACME 泛域名保护，因为没有站点主机名集合可比较。
+挂载站点。未绑定证书可以在投入使用前替换 PEM，域名会随证书更新。
 详见：[POST /certificates](../api.md#post-certificates)。
+
+### Hurricane Electric DNS-01
+
+签发或续期关联站点的证书时，将 `acme_challenge_type` 设为 `dns-01`，
+`acme_dns_provider` 设为 `he`，并提供下列 `acme_dns_config`。
+
+```json
+{"username":"user@example.com","password":"$ENV:HE_Password"}
+```
+
+请使用专用的 dns.he.net 账户。签发进程从自身环境读取 `HE_Password`。
+直接提交的登录密码会以明文存入数据库，可能出现在 API 响应和备份中，
+并随配置发送给签发 agent。启用双重验证（2FA）的账户无法使用此表单登录。
+该提供商依赖管理页面的 HTML 结构，仅提供尽力支持。
 
 ### POST /certificates/{cert_id}/bindings
 
@@ -363,7 +374,7 @@ ip.src not in ip.src.group("blocked_ranges-abcdef123456")
 
 ### POST /ip-groups
 
-创建组（最多 10000 条网段），需要 `admin`。`ip_ranges` 每项会去空格、去重，且必须是合法
+创建组（最多 250000 条网段），需要 `admin`。`ip_ranges` 每项会去空格、去重，且必须是合法
 IP 或 CIDR（如 `203.0.113.7`、`198.51.100.0/24`）；`10.0.0.0/33`、`2001:db8::/129` 等
 返回 `400` 并指明出错的值。`PUT /ip-groups/{group_id}` 使用同一套校验。
 
@@ -383,7 +394,7 @@ IP 或 CIDR（如 `203.0.113.7`、`198.51.100.0/24`）；`10.0.0.0/33`、`2001:d
 
 ### PUT /ip-groups/{group_id}
 
-更新组，字段均可选，需要 `admin`。重命名不会改变 `group_key`。
+更新组，字段均可选，需要 `admin`。重命名不会改变 `group_key`。省略 `ip_ranges` 时保留已存网段——控制台对订阅组正是这样处理的，其网段由同步调度器维护。
 
 ### DELETE /ip-groups/{group_id}
 
@@ -405,7 +416,8 @@ IP 或 CIDR（如 `203.0.113.7`、`198.51.100.0/24`）；`10.0.0.0/33`、`2001:d
 ### POST /ip-groups/{group_id}/sync
 
 立即从 `source_url` 同步，需要 `admin`。成功时拉取到的网段替换已存值；失败时保留旧值、把
-错误写入 `last_sync_error`，接口返回 `502`。
+错误写入 `last_sync_error`，接口返回 `502`。来源返回超过 250000 条网段时同样按失败处理，
+保证同步写入的组仍可编辑。
 
 ```json
 { "id": "uuid", "synced_at": "2024-01-01T12:00:00Z", "ip_count": 15 }
@@ -626,6 +638,39 @@ curl -k -H "Authorization: Bearer $TOKEN" \
 - 多值编码（如 `gzip, br`）仍按不支持透传，不做替换。
 
 详见：[Response body replacement (`response_replace`)](../api.md#response-body-replacement-response_replace)。
+
+## Sites：trusted_header（自定义信任头）
+
+站点 `PUT /sites/{site_id}` 的 `trusted_header` 指定解析客户端 IP 的请求头。
+`x-forwarded-for` 为默认值，`cf-connecting-ip` / `x-real-ip` / `true-client-ip`
+是控制台预设，**其他任意请求头名**同样接受（如 `cdn-src-ip`）。
+
+- 写入时去除首尾空白并转小写；必须是合法 HTTP 请求头名（RFC 7230 token 字符，
+  最长 64 字符）；空字符串表示**重置为默认值** `x-forwarded-for`。
+- 以下名称以 `400` 拒绝，因为它们无法承载客户端地址：
+  - 逐跳 / 分帧头：`connection`、`keep-alive`、`proxy-authenticate`、
+    `proxy-authorization`、`te`、`trailer`、`transfer-encoding`、`upgrade`、
+    `host`、`content-length`、`expect`；
+  - 凭证类头：`authorization`、`cookie`、`set-cookie`；
+  - 标准 `forwarded` 头：数据面**不解析**其 `for=` 语法，配了也解析不出地址——
+    请改用 `x-forwarded-for`。
+- 非 `x-forwarded-for` 的头按**单值**读取：同一请求出现两次该头时回退为 TCP 对端
+  地址；因此 `trust_last_hop` 只对 `x-forwarded-for` 生效（取最右一跳）。
+- 信任仍是**严格**的：只有直连对端落在 `trusted_proxy_ranges`（或
+  `trusted_proxy_group_ids` 引用组的范围）内才采信该头，范围为空表示不信任任何
+  转发头。范围应尽量收窄，过宽（如 `0.0.0.0/0`）会让范围内任意主机伪造客户端 IP。
+
+详见：[PUT /sites/{site_id}](../api.md#put-sitessite_id)。
+
+## Site cache settings（站点缓存设置）
+
+`GET /sites/{site_id}/cache/settings` 返回站点缓存设置，`PUT` 做局部更新（字段均可选）。其中：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `response_compression_enabled` | bool | 是否在边缘压缩该站点的响应；默认 `false`。与缓存规则无关，缓存命中时同样生效。`no-transform`、`206`/`Content-Range` 与 `text/event-stream` 不压缩。 |
+
+其余字段（`max_file_size_mb`、`type_limits`、`cache_type_policy`、`image_optimization`）与英文 API 参考一致。
 
 ## MCP server（MCP 服务）
 

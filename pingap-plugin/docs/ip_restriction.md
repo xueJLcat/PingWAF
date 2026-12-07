@@ -56,6 +56,10 @@ straight past an allow-list.
 trusted_proxies = ["10.0.0.0/8"]
 ```
 
+An IPv4 client of a dual-stack listener (`[::]:80`) has the address
+`::ffff:1.2.3.4`. It is matched, logged and counted as `1.2.3.4`, so IPv4
+entries in `ip_list` and in `trusted_proxies` apply to it.
+
 ## Responses
 
 | Situation | Status | Body |

@@ -67,14 +67,16 @@ fn get_value_from_env(value: &str) -> String {
 /// and with it, through the background service's `join_all`, every other
 /// background task — forever.
 fn new_dns_http_client() -> Result<reqwest::Client> {
+    dns_http_client_builder().build().map_err(|e| Error::Fail {
+        category: "build_http_client".to_string(),
+        message: e.to_string(),
+    })
+}
+
+fn dns_http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| Error::Fail {
-            category: "build_http_client".to_string(),
-            message: e.to_string(),
-        })
 }
 
 /// Acme DNS task
@@ -88,11 +90,15 @@ pub trait AcmeDnsTask: Sync + Send {
 
 mod dns_ali;
 mod dns_cf;
+mod dns_he;
 mod dns_huawei;
 mod dns_manual;
 mod dns_route53;
 mod dns_tencent;
+mod dns_zone;
 mod lets_encrypt;
+#[cfg(test)]
+mod test_server;
 
 pub use lets_encrypt::{handle_lets_encrypt, new_lets_encrypt_service};
 

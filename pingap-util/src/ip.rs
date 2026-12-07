@@ -14,9 +14,37 @@
 
 use super::Error;
 use ahash::AHashSet;
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use std::net::{AddrParseError, IpAddr};
 use std::str::FromStr;
+
+/// An IPv4-mapped prefix is the IPv4 network it stands for.
+///
+/// `::ffff:192.168.1.0/120` is `192.168.1.0/24`. A lookup is canonicalised to
+/// the IPv4 address it stands for (`IpAddr::to_canonical`), and a v4 range can
+/// never contain a v6 address, so the prefix has to be stored in that form or
+/// it matches nothing. A prefix shorter than 96 also holds addresses that are
+/// not mapped, and stays IPv6. An IPv4 network is returned as it was written.
+///
+/// Keep this in sync with the other copies of `canonical_net` in the tree;
+/// the `< 96` guard is load-bearing (a shorter prefix also covers non-mapped
+/// addresses).
+fn canonical_net(net: IpNet) -> IpNet {
+    let IpNet::V6(v6) = net else {
+        return net;
+    };
+    if v6.prefix_len() < 96 {
+        return net;
+    }
+    let Some(addr) = v6.network().to_ipv4_mapped() else {
+        return net;
+    };
+    // 96..=128 minus 96 is 0..=32, which an IPv4 prefix accepts.
+    IpNet::V4(
+        Ipv4Net::new(addr, v6.prefix_len() - 96)
+            .expect("mapped prefix is 0..=32"),
+    )
+}
 
 /// A merged, sorted inclusive range `[start, end]` of addresses within one family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +116,11 @@ impl IpRange {
 }
 
 /// IpRules stores pre-parsed IP addresses and networks for efficient access control.
+///
+/// An entry written in the IPv4-mapped form (`::ffff:192.168.1.0/120`,
+/// `::ffff:10.0.0.1`) is stored and matched as the IPv4 network / address it
+/// stands for, because a lookup is canonicalised the same way. A prefix
+/// shorter than 96 (`::/0`) stays IPv6 and matches no IPv4 address.
 #[derive(Clone, Debug)]
 pub struct IpRules {
     // Sorted, merged inclusive ranges, narrowed to u32 for IPv4 so that
@@ -133,6 +166,9 @@ impl IpRules {
             let item_str = item.as_ref().trim();
             // Try parsing as a CIDR network first.
             if let Ok(value) = IpNet::from_str(item_str) {
+                // The canonical form decides the family: a mapped prefix is
+                // stored in the IPv4 table its lookups use.
+                let value = canonical_net(value);
                 let range = IpRange::from_net(&value);
                 if matches!(value, IpNet::V4(_)) {
                     v4_ranges.push((range.start as u32, range.end as u32));
@@ -141,7 +177,9 @@ impl IpRules {
                 }
             // If not a network, try parsing as a single IP address.
             } else if let Ok(value) = IpAddr::from_str(item_str) {
-                ip_set.insert(value);
+                // Stored canonical so that `::ffff:10.0.0.1` and `10.0.0.1`
+                // are one entry, matched by either spelling.
+                ip_set.insert(value.to_canonical());
             } else {
                 invalid.push(item_str.to_string());
             }
@@ -180,7 +218,13 @@ impl IpRules {
     ///
     /// This allows callers to avoid re-parsing the IP address if they already
     /// have it in `IpAddr` form.
+    ///
+    /// An IPv4-mapped IPv6 address (`::ffff:1.2.3.4`, what an IPv4 client of a
+    /// dual-stack listener has) is matched as the IPv4 address it stands for:
+    /// as an IPv6 address it matched none of the IPv4 entries, so a deny list
+    /// let it through and an allow list kept it out.
     pub fn is_match_addr(&self, ip_addr: &IpAddr) -> bool {
+        let ip_addr = &ip_addr.to_canonical();
         // First, perform a fast O(1) lookup in the HashSet.
         if self.ip_set.contains(ip_addr) {
             return true;
@@ -270,8 +314,83 @@ mod tests {
         assert_eq!("Invalid ip or cidr: not-an-ip, 10.0.0/8", err.to_string());
     }
 
+    /// Regression: an IPv4 client seen through a dual-stack listener is
+    /// matched as the IPv4 address it stands for, whichever spelling an entry
+    /// (or the lookup) uses.
+    #[test]
+    fn test_ipv4_mapped_address() {
+        let rules =
+            IpRules::new(&["192.168.1.0/24", "10.0.0.1", "::ffff:172.16.0.1"]);
+        for ip in [
+            "::ffff:192.168.1.7",
+            "::ffff:10.0.0.1",
+            "172.16.0.1",
+            "::ffff:172.16.0.1",
+        ] {
+            assert_eq!(Ok(true), rules.is_match(ip), "{ip}");
+        }
+        for ip in ["::ffff:192.168.2.7", "::ffff:10.0.0.2", "::1"] {
+            assert_eq!(Ok(false), rules.is_match(ip), "{ip}");
+        }
+    }
+
+    /// A prefix written in the mapped form is the IPv4 network. One written
+    /// as IPv4, and `::/0`, are unchanged.
+    #[test]
+    fn test_ipv4_mapped_network() {
+        let rules = IpRules::try_new(&["::ffff:192.168.1.0/120"]).unwrap();
+        // Stored as the IPv4 network, not as an IPv6 one.
+        assert_eq!(vec![(0xc0a8_0100, 0xc0a8_01ff)], rules.v4_ranges);
+        assert!(rules.v6_ranges.is_empty());
+        for ip in [
+            "192.168.1.0",
+            "192.168.1.7",
+            "192.168.1.255",
+            "::ffff:192.168.1.7",
+        ] {
+            assert_eq!(Ok(true), rules.is_match(ip), "{ip}");
+        }
+        for ip in ["192.168.2.1", "::ffff:192.168.2.1", "2001:db8::1"] {
+            assert_eq!(Ok(false), rules.is_match(ip), "{ip}");
+        }
+
+        // Host bits in the mapped prefix still name that network.
+        let wide = IpRules::try_new(&["::ffff:192.168.1.5/120"]).unwrap();
+        assert_eq!(Ok(true), wide.is_match("192.168.1.9"));
+        assert_eq!(Ok(false), wide.is_match("192.168.2.5"));
+
+        // A single mapped host is a /128, which is a /32 once mapped.
+        let host = IpRules::try_new(&["::ffff:10.1.2.3/128"]).unwrap();
+        assert_eq!(Ok(true), host.is_match("10.1.2.3"));
+        assert_eq!(Ok(true), host.is_match("::ffff:10.1.2.3"));
+        assert_eq!(Ok(false), host.is_match("10.1.2.4"));
+
+        // Every mapped address, and no other IPv6 address.
+        let mapped = IpRules::try_new(&["::ffff:0:0/96"]).unwrap();
+        assert_eq!(Ok(true), mapped.is_match("8.8.8.8"));
+        assert_eq!(Ok(true), mapped.is_match("::ffff:8.8.8.8"));
+        assert_eq!(Ok(false), mapped.is_match("fe80::1"));
+
+        // A prefix written as IPv4 is unchanged.
+        let v4 = IpRules::try_new(&["192.168.1.0/24"]).unwrap();
+        assert_eq!(Ok(true), v4.is_match("192.168.1.7"));
+        assert_eq!(Ok(true), v4.is_match("::ffff:192.168.1.7"));
+        assert_eq!(Ok(false), v4.is_match("192.168.2.7"));
+
+        // A prefix shorter than 96 also covers addresses that are not mapped,
+        // so it stays IPv6: `::/0` is every IPv6 address and no IPv4 one.
+        let v6_all = IpRules::try_new(&["::/0"]).unwrap();
+        assert_eq!(Ok(true), v6_all.is_match("fe80::1"));
+        assert_eq!(Ok(false), v6_all.is_match("8.8.8.8"));
+        assert_eq!(Ok(false), v6_all.is_match("::ffff:8.8.8.8"));
+    }
+
     /// The naive linear-scan reference implementation used for
     /// differential testing against the binary-search implementation.
+    ///
+    /// It models the same canonicalisation `IpRules` applies: an
+    /// IPv4-mapped prefix is the IPv4 network, and a lookup is canonicalised
+    /// to the address it stands for.
     struct NaiveIpRules {
         nets: Vec<IpNet>,
         ips: Vec<IpAddr>,
@@ -279,6 +398,7 @@ mod tests {
 
     impl NaiveIpRules {
         fn is_match_addr(&self, ip_addr: &IpAddr) -> bool {
+            let ip_addr = &ip_addr.to_canonical();
             self.ips.iter().any(|ip| ip == ip_addr)
                 || self.nets.iter().any(|net| net.contains(ip_addr))
         }
@@ -345,7 +465,9 @@ mod tests {
                         )
                         .unwrap()
                     };
-                    nets.push(net);
+                    // The reference model applies the same canonicalisation
+                    // `parse` does; the entry keeps the written form.
+                    nets.push(canonical_net(net));
                     entries.push(net.to_string());
                 };
 
@@ -363,7 +485,7 @@ mod tests {
                     prefix,
                 )
                 .unwrap();
-                nets.push(net);
+                nets.push(canonical_net(net));
                 entries.push(net.to_string());
             }
             for _ in 0..60 {
@@ -387,7 +509,7 @@ mod tests {
                     32,
                 )
                 .unwrap();
-                nets.push(net);
+                nets.push(canonical_net(net));
                 entries.push(net.to_string());
             }
             // Duplicate entries must be idempotent.
@@ -397,7 +519,7 @@ mod tests {
                 } else {
                     IpAddr::from(std::net::Ipv6Addr::from(next_u64() as u128))
                 };
-                ips.push(ip);
+                ips.push(ip.to_canonical());
                 entries.push(ip.to_string());
             }
 

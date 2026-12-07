@@ -498,6 +498,8 @@ pub struct CacheSettingsResponse {
     /// Image optimization policy (`image_optim` plugin). `None` = never
     /// configured; a policy with `enabled = false` is a deliberate off.
     pub image_optimization: Option<ImageOptimization>,
+    /// Compress eligible HTTP responses at the edge.
+    pub response_compression_enabled: bool,
     /// The global single-file ceiling every site-level value is clamped
     /// against — shown so the UI can state the effective limit.
     pub global_max_file_size_mb: i32,
@@ -531,6 +533,8 @@ pub struct UpdateCacheSettingsRequest {
     /// it (the data plane stops optimizing).
     #[serde(default, deserialize_with = "deserialize_explicit_null")]
     pub image_optimization: Option<Option<ImageOptimization>>,
+    #[serde(default)]
+    pub response_compression_enabled: Option<bool>,
 }
 
 /// Per-site image optimization policy, applied by the data plane's
@@ -832,6 +836,7 @@ async fn settings_view(
         type_limits,
         cache_type_policy,
         image_optimization,
+        response_compression_enabled: model.response_compression_enabled,
         global_max_file_size_mb: global.max_file_size_mb,
         cache_enabled,
         rule_count: rules.len(),
@@ -921,7 +926,8 @@ async fn update_settings(
         || payload.max_file_size_mb.is_some()
         || payload.type_limits.is_some()
         || payload.cache_type_policy.is_some()
-        || payload.image_optimization.is_some();
+        || payload.image_optimization.is_some()
+        || payload.response_compression_enabled.is_some_and(|v| v != model.response_compression_enabled);
     if changed {
         let first_enable =
             enable == Some(true) && model.cache_enabled.is_none();
@@ -980,6 +986,9 @@ async fn update_settings(
         }
         if let Some(quota) = payload.quota_mb {
             active.cache_quota_mb = Set(quota);
+        }
+        if let Some(enabled) = payload.response_compression_enabled {
+            active.response_compression_enabled = Set(enabled);
         }
         if let Some(cap) = payload.max_file_size_mb {
             active.cache_max_file_size_mb = Set(cap);
@@ -1505,10 +1514,12 @@ mod tests {
         let mut old = crate::config_catalog::capture(&db, scope, true)
             .await
             .unwrap();
-        old["tables"]["sites"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("cache_enabled");
+        let legacy_site = old["tables"]["sites"][0].as_object_mut().unwrap();
+        legacy_site.remove("cache_enabled");
+        legacy_site.remove("response_compression_enabled");
+        let compressed = set(closed, json!({"response_compression_enabled":true})).await.unwrap();
+        assert!(compressed.response_compression_enabled);
+        assert!(!compressed.cache_enabled);
         let tx = db.begin().await.unwrap();
         let plan = crate::config_restore::prepare_restore(
             &tx,
@@ -1528,12 +1539,26 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(model.cache_enabled, None);
+        assert!(!model.response_compression_enabled);
         assert!(settings_view(&state, &model).await.unwrap().cache_enabled);
     }
 
     /// A legal cache-rule expression, matching the shape the built-in rules
     /// in `defaults.rs` use.
     const OK_EXPR: &str = r#"http.request.uri.path starts_with "/api/""#;
+
+    #[test]
+    fn response_compression_can_be_omitted_or_switched_off() {
+        for (json, expected) in [
+            ("{}", None),
+            (r#"{"response_compression_enabled":true}"#, Some(true)),
+            (r#"{"response_compression_enabled":false}"#, Some(false)),
+        ] {
+            let request: UpdateCacheSettingsRequest =
+                serde_json::from_str(json).unwrap();
+            assert_eq!(request.response_compression_enabled, expected);
+        }
+    }
 
     #[test]
     fn the_update_request_distinguishes_absent_from_null() {

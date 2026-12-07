@@ -1,4 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import {
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -27,9 +32,9 @@ import { useCanWrite, useSitesList } from '@/hooks'
 import { formatDateTime, formatRelative } from '@/lib/format'
 import type {
   CreateIpGroupRequest,
-  UpdateIpGroupRequest,
   IpGroupResponse,
   Site,
+  UpdateIpGroupRequest,
 } from '@/api/types'
 import { IP_GROUP_ACTIONS } from '@/api/types'
 
@@ -52,6 +57,14 @@ const SYNC_INTERVAL_OPTIONS = [
 ] as const
 
 const SYNC_INTERVAL_DEFAULT = '1440'
+
+/** One IP/CIDR per line; commas and semicolons are accepted too. */
+function splitIpRanges(text: string): string[] {
+  return text
+    .split(/[\n,;]/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+}
 
 export function IpGroupsPage() {
   const { t } = useTranslation()
@@ -431,7 +444,12 @@ interface GroupDialogProps {
   onSaved: () => void
 }
 
-function GroupDialog({ initial, sites, onClose, onSaved }: GroupDialogProps) {
+export function GroupDialog({
+  initial,
+  sites,
+  onClose,
+  onSaved,
+}: GroupDialogProps) {
   const { t } = useTranslation()
   const toast = useToast()
   const queryClient = useQueryClient()
@@ -450,7 +468,11 @@ function GroupDialog({ initial, sites, onClose, onSaved }: GroupDialogProps) {
     String(initial ? initial.sync_interval_minutes ?? 0 : SYNC_INTERVAL_DEFAULT),
   )
   const [enabled, setEnabled] = useState(initial?.enabled ?? true)
-  const [ipText, setIpText] = useState(initial?.ip_ranges.join('\n') ?? '')
+  const initialIpText = useMemo(
+    () => (initial?.ip_ranges ?? []).join('\n'),
+    [initial],
+  )
+  const [ipText, setIpText] = useState(initialIpText)
   const [siteDraft, setSiteDraft] = useState<Set<string> | null>(null)
 
   // Load associated sites for edit mode
@@ -465,27 +487,24 @@ function GroupDialog({ initial, sites, onClose, onSaved }: GroupDialogProps) {
 
   const saveMutation = useMutation({
     mutationFn: async () => {
-      const ipRanges = ipText
-        .split(/[\n,;]/)
-        .map((l) => l.trim())
-        .filter(Boolean)
-
-      const payload: CreateIpGroupRequest = {
+      const base = {
         name: name.trim(),
         description: description.trim() || null,
-        ip_ranges: ipRanges,
         action,
         is_global: isGlobal,
         enabled,
       }
-      if (!isBuiltin) {
-        payload.source_url = sourceUrl.trim() || null
-        // 0 = manual; the server maps it to a null interval.
-        payload.sync_interval_minutes = sourceUrl.trim()
-          ? Number(syncInterval)
-          : 0
-      }
+      const source = isBuiltin
+        ? {}
+        : {
+            source_url: sourceUrl.trim() || null,
+            // 0 = manual; the server maps it to a null interval.
+            sync_interval_minutes: sourceUrl.trim()
+              ? Number(syncInterval)
+              : 0,
+          }
 
+      const payload: Omit<CreateIpGroupRequest, 'ip_ranges'> = { ...base, ...source }
       if (!isGlobal && siteDraft && (
         siteDraft.size !== savedSites.size || [...siteDraft].some((id) => !savedSites.has(id))
       )) {
@@ -497,7 +516,7 @@ function GroupDialog({ initial, sites, onClose, onSaved }: GroupDialogProps) {
         if (name.trim() === initial.name) delete changes.name
         if (description.trim() === (initial.description ?? '')) delete changes.description
         else changes.description = description.trim()
-        if (JSON.stringify(ipRanges) === JSON.stringify(initial.ip_ranges)) delete changes.ip_ranges
+        if (ipText !== initialIpText) changes.ip_ranges = splitIpRanges(ipText)
         if (action === initial.action) delete changes.action
         if (isGlobal === initial.is_global) delete changes.is_global
         if (enabled === initial.enabled) delete changes.enabled
@@ -506,7 +525,7 @@ function GroupDialog({ initial, sites, onClose, onSaved }: GroupDialogProps) {
         if (changes.sync_interval_minutes === (initial.sync_interval_minutes ?? 0)) delete changes.sync_interval_minutes
         if (Object.keys(changes).length) await ipGroupsApi.update(initial.id, changes)
       } else {
-        await ipGroupsApi.create(payload)
+        await ipGroupsApi.create({ ...payload, ip_ranges: splitIpRanges(ipText) })
       }
     },
     onSuccess: () => {
@@ -518,27 +537,32 @@ function GroupDialog({ initial, sites, onClose, onSaved }: GroupDialogProps) {
       queryClient.invalidateQueries({ queryKey: ipGroupKeys.all })
       onSaved()
     },
-    onError: () =>
+    onError: (error) =>
       toast.error(
-        isEdit
-          ? t('pages.ipGroups.updateFailed')
-          : t('pages.ipGroups.createFailed'),
+        error.message ||
+          (isEdit
+            ? t('pages.ipGroups.updateFailed')
+            : t('pages.ipGroups.createFailed')),
       ),
   })
 
+  // A 100k-line group is validated after the textarea has painted: typing
+  // stays responsive, and the count catches up a frame later.
+  const deferredIpText = useDeferredValue(ipText)
   const ipValidation = useMemo(() => {
-    const lines = ipText
-      .split(/[\n,;]/)
-      .map((l) => l.trim())
-      .filter(Boolean)
-    const invalid = lines.filter((l) => validateIpCidr(l) !== null)
+    const lines = splitIpRanges(deferredIpText)
+    let invalid = 0
+    for (const line of lines) {
+      if (validateIpCidr(line) !== null) invalid += 1
+    }
     return { total: lines.length, invalid }
-  }, [ipText])
+  }, [deferredIpText])
 
   const canSave =
+    ipText === deferredIpText &&
     name.trim().length > 0 &&
     (ipValidation.total > 0 || sourceUrl.trim().length > 0) &&
-    ipValidation.invalid.length === 0
+    ipValidation.invalid === 0
 
   const toggleSite = (id: string) =>
     setSiteDraft((prev) => {
@@ -599,10 +623,10 @@ function GroupDialog({ initial, sites, onClose, onSaved }: GroupDialogProps) {
             <span className="text-fg-subtle">
               {t('pages.ipGroups.ipCount', { count: ipValidation.total })}
             </span>
-            {ipValidation.invalid.length > 0 && (
+            {ipValidation.invalid > 0 && (
               <span className="text-danger">
                 {t('pages.ipGroups.ipInvalid', {
-                  count: ipValidation.invalid.length,
+                  count: ipValidation.invalid,
                 })}
               </span>
             )}

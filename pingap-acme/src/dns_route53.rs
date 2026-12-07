@@ -10,6 +10,7 @@ use aws_sdk_route53::{
 };
 use tokio::sync::Mutex;
 
+use crate::dns_zone::{RecordName, in_zone, select_zone};
 use crate::{AcmeDnsTask, Error, Result};
 
 pub(crate) struct Route53DnsTask {
@@ -44,42 +45,6 @@ fn describe(error: impl std::fmt::Display) -> String {
 
 fn dns_name(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn in_zone(name: &str, zone: &str) -> bool {
-    name == zone
-        || name
-            .strip_suffix(zone)
-            .is_some_and(|prefix| prefix.ends_with('.'))
-}
-
-fn select_zone<'a>(
-    name: &str,
-    zones: &'a [(String, String)],
-) -> Result<&'a str> {
-    let mut matching: Vec<_> = zones
-        .iter()
-        .filter(|(zone, _)| in_zone(name, zone))
-        .collect();
-    matching.sort_unstable_by_key(|(zone, _)| std::cmp::Reverse(zone.len()));
-    let Some(best) = matching.first() else {
-        return Err(failure("no matching public hosted zone"));
-    };
-    // Duplicate hosted zones can exist for the same name (split tests or an
-    // abandoned re-create). Count every match for the selected name instead of
-    // trusting the first pair, so an ambiguous account always fails closed.
-    let best_name = best.0.as_str();
-    if matching
-        .iter()
-        .filter(|(zone, _)| zone.as_str() == best_name)
-        .count()
-        > 1
-    {
-        return Err(failure(
-            "multiple public hosted zones match; configure hosted_zone_id",
-        ));
-    }
-    Ok(&best.1)
 }
 
 async fn build_client() -> Client {
@@ -124,7 +89,7 @@ impl Route53DnsTask {
         })
     }
 
-    async fn resolve_zone(&self, name: &str) -> Result<String> {
+    async fn resolve_zone(&self, name: &str) -> Result<(String, String)> {
         let id = if let Some(id) = &self.zone_id {
             id.clone()
         } else {
@@ -155,7 +120,7 @@ impl Route53DnsTask {
                         }),
                 );
             }
-            select_zone(name, &zones)?.to_owned()
+            select_zone("route53", name, &zones)?.1.to_owned()
         };
         let result =
             self.client.get_hosted_zone().id(&id).send().await.map_err(
@@ -254,7 +219,7 @@ impl Route53DnsTask {
                 ));
             }
         }
-        Ok(id)
+        Ok((id, zone_name))
     }
 
     async fn change(
@@ -393,16 +358,21 @@ impl AcmeDnsTask for Route53DnsTask {
         if owned.is_some() {
             return Err(failure("Route 53 task already owns a TXT value"));
         }
-        let name = dns_name(domain);
-        let zone = tokio::time::timeout(
+        let name = RecordName::parse("route53", domain)?;
+        let fqdn = name.fqdn().to_string();
+        let (zone_id, zone_name) = tokio::time::timeout(
             Duration::from_secs(60),
-            self.resolve_zone(&name),
+            self.resolve_zone(&fqdn),
         )
         .await
         .map_err(|_| failure("hosted zone resolution timed out"))??;
-        let value = format!("\"{value}\"");
-        if self.change(&zone, &name, &value, true).await? {
-            *owned = Some((zone, name, value));
+        // Build the record through the shared resolver too, so Route 53
+        // validates the same name and computes the same relative name as
+        // every other provider.
+        let record = name.record("route53", &zone_name, value)?;
+        let value = format!("\"{}\"", record.value);
+        if self.change(&zone_id, &record.fqdn, &value, true).await? {
+            *owned = Some((zone_id, record.fqdn, value));
         }
         Ok(())
     }
@@ -475,20 +445,28 @@ mod tests {
 
     #[test]
     fn selects_closest_zone_on_label_boundary() {
-        let zones = [
+        let zones: [(String, String); 3] = [
             ("example.com".into(), "parent".into()),
             ("child.example.com".into(), "child".into()),
             ("ample.com".into(), "wrong".into()),
         ];
         assert_eq!(
             "child",
-            select_zone("_acme-challenge.child.example.com", &zones).unwrap()
-        );
-        assert!(
-            select_zone("_acme-challenge.badexample.com", &zones[..2]).is_err()
+            select_zone("route53", "_acme-challenge.child.example.com", &zones)
+                .unwrap()
+                .1
         );
         assert!(
             select_zone(
+                "route53",
+                "_acme-challenge.badexample.com",
+                &zones[..2]
+            )
+            .is_err()
+        );
+        assert!(
+            select_zone(
+                "route53",
                 "child.example.com",
                 &[zones[1].clone(), zones[1].clone()]
             )

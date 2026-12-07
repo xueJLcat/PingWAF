@@ -74,11 +74,20 @@ impl Expression {
                         })?;
                         let mut nets = Vec::with_capacity(ranges.len());
                         for range in ranges {
-                            let net = IpNet::from_str(range).or_else(|_| {
-                                IpAddr::from_str(range).map(IpNet::from)
-                            }).map_err(|_| {
-                                anyhow!("IP group {:?} contains invalid range {:?}", key, range)
-                            })?;
+                            // Same normalisation as `parse_cidr`: a range
+                            // written in the IPv4-mapped form is the IPv4
+                            // network it stands for, which is what the
+                            // canonicalised client address is compared to.
+                            let net = IpNet::from_str(range)
+                                .map(canonical_net)
+                                .or_else(|_| {
+                                    IpAddr::from_str(range).map(|ip| {
+                                        IpNet::from(ip.to_canonical())
+                                    })
+                                })
+                                .map_err(|_| {
+                                    anyhow!("IP group {:?} contains invalid range {:?}", key, range)
+                                })?;
                             nets.push(net);
                         }
                         *value = Value::CidrSet(nets);
@@ -760,12 +769,42 @@ fn finish_scalar(kind: &FieldKind, op: Operator, v: Value) -> Result<Value> {
 
 fn parse_cidr(s: &str) -> Result<IpNet> {
     if let Ok(net) = IpNet::from_str(s) {
-        return Ok(net);
+        return Ok(canonical_net(net));
     }
     if let Ok(addr) = IpAddr::from_str(s) {
-        return Ok(IpNet::from(addr));
+        return Ok(IpNet::from(addr.to_canonical()));
     }
     bail!("invalid IP or CIDR: {:?}", s)
+}
+
+/// An IPv4-mapped prefix is the IPv4 network it stands for.
+///
+/// `::ffff:192.168.1.0/120` is `192.168.1.0/24`. The client address this
+/// matcher compares (`ip.src`) is canonicalised the same way — see
+/// [`IpAddr::to_canonical`] in [`apply_operator`] — and an [`IpNet`] never
+/// contains an address of the other family, so a configured prefix written in
+/// the mapped form has to be stored as the IPv4 network or it matches
+/// nothing. A prefix shorter than 96 also holds addresses that are not
+/// mapped, and stays IPv6. An IPv4 network is returned as it was written.
+///
+/// Keep this in sync with the other copies of `canonical_net` in the tree;
+/// the `< 96` guard is load-bearing (a shorter prefix also covers non-mapped
+/// addresses).
+fn canonical_net(net: IpNet) -> IpNet {
+    let IpNet::V6(v6) = net else {
+        return net;
+    };
+    if v6.prefix_len() < 96 {
+        return net;
+    }
+    let Some(addr) = v6.network().to_ipv4_mapped() else {
+        return net;
+    };
+    // 96..=128 minus 96 is 0..=32, which an IPv4 prefix accepts.
+    IpNet::V4(
+        ipnet::Ipv4Net::new(addr, v6.prefix_len() - 96)
+            .expect("mapped prefix is 0..=32"),
+    )
 }
 
 /// Compiling an expression also builds its regex automata. Control-plane
@@ -995,19 +1034,26 @@ fn apply_operator(fv: &FieldValue<'_>, op: Operator, value: &Value) -> bool {
 
     // IP fields against CidrSet or single IP literal.
     if let FieldValue::Ip(Some(ip)) = fv {
-        let ip = *ip;
+        // A dual-stack listener reports an IPv4 client as `::ffff:a.b.c.d`;
+        // every configured range and literal is compared in canonical form,
+        // so the lookup is collapsed once here. `CidrSet` values are built by
+        // `parse_cidr` / `resolve_ip_groups`, which already canonicalise.
+        let ip = ip.to_canonical();
         let positive = match value {
             Value::CidrSet(nets) => nets.iter().any(|n| n.contains(&ip)),
             Value::Str(s) => match IpAddr::from_str(s) {
-                Ok(a) => a == ip,
-                Err(_) => {
-                    IpNet::from_str(s).map(|n| n.contains(&ip)).unwrap_or(false)
-                },
+                Ok(a) => a.to_canonical() == ip,
+                Err(_) => IpNet::from_str(s)
+                    .map(|n| canonical_net(n).contains(&ip))
+                    .unwrap_or(false),
             },
             Value::Set(items) => items.iter().any(|i| {
                 IpAddr::from_str(i)
-                    .map(|a| a == ip)
-                    .or_else(|_| IpNet::from_str(i).map(|n| n.contains(&ip)))
+                    .map(|a| a.to_canonical() == ip)
+                    .or_else(|_| {
+                        IpNet::from_str(i)
+                            .map(|n| canonical_net(n).contains(&ip))
+                    })
                     .unwrap_or(false)
             }),
             _ => false,
@@ -1203,6 +1249,90 @@ mod tests {
     #[test]
     fn parses_cidr_set() {
         assert_eval("ip.src in {192.168.0.0/16 10.0.0.0/8}", true);
+    }
+
+    /// Evaluates `input` with `ip` as the request's client address.
+    fn eval_with_ip(input: &str, ip: &str) -> bool {
+        let e = parse_expression(input).unwrap();
+        let c = TestCtx::new();
+        let mut ctx = c.ctx();
+        ctx.client_ip = ip;
+        ctx.parsed_ip = ip.parse().ok();
+        evaluate(&e, &ctx)
+    }
+
+    /// A CIDR or address written in the IPv4-mapped form is the IPv4 network /
+    /// host it stands for, and a mapped client address is matched as its IPv4
+    /// form — the same normalisation `IpRules` applies. Before this, a mapped
+    /// range was stored as IPv6 and matched no client at all.
+    #[test]
+    fn ip_src_matches_ipv4_mapped_ranges_and_addresses() {
+        // A configured prefix in the mapped form.
+        let expr = r#"ip.src in {"::ffff:192.168.1.0/120"}"#;
+        for ip in ["192.168.1.7", "::ffff:192.168.1.7"] {
+            assert!(eval_with_ip(expr, ip), "{ip}");
+        }
+        for ip in ["192.168.2.1", "::ffff:192.168.2.1", "2001:db8::1"] {
+            assert!(!eval_with_ip(expr, ip), "{ip}");
+        }
+
+        // A single mapped address is the IPv4 host it stands for.
+        let expr = r#"ip.src eq "::ffff:203.0.113.10""#;
+        for ip in ["203.0.113.10", "::ffff:203.0.113.10"] {
+            assert!(eval_with_ip(expr, ip), "{ip}");
+        }
+        assert!(!eval_with_ip(expr, "203.0.113.11"));
+
+        // A range written as IPv4 is unchanged.
+        let expr = r#"ip.src in {192.168.1.0/24}"#;
+        for ip in ["192.168.1.7", "::ffff:192.168.1.7"] {
+            assert!(eval_with_ip(expr, ip), "{ip}");
+        }
+        assert!(!eval_with_ip(expr, "192.168.2.7"));
+
+        // A prefix shorter than 96 also covers addresses that are not mapped,
+        // so it stays IPv6-only.
+        let expr = r#"ip.src in {"::/0"}"#;
+        assert!(eval_with_ip(expr, "2001:db8::1"));
+        assert!(!eval_with_ip(expr, "8.8.8.8"));
+        assert!(!eval_with_ip(expr, "::ffff:8.8.8.8"));
+    }
+
+    /// The same normalisation applies to a named IP group, which is how the
+    /// control plane delivers its ranges.
+    #[test]
+    fn resolved_ip_group_matches_ipv4_mapped_range() {
+        let mut expression =
+            parse_expression(r#"ip.src in ip.src.group("verified")"#).unwrap();
+        let groups = HashMap::from([(
+            "verified".to_string(),
+            vec![
+                "::ffff:192.168.1.0/120".to_string(),
+                "::ffff:203.0.113.10".to_string(),
+            ],
+        )]);
+        expression.resolve_ip_groups(&groups).unwrap();
+        assert!(matches!(
+            expression,
+            Expression::Field {
+                value: Value::CidrSet(ref ranges),
+                ..
+            } if ranges.len() == 2
+        ));
+
+        let c = TestCtx::new();
+        let eval = |ip: &str| {
+            let mut ctx = c.ctx();
+            ctx.client_ip = ip;
+            ctx.parsed_ip = ip.parse().ok();
+            evaluate(&expression, &ctx)
+        };
+        for ip in ["192.168.1.7", "::ffff:192.168.1.7", "203.0.113.10"] {
+            assert!(eval(ip), "{ip}");
+        }
+        for ip in ["192.168.2.1", "203.0.113.11", "2001:db8::1"] {
+            assert!(!eval(ip), "{ip}");
+        }
     }
 
     #[test]

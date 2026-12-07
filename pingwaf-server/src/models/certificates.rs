@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod site_certificates {
     use super::*;
+    use crate::pki::mtls::CertMeta;
+    use sea_orm::Set;
 
     #[derive(
         Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize,
@@ -48,4 +50,29 @@ pub mod site_certificates {
     pub enum Relation {}
 
     impl ActiveModelBehavior for ActiveModel {}
+
+    impl ActiveModel {
+        pub(crate) fn clear_acme_settings(&mut self) {
+            self.auto_renew = Set(false);
+            self.acme_email = Set(None);
+            self.acme_challenge_type =
+                Set(crate::models::acme_challenge::HTTP_01.to_string());
+            self.acme_dns_provider = Set(None);
+            self.acme_dns_config = Set(None);
+            self.acme_issuer_agent_id = Set(None);
+        }
+
+        pub(crate) fn set_pem_metadata(&mut self, meta: CertMeta) {
+            // site_certificates.issuer is varchar(200).
+            self.issuer = Set(Some(meta.issuer_dn.chars().take(200).collect()));
+            self.not_before = Set(DateTimeUtc::from_timestamp(
+                meta.not_before.unix_timestamp(),
+                0,
+            ));
+            self.expires_at = Set(DateTimeUtc::from_timestamp(
+                meta.not_after.unix_timestamp(),
+                0,
+            ));
+        }
+    }
 }

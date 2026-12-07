@@ -371,6 +371,9 @@ async fn merge_row<C: ConnectionTrait>(
         }
         // An older backup carries the effective policy in its rules and category
         // settings. Do not inherit a subsequently saved live override.
+        if columns.contains_key("response_compression_enabled") && row.get("response_compression_enabled").is_none() {
+            object.insert("response_compression_enabled".into(), Value::Bool(false));
+        }
         if columns.contains_key("cache_enabled") && row.get("cache_enabled").is_none() {
             object.insert("cache_enabled".into(), Value::Null);
             if row.get("cache_type_policy").is_none() {

@@ -2280,6 +2280,7 @@ pub(super) async fn create_in_transaction(
         cache_type_limits_mb: Set(None),
         cache_type_policy: Set(None),
         image_optimization: Set(None),
+        response_compression_enabled: Set(false),
         trust_proxy_headers: Set(false),
         trusted_header: Set(crate::models::trusted_header::DEFAULT.to_string()),
         trust_last_hop: Set(true),
@@ -3325,17 +3326,12 @@ pub(super) async fn update_in_transaction(
         active.trust_proxy_headers = Set(value);
     }
     if let Some(header) = payload.trusted_header {
-        let header = header.trim().to_ascii_lowercase();
-        if !header.is_empty() && !trusted_header::is_valid(&header) {
-            return Err(ApiError::BadRequest(format!(
-                "unknown trusted header '{header}'"
-            )));
-        }
-        active.trusted_header = Set(if header.is_empty() {
-            trusted_header::DEFAULT.to_string()
-        } else {
-            header
-        });
+        // Trim/lower-case, validate the name and reset an empty value to the
+        // default. The error message is operator-facing, so it says which
+        // name was refused and why.
+        active.trusted_header =
+            Set(trusted_header::normalize(&header)
+                .map_err(ApiError::BadRequest)?);
     }
     if let Some(value) = payload.trust_last_hop {
         active.trust_last_hop = Set(value);
@@ -7416,6 +7412,7 @@ mod tests {
             cache_type_limits_mb: None,
             cache_type_policy: None,
             image_optimization: None,
+            response_compression_enabled: false,
             trust_proxy_headers: true,
             trusted_header: "x-real-ip".to_string(),
             trust_last_hop: false,

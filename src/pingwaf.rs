@@ -1231,6 +1231,15 @@ fn convert_proxy_config_with_handler(
     // plane exposes no site-level downstream timeout yet (the generated
     // listeners use pingap defaults). Exposing one later only has to feed
     // waf_body_stage_timeout_secs below.
+    // The plugin-level base engine answers for a site whose per-site WAF
+    // config is absent; the documented fallback for that case is monitor, and
+    // leaving the mode unset made `parse_mode("")` fail closed (block). The
+    // control plane's aggregate rule-mode derivation can still pick block for
+    // a site with block rules, and an explicit block still blocks.
+    waf_conf.insert(
+        "mode".to_string(),
+        toml::Value::String("monitor".to_string()),
+    );
     waf_conf.insert(
         "body_stage_timeout_secs".to_string(),
         toml::Value::Integer(waf_body_stage_timeout_secs(None)),
@@ -1544,6 +1553,16 @@ fn convert_proxy_config_with_handler(
             site.response_replace.as_ref(),
             &mut plugins,
         ));
+
+        // Downstream compression negotiates the content encoding after
+        // cache lookup, including for responses served from the cache.
+        if site
+            .cache_settings
+            .as_ref()
+            .is_some_and(|settings| settings.response_compression_enabled)
+        {
+            site_plugins.push("pingap:compression".to_string());
+        }
 
         if let Some(handler) = handler {
             let name = format!("{site_id}_handler");
@@ -1865,6 +1884,17 @@ fn convert_proxy_config_with_handler(
         },
     );
 
+    // The listener needs one default certificate for clients that send no
+    // SNI (or an unmatched one). Pick it deterministically — the smallest
+    // domain — because `cached.sites` is a HashMap and iterating it would
+    // otherwise flip the default between restarts.
+    if let Some((_, cert)) = certificates
+        .iter_mut()
+        .min_by(|a, b| a.1.domains.cmp(&b.1.domains))
+    {
+        cert.is_default = Some(true);
+    }
+
     (
         PingapConfig {
             basic,
@@ -1996,6 +2026,13 @@ fn acme_dns_service_url(
             },
             None => base.to_string(),
         });
+    }
+    if provider == "he" {
+        let mut url = url::Url::parse(pingap_config::HE_SERVICE_URL).ok()?;
+        url.query_pairs_mut()
+            .append_pair("username", config.get("username")?)
+            .append_pair("password", config.get("password")?);
+        return Some(url.to_string());
     }
     let base = match config.get("endpoint").filter(|v| !v.is_empty()) {
         Some(v) if v.contains("://") => v.clone(),
@@ -3028,59 +3065,12 @@ async fn probe_origins(_host: &IngressHost) {
     }
 }
 
-/// One probe: connect to the pool's first origin with a PQ-preferring TLS
+/// One probe: connect to the pool's first origin with a PQ-preferring rustls
 /// client and record the negotiated group. Verification is off on purpose:
 /// the probe asks "what group does the origin negotiate", and a self-signed
-/// origin must still answer it.
-#[cfg(feature = "openssl")]
-fn probe_origin(
-    pool: &pingwaf_agent::cache::UpstreamConfig,
-    global: &str,
-) -> Option<()> {
-    use std::net::ToSocketAddrs;
-
-    if pool.sni.is_empty()
-        || pool.peers.is_empty()
-        || !pool.tunnel_id.is_empty()
-    {
-        return None;
-    }
-    let address = &pool.peers[0].address;
-    let address = if address.contains(':') {
-        address.clone()
-    } else {
-        format!("{address}:443")
-    };
-    let sock_addr = address.to_socket_addrs().ok()?.next()?;
-    let tcp = std::net::TcpStream::connect_timeout(
-        &sock_addr,
-        std::time::Duration::from_secs(3),
-    )
-    .ok()?;
-    tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .ok()?;
-    let mut builder =
-        openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls())
-            .ok()?;
-    builder.set_verify(openssl::ssl::SslVerifyMode::NONE);
-    if let Some(curves) = pq_curves(&pool.pq_mode, global) {
-        builder.set_groups_list(&curves).ok()?;
-    }
-    let connector = builder.build();
-    let stream = connector.connect(&pool.sni, tcp).ok()?;
-    let group = pingap_certificate::negotiated_group(stream.ssl())?;
-    let pq = group.contains("MLKEM");
-    pingap_core::record_upstream_posture(pingap_core::UpstreamTlsPosture {
-        pool_id: pool.pool_id.clone(),
-        kx_group: Some(group),
-        pq: Some(pq),
-    });
-    Some(())
-}
-
-/// One probe with the rustls backend: same intent as the OpenSSL probe, but
-/// the group order comes from the aws-lc-rs provider's `kx_groups`.
-#[cfg(feature = "tls-rustls")]
+/// origin must still answer it. Using the rustls client here keeps the probe
+/// independent of how the server binary linked OpenSSL (the release builds a
+/// static OpenSSL whose symbols `dlsym(RTLD_DEFAULT)` cannot see).
 fn probe_origin(
     pool: &pingwaf_agent::cache::UpstreamConfig,
     global: &str,
@@ -3134,7 +3124,6 @@ fn probe_origin(
 }
 
 /// The rustls provider with the group order the pool asked for.
-#[cfg(feature = "tls-rustls")]
 fn rustls_kx_provider(
     mode: &str,
     global: &str,
@@ -3157,11 +3146,9 @@ fn rustls_kx_provider(
 
 /// Accepts any origin certificate: the probe only asks which group the
 /// origin negotiates, so a self-signed origin must still answer.
-#[cfg(feature = "tls-rustls")]
 #[derive(Debug)]
 struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
 
-#[cfg(feature = "tls-rustls")]
 impl rustls::client::danger::ServerCertVerifier for NoVerify {
     fn verify_server_cert(
         &self,
@@ -3577,7 +3564,7 @@ mod tests {
     use pingwaf_agent::cache::{
         CacheRule as AgentCacheRule, CachedRules, GlobalCacheSettings,
         OidcAccessRule, OidcHeaderClaim, ProxyTrustConfig, ResponseReplaceRule,
-        RouteConfig, SiteRules, UpstreamConfig, UpstreamPeer,
+        RouteConfig, SiteRules, SslConfig, UpstreamConfig, UpstreamPeer,
     };
 
     /// Parses an invocation the way [`crate::cli::parse_pingwaf_cli`] does,
@@ -5140,6 +5127,93 @@ mod tests {
         assert_eq!(reload_retry_delay(u32::MAX), RELOAD_RETRY_MAX);
     }
 
+    fn self_signed(domain: &str) -> (String, String) {
+        let key = rcgen::KeyPair::generate().expect("key");
+        let params = rcgen::CertificateParams::new(vec![domain.to_string()])
+            .expect("params");
+        let cert = params.self_signed(&key).expect("cert");
+        (cert.pem(), key.serialize_pem())
+    }
+
+    fn site_ssl(domain: &str) -> SslConfig {
+        let (cert_pem, key_pem) = self_signed(domain);
+        SslConfig {
+            acme_fallback: false,
+            cert_pem,
+            key_pem,
+            acme_enabled: false,
+            acme_email: String::new(),
+            acme_challenge_type: String::new(),
+            acme_dns_provider: String::new(),
+            acme_dns_config: Default::default(),
+            min_tls_version: "1.2".to_string(),
+            hsts_enabled: false,
+            hsts_max_age: 0,
+            always_use_https: false,
+            enabled: true,
+            max_tls_version: String::new(),
+            self_signed: false,
+            mtls_enabled: false,
+            mtls_client_ca: String::new(),
+            certificate_id: String::new(),
+            mtls_revoked_fingerprints: Vec::new(),
+            mtls_organization: String::new(),
+            mtls_require_client_cert: None,
+            pq_mode: "prefer".to_string(),
+            http1_enabled: None,
+            http2_enabled: None,
+        }
+    }
+
+    fn default_certificate_domains(config: &PingapConfig) -> Vec<String> {
+        config
+            .certificates
+            .values()
+            .filter(|cert| cert.is_default == Some(true))
+            .filter_map(|cert| cert.domains.clone())
+            .collect()
+    }
+
+    /// A client that sends no SNI (health checks, old scanners) gets the
+    /// listener default instead of a refused handshake. The provider registers
+    /// exactly one certificate as the default, keyed `*`.
+    #[test]
+    fn first_certificate_is_the_default_for_no_sni_clients() {
+        let mut site = site_rules("site1", "a.example.com");
+        site.ssl_config = Some(site_ssl("a.example.com"));
+        let config = cached_rules_to_pingap_config(
+            &one_site_cache(site),
+            Path::new("/tmp/pingwaf-test-cache"),
+        )
+        .expect("config should build");
+        let defaults = default_certificate_domains(&config);
+        assert_eq!(defaults.len(), 1);
+        assert!(defaults[0].contains("a.example.com"));
+    }
+
+    /// The default must not depend on HashMap iteration order: the smallest
+    /// domain wins, so the certificate a no-SNI client sees is stable across
+    /// restarts and config syncs.
+    #[test]
+    fn the_smallest_domain_is_the_default_certificate() {
+        let mut site_a = site_rules("site-a", "a.example.com");
+        site_a.ssl_config = Some(site_ssl("a.example.com"));
+        let mut site_b = site_rules("site-b", "b.example.com");
+        site_b.ssl_config = Some(site_ssl("b.example.com"));
+        let mut cached = one_site_cache(site_b);
+        cached
+            .sites
+            .insert(site_a.site_id.clone(), Arc::new(site_a));
+        let config = cached_rules_to_pingap_config(
+            &cached,
+            Path::new("/tmp/pingwaf-test-cache"),
+        )
+        .expect("config should build");
+        let defaults = default_certificate_domains(&config);
+        assert_eq!(defaults.len(), 1);
+        assert!(defaults[0].contains("a.example.com"));
+    }
+
     #[test]
     fn waf_plugin_is_injected_and_referenced_by_every_location() {
         let mut site = site_rules("site1", "a.example.com");
@@ -5153,12 +5227,12 @@ mod tests {
         )
         .expect("config should build");
 
-        let category = config
-            .plugins
-            .get("pingwaf:waf")
-            .and_then(|c| c.get("category"))
-            .and_then(|v| v.as_str());
+        let waf = config.plugins.get("pingwaf:waf").expect("waf plugin");
+        let category = waf.get("category").and_then(|v| v.as_str());
         assert_eq!(category, Some("waf"));
+        // A site without a posture row must land on the documented monitor
+        // default, not the plugin's fail-closed parse of an empty mode.
+        assert_eq!(waf.get("mode").and_then(|v| v.as_str()), Some("monitor"));
 
         assert!(config.locations.contains_key("site1_loc"));
         assert!(config.locations.contains_key("site1_route_r1"));
@@ -5391,6 +5465,42 @@ mod tests {
                 ),
                 "location {name} must reference the cache plugin"
             );
+        }
+    }
+
+    #[test]
+    fn response_compression_follows_the_site_setting_on_all_routes() {
+        let mut site = site_rules("site1", "a.example.com");
+        let mut default_pool = pool("pool1", vec![peer("10.0.0.1:8080")]);
+        default_pool.is_default = true;
+        site.upstreams = vec![default_pool];
+        site.routes = vec![route("assets", "prefix", "/assets", "pool1")];
+
+        for enabled in [false, true, false] {
+            if enabled || site.cache_settings.is_some() {
+                site.cache_settings =
+                    Some(pingwaf_agent::cache::SiteCacheSettings {
+                        response_compression_enabled: enabled,
+                        ..Default::default()
+                    });
+            }
+            let config = cached_rules_to_pingap_config(
+                &one_site_cache(site.clone()),
+                Path::new("/var/lib/pingwaf/cache"),
+            )
+            .expect("config should build");
+            assert_eq!(config.locations.len(), 2);
+            for (name, location) in &config.locations {
+                let plugins = location.plugins.as_ref().expect("site plugins");
+                assert_eq!(
+                    plugins.iter().any(|plugin| plugin == "pingap:compression"),
+                    enabled,
+                    "location {name} must follow the site's compression setting"
+                );
+                assert!(
+                    !plugins.iter().any(|plugin| plugin == CACHE_PLUGIN_NAME)
+                );
+            }
         }
     }
 
@@ -6162,6 +6272,34 @@ mod tests {
         let cert = site_certificate_conf(&ssl, domains.into()).unwrap();
         assert_eq!(cert.tls_cert.as_deref(), Some("issued PEM"));
         assert!(cert.acme.is_none());
+    }
+
+    #[test]
+    fn hurricane_electric_renewal_uses_the_fixed_endpoint() {
+        let mut ssl = acme_ssl();
+        ssl.acme_challenge_type = "AcmeDns01".into();
+        ssl.acme_dns_provider = "Hurricane-Electric".into();
+        ssl.acme_dns_config = HashMap::from([
+            ("username".into(), "user+issuer@example.com".into()),
+            ("password".into(), "pass &+#".into()),
+        ]);
+
+        ssl.cert_pem = "issued PEM".into();
+        ssl.key_pem = "issued key".into();
+        let cert =
+            site_certificate_conf(&ssl, "example.com,*.example.com".into())
+                .expect("Hurricane Electric ACME config");
+        assert!(cert.acme.is_some());
+        assert_eq!(cert.tls_cert.as_deref(), Some("issued PEM"));
+        assert_eq!(cert.dns_challenge, Some(true));
+        assert_eq!(cert.dns_provider.as_deref(), Some("he"));
+        assert_eq!(
+            pingap_config::parse_he_service_url(
+                cert.dns_service_url.as_deref().expect("HE URL")
+            )
+            .unwrap(),
+            ("user+issuer@example.com".into(), "pass &+#".into()),
+        );
     }
 
     #[test]

@@ -860,11 +860,24 @@ per-agent site scope. `forwarded_headers` replaces the outbound mode
 
 Reverse-proxy trust fields: set `trust_proxy_headers: true` when the site is
 behind a CDN/reverse proxy and `trusted_header` names the header the client IP
-is resolved from (`x-forwarded-for` default; `cf-connecting-ip`, `x-real-ip`,
-`true-client-ip`, `forwarded` accepted). `trust_last_hop: true` restricts the
-lookup to the right-most value. With trust enabled, IP block lists, rate
-limiting and logged client IPs derive from that header instead of the TCP
-peer.
+is resolved from. `x-forwarded-for` is the default; `cf-connecting-ip`,
+`x-real-ip` and `true-client-ip` are the presets the console offers, and any
+other header name a CDN sets (`cdn-src-ip`, …) is accepted too. The value is
+trimmed and lower-cased, must be a valid HTTP header name (RFC 7230 token
+characters, at most 64 characters) and an empty string resets it to
+`x-forwarded-for`. Three groups of names are refused with `400` because they
+cannot carry a client address: hop-by-hop/framing headers (`connection`,
+`keep-alive`, `proxy-authenticate`, `proxy-authorization`, `te`, `trailer`,
+`transfer-encoding`, `upgrade`, `host`, `content-length`, `expect`),
+credential headers (`authorization`, `cookie`, `set-cookie`), and the
+standardized `forwarded` header — its `for=` syntax is **not** parsed, so a
+site configured with it would resolve nothing; use `x-forwarded-for` instead.
+
+A custom (non-`x-forwarded-for`) header is read as a **single** value: a
+request carrying it twice falls back to the TCP peer. `trust_last_hop: true`
+therefore only affects `x-forwarded-for`, where it restricts the lookup to the
+right-most entry. With trust enabled, IP block lists, rate limiting and logged
+client IPs derive from that header instead of the TCP peer.
 
 Trust is **strict**: the direct TCP peer must fall inside `trusted_proxy_ranges`
 (a list of CIDRs, e.g. `173.245.48.0/20`) for the trusted header to be
@@ -1548,14 +1561,17 @@ Add a certificate (manual upload or ACME request).
 **Request (manual):**
 ```json
 {
-  "domain": "example.com",
   "cert_pem": "-----BEGIN CERTIFICATE-----\n...",
   "key_pem": "-----BEGIN PRIVATE KEY-----\n...",
-  "issuer": "Let's Encrypt",
-  "expires_at": "2025-12-31T23:59:59Z",
   "auto_renew": false
 }
 ```
+
+For PEM uploads, the server derives `domain` from the leaf's DNS Subject
+Alternative Names (SANs) and reads `issuer`, `not_before`, and `expires_at`
+from the same certificate. A PEM upload requires at least one DNS SAN.
+Values supplied for these fields alongside a PEM are ignored.
+The server clears ACME renewal and issuer settings when storing a manual PEM.
 
 **Request (ACME):**
 ```json
@@ -1570,7 +1586,7 @@ Add a certificate (manual upload or ACME request).
 ```
 
 `acme_challenge_type` is `http-01` or `dns-01`; `acme_dns_provider` is one of
-`cloudflare`/`cf`, `route53`, `aliyun`/`ali`, `dnspod`/`tencent`, or `huawei`
+`cloudflare`/`cf`, `route53`, `aliyun`/`ali`, `dnspod`/`tencent`, `huawei`, or `he`
 for automated DNS-01. An empty provider or `manual` uses manual TXT verification.
 New orders with an unknown provider or Route 53 without DNS-01 return `400`.
 The migration clears unused unsupported providers and Route 53 settings on
@@ -1584,6 +1600,13 @@ and only needs `GetHostedZone`, `ListResourceRecordSets` and
 `ChangeResourceRecordSets` on the zone; discovery additionally needs
 `ListHostedZones`. A failed order reports the Route 53 error code in the
 certificate event.
+
+With `he` (Hurricane Electric), use `dns-01` and set `acme_dns_config` to
+`{"username":"user@example.com","password":"$ENV:HE_Password"}`.
+Use a dedicated dns.he.net account. The issuer reads a value prefixed with
+`$ENV:` from its environment. A literal password is stored in clear text and
+can appear in API responses and backups. The form-based provider is best-effort
+and cannot use accounts with two-factor authentication.
 
 `acme_issuer_agent_id` (optional) pins the certificate to one issuer agent.
 The agent must already be marked `acme_issuer=true` and serve the
@@ -1603,6 +1626,10 @@ Get certificate details, `warnings` included.
 
 Update certificate. The response carries `warnings` recomputed against the
 post-update hostnames.
+
+Replacing the PEM refreshes its metadata. An update that supplies `issuer`,
+`not_before`, or `expires_at` requires a nonblank replacement PEM or returns
+`400`. Changing a manual upload's `domain` also requires a replacement PEM.
 
 ### DELETE /sites/{site_id}/certificates/{cert_id}
 
@@ -1666,12 +1693,11 @@ Restrictions on an unbound row:
 For ACME, supply the owning site's `site_id` and contact `acme_email`. Every configured listener must use HTTP 80 or HTTPS 443. The console preserves the selected application method and challenge settings while you change sites.
 
 Upload a certificate **without** naming a site (administrators). The body is
-the manual-upload shape — `domain` and the PEM pair are mandatory; `site_id`
-is simply omitted:
+the manual-upload shape with the PEM pair. The server derives the domain list
+and metadata from the leaf.
 
 ```json
 {
-  "domain": "example.com",
   "cert_pem": "-----BEGIN CERTIFICATE-----\n...",
   "key_pem": "-----BEGIN PRIVATE KEY-----\n..."
 }
@@ -1681,9 +1707,7 @@ is simply omitted:
 empty `warnings` array (coverage is measured against a site's hostnames, and
 nothing is bound yet). Attach sites with
 [POST /certificates/{cert_id}/bindings](#post-certificatescert_idbindings).
-Updates work on an unbound row too (a wrong domain or a rotated PEM can be
-fixed before anything serves it); only the ACME wildcard guard is skipped,
-since there is no site hostname set to compare against.
+You can replace the PEM on an unbound row before a site serves it.
 
 ### POST /certificates/{cert_id}/bindings
 
@@ -3426,6 +3450,7 @@ permission.
   "type_limits": {"html": 8, "image": 16},
   "cache_type_policy": null,
   "image_optimization": null,
+  "response_compression_enabled": false,
   "global_max_file_size_mb": 16,
   "effective_max_file_size_mb": 16,
   "cache_enabled": true,
@@ -3441,6 +3466,7 @@ permission.
 | `type_limits` | Per-content-type single-file caps in MiB, keyed by `html/css/js/image/font/media/other`; a missing key follows `max_file_size_mb`. |
 | `cache_type_policy` | The extension-based category presets (see the chapter intro); `null` when unconfigured — the site then relies solely on its cache rules. |
 | `image_optimization` | Per-site image optimization policy: `enabled`, `formats` (`webp`/`avif`), `png_quality`, `jpeg_quality`, `avif_quality`, `webp_quality` (100 = lossless), `avif_speed`. `null` = never configured; `enabled: false` is a deliberate off. |
+| `response_compression_enabled` | Whether the edge compresses eligible responses for clients that advertise a supported encoding. Defaults to `false`. |
 | `global_max_file_size_mb` | The global single-file ceiling every site-level value is clamped against. |
 | `effective_max_file_size_mb` | The resolved cap this site actually enforces: `min(global, max_file_size_mb?)`. |
 | `cache_enabled` | Site-wide cache switch for explicit rules and extension presets. Until the first explicit selection, the value follows the enabled rules and categories. The deployment-wide cache switch also applies. |
@@ -3462,6 +3488,7 @@ override.
 | `type_limits` | Every key must be one of `html`, `css`, `js`, `image`, `font`, `media`, `other`; every value between 1 MiB and the site cap (the new value when both change in one request). |
 | `cache_type_policy` | The five fixed families `web_assets`, `image`, `media`, `other`, `html`. |
 | `image_optimization` | `enabled` plus `formats` (a subset of `webp`/`avif`; at least one when enabled), `png_quality`/`jpeg_quality`/`avif_quality`/`webp_quality` in 1-100 and `avif_speed` in 1-10. An unsupported format is a `400`, not a silent drop. |
+| `response_compression_enabled` | Set to `true` to enable edge compression or `false` to disable it. This setting works independently of cache rules. |
 
 Validation failures return `400`: a TTL above 2592000 seconds, an enabled
 family with a zero edge TTL, an extension outside 1-16 lowercase
@@ -4726,7 +4753,7 @@ to enumerate the full inventory.
 
 ### POST /ip-groups
 
-Create an IP group (up to 10000 ranges). Requires write access (`admin`).
+Create an IP group (up to 250000 ranges). Requires write access (`admin`).
 
 Every `ip_ranges` entry is trimmed, deduplicated and must be a valid IP address or CIDR (e.g. `203.0.113.7` or `198.51.100.0/24`); anything else — `10.0.0.0/33`, `2001:db8::/129`, `10.0.0.0/abc` — is rejected with `400` and a message naming the offending value. The same validation applies to `PUT /ip-groups/{group_id}`.
 
@@ -4750,7 +4777,7 @@ Get an IP group with its `site_count`.
 
 ### PUT /ip-groups/{group_id}
 
-Update an IP group (all fields optional). Requires write access (`admin`).
+Update an IP group (all fields optional). Requires write access (`admin`). Omitting `ip_ranges` leaves the stored ranges unchanged — the console relies on that for subscription groups, whose ranges the sync scheduler owns.
 
 Both creation and update accept `site_ids` for a per-site group. Group settings and submitted associations commit together. Omitting the field on update preserves the associations. An explicit empty list removes them.
 
@@ -4779,7 +4806,7 @@ Replace the site associations of a per-site group. Refused with `400` for global
 
 ### POST /ip-groups/{group_id}/sync
 
-Trigger an immediate subscription sync from `source_url`. Requires write access (`admin`). On success the fetched ranges replace the stored ones; on failure the previous ranges are kept, the error is recorded in `last_sync_error`, and the API returns `502`.
+Trigger an immediate subscription sync from `source_url`. Requires write access (`admin`). On success the fetched ranges replace the stored ones; on failure the previous ranges are kept, the error is recorded in `last_sync_error`, and the API returns `502`. A source returning more than 250000 ranges is rejected the same way, so a group the sync stores stays editable.
 
 **Response (200):**
 ```json
@@ -5847,8 +5874,8 @@ request.
 | `waf_enabled` | bool | Inspect API requests with the embedded WAF engine. |
 | `waf_mode` | string | `block` or `monitor`; monitor only records matches (they show up as `observed_waf`). |
 | `trust_proxy_headers` | bool | Use `trusted_header` for the access-log/WAF client IP when the TCP peer is in `trusted_proxy_ranges`. |
-| `trusted_header` | string | Lower-case forwarded header name, max 64 ASCII characters. Default `x-forwarded-for`. |
-| `trust_last_hop` | bool | Read the last header value (nearest proxy) instead of the first. |
+| `trusted_header` | string | Header name the client IP is read from — any valid HTTP header name (trimmed, lower-cased, max 64 ASCII characters), not only the presets. Default `x-forwarded-for`. |
+| `trust_last_hop` | bool | Read the last header value (nearest proxy) instead of the first; only meaningful for `x-forwarded-for`, which is the only multi-valued header read here. |
 | `trusted_proxy_ranges` | string[] | Addresses/CIDRs allowed to supply the forwarded header; empty trusts no peer. |
 | `force` | bool | Apply a change the lockout guard below would refuse. |
 
@@ -5979,10 +6006,11 @@ control-plane-local (see the note at the top of [Settings](#settings)).
 }
 ```
 
-`trusted_header` is the forwarding header trusted for the client IP
-(`null` keeps the TCP peer address, which a proxy would mask);
-`trust_last_hop` reads the last header value (the one the closest proxy
-appended) instead of the first; `online_geo_url` is a geo API template in
+`trusted_header` is the forwarding header trusted for the client IP — any
+valid HTTP header name, trimmed and lower-cased on write (`null` keeps the TCP
+peer address, which a proxy would mask); `trust_last_hop` reads the last
+header value (the one the closest proxy appended) instead of the first, and
+only applies to `x-forwarded-for`; `online_geo_url` is a geo API template in
 which `{ip}` is replaced with the looked-up address (`countryCode` in the
 response is required, region/city optional); `geoip_local_enabled` prefers
 the uploaded mmdb (see below) over the online API.

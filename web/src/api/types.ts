@@ -192,7 +192,12 @@ export interface Site {
   tls?: SiteTlsSummary | null
   /** Site sits behind a CDN/proxy: derive the client IP from `trusted_header`. */
   trust_proxy_headers: boolean
-  /** Forwarded header trusted when `trust_proxy_headers` is on. */
+  /**
+   * Header the client IP is read from when `trust_proxy_headers` is on: one
+   * of `x-forwarded-for` / `x-real-ip` / `cf-connecting-ip` /
+   * `true-client-ip`, or any other valid header name a CDN sets (e.g.
+   * `cdn-src-ip`). A non-XFF name is read as a single value.
+   */
   trusted_header: string
   /** Trust only the most recent hop of `x-forwarded-for`. */
   trust_last_hop: boolean
@@ -447,7 +452,11 @@ export interface UpdateSiteRequest {
   plan?: string
   /** Site sits behind a CDN/proxy: derive the client IP from `trusted_header`. */
   trust_proxy_headers?: boolean
-  /** Forwarded header trusted when `trust_proxy_headers` is on. */
+  /**
+   * Header the client IP is read from; trimmed and lower-cased by the server.
+   * Any valid HTTP header name is accepted, an empty string resets it to
+   * `x-forwarded-for`.
+   */
   trusted_header?: string
   /** Trust only the most recent hop of `x-forwarded-for`. */
   trust_last_hop?: boolean
@@ -1852,6 +1861,7 @@ export const ACME_DNS_PROVIDERS = [
   'aliyun',
   'dnspod',
   'huawei',
+  'he',
 ] as const
 
 export type TlsVersion = '1.0' | '1.1' | '1.2' | '1.3'
@@ -1975,7 +1985,8 @@ export interface CreateSslRequest {
    * certificate is uploaded unbound; ignored by the per-site one.
    */
   site_id?: string | null
-  domain: string
+  /** Required for ACME orders. PEM uploads use the certificate's DNS SANs. */
+  domain?: string
   /** ACME automation. */
   auto_renew?: boolean
   acme_email?: string | null
@@ -2301,6 +2312,7 @@ export interface CacheSettings {
    * configured; `enabled: false` inside the object is a deliberate off.
    */
   image_optimization: ImageOptimization | null
+  response_compression_enabled: boolean
   /** The global single-file ceiling every site value is clamped against. */
   global_max_file_size_mb: number
   /** Resolved cap: min(global, max_file_size_mb?). */
@@ -2356,6 +2368,7 @@ export interface UpdateCacheSettingsRequest {
   cache_type_policy?: CacheTypePolicy | null
   /** Absent = unchanged; null stops optimizing for this site. */
   image_optimization?: ImageOptimization | null
+  response_compression_enabled?: boolean
 }
 
 /**

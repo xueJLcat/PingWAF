@@ -109,8 +109,7 @@ pub(crate) fn has_expires_header(resp: &ResponseHeader) -> bool {
     resp.headers.get("expires").is_some()
 }
 
-/// Whether the origin's own `Cache-Control` restricts how the response may be
-/// reused, as opposed to merely dating it.
+/// Whether the origin's `Cache-Control` constrains reuse or transformation.
 ///
 /// The `browser_ttl` override replaces the whole header, so it is only safe
 /// when what it replaces is a freshness number. Every directive tested here
@@ -120,7 +119,8 @@ pub(crate) fn has_expires_header(resp: &ResponseHeader) -> bool {
 /// stale responses — in either the bare form or the `field="name"` list form,
 /// so presence is tested with `has_directive` rather than the whole-response
 /// accessors. A zero freshness is included because "fresh for no time" is a
-/// reuse restriction spelled as a number.
+/// reuse restriction spelled as a number. Also preserve `no-transform`
+/// for downstream response filters and intermediaries.
 ///
 /// Checked with pingora's own parser so this and the edge's cacheability
 /// decision cannot drift apart.
@@ -135,6 +135,7 @@ fn origin_restricts_reuse(resp: &ResponseHeader) -> bool {
         DirectiveKey::NoCache,
         DirectiveKey::MustRevalidate,
         DirectiveKey::ProxyRevalidate,
+        DirectiveKey::NoTransform,
     ]
     .iter()
     .any(|key| cc.has_directive(key))
@@ -361,6 +362,7 @@ mod tests {
             "no-cache",
             "must-revalidate, max-age=60",
             "proxy-revalidate, max-age=60",
+            "no-transform, max-age=60",
             "max-age=0",
             "s-maxage=0, max-age=600",
         ] {

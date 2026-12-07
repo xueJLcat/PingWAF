@@ -345,6 +345,80 @@ export const TRUSTED_HEADER_OPTIONS = [
   { value: 'true-client-ip', labelKey: 'pages.basic.proxyTrust.headerTrueClient' },
 ]
 
+/**
+ * Sentinel for the "Custom…" dropdown entry. It is never stored: selecting it
+ * reveals a text input whose value is what the site saves. A stored header
+ * that is not one of the presets (e.g. `cdn-src-ip`) opens in custom mode.
+ */
+export const TRUSTED_HEADER_CUSTOM = '__custom__'
+
+export const TRUSTED_HEADER_CUSTOM_OPTION = {
+  value: TRUSTED_HEADER_CUSTOM,
+  labelKey: 'pages.basic.proxyTrust.headerCustom',
+}
+
+/** Longest header name the server accepts, in bytes. */
+export const TRUSTED_HEADER_MAX_LENGTH = 64
+
+/**
+ * Names the server refuses as a client-IP carrier: hop-by-hop/framing
+ * headers, credential headers and the standardized `Forwarded` header
+ * (its `for=` syntax is not parsed). Mirrors
+ * `pingwaf_server::models::trusted_header::DENIED`.
+ */
+export const TRUSTED_HEADER_DENYLIST = [
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'host',
+  'content-length',
+  'expect',
+  'authorization',
+  'cookie',
+  'set-cookie',
+]
+
+export type TrustedHeaderIssue =
+  | 'empty'
+  | 'tooLong'
+  | 'invalidChars'
+  | 'denied'
+  | 'forwarded'
+
+/**
+ * Trims and ASCII-lower-cases a header name exactly like the server's
+ * `trusted_header::normalize` does (only ASCII is folded, so a non-ASCII
+ * name keeps its bytes and is rejected as invalid).
+ */
+export function normalizeTrustedHeader(value: string): string {
+  return value.trim().replace(/[A-Z]/g, (char) => char.toLowerCase())
+}
+
+/**
+ * Client-side mirror of the server validation: `null` when the name is
+ * usable, otherwise the i18n key suffix describing the problem.
+ */
+export function trustedHeaderIssue(value: string): TrustedHeaderIssue | null {
+  const header = normalizeTrustedHeader(value)
+  if (!header) return 'empty'
+  if (header.length > TRUSTED_HEADER_MAX_LENGTH) return 'tooLong'
+  // RFC 7230 tchar — the same set the server's `is_token_char` allows.
+  if (!/^[!#$%&'*+\-.^_`|~0-9a-z]+$/.test(header)) return 'invalidChars'
+  if (header === 'forwarded') return 'forwarded'
+  if (TRUSTED_HEADER_DENYLIST.includes(header)) return 'denied'
+  return null
+}
+
+/** Whether the dropdown shows this header as one of the four presets. */
+export function isTrustedHeaderPreset(value: string): boolean {
+  return TRUSTED_HEADER_OPTIONS.some((option) => option.value === value)
+}
+
 /** Validates one IPv4/IPv6 literal; mirrors the server's `parse_proxy_range`. */
 export function isValidIpLiteral(value: string): boolean {
   if (value.includes(':')) {

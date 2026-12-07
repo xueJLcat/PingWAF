@@ -55,6 +55,7 @@ buffer_days = 30
 | `ali` | Alibaba Cloud DNS | `https://alidns.aliyuncs.com?access_key_id=xxx&access_key_secret=xxx` |
 | `cf` | Cloudflare | `https://api.cloudflare.com?token=xxx` |
 | `huawei` | Huawei Cloud DNS | `https://dns.{region}.myhuaweicloud.com?access_key_id=xxx&access_key_secret=xxx` |
+| `he` | Hurricane Electric | `https://dns.he.net?username=$ENV:HE_Username&password=$ENV:HE_Password` |
 | `route53` | Amazon Route 53 | `https://route53.amazonaws.com?hosted_zone_id=Z123EXAMPLE` |
 | `tencent` | DNSPod / Tencent Cloud | `https://dnspod.tencentcloudapi.com?access_key_id=xxx&access_key_secret=xxx` |
 | `manual` or unset | — | No API. The TXT record is logged and you add it yourself. |
@@ -67,13 +68,49 @@ waiting for a TXT record nobody is going to add.
 Any value in `dns_service_url` may be written as `$ENV:NAME` and is read from the
 environment, so credentials stay out of the configuration file.
 
+Hurricane Electric uses the dns.he.net account login password for hosted
+DNS record management. Use a dedicated account instead of a personal account.
+Accounts with two-factor authentication (2FA) cannot use this form login.
+Prefer `$ENV:HE_Password` and set `HE_Password` in the issuing process's
+environment. The issuer expands `$ENV:` in either credential at runtime.
+
+A literal password in `CertificateConf.dns_service_url` is stored in clear
+text in the config file or etcd and may be included in backups. Managed
+PingWAF also stores literal passwords in the database under `acme_dns_config`
+and sends them to the issuer agent as part of its configuration. Certificate
+API responses can include the stored value. Percent-encode reserved URL
+characters if supplying a literal password in `dns_service_url`.
+
+This provider is best-effort. It submits and parses the dns.he.net HTML
+management forms because there is no official hosted-record management API
+for this workflow. A change to those pages can break it.
+
 The provider adds the `_acme-challenge` TXT record, waits for validation, and
-removes it afterwards. Alibaba, Cloudflare, Huawei, and Tencent use the
-registrable domain determined by the public suffix list. With
-`manual` (or an empty provider) the challenge is attempted only once per
-process start, since there is nothing to poll; the TXT value is logged and
-also written to the storage category, from where the hourly sweep removes it
-a day later.
+removes it afterwards.
+
+The record name and the zone it belongs to are resolved in one place
+(`dns_zone.rs`), not by splitting the name at a dot. The public suffix list
+gives the candidate zones — `mh.example.com` and `example.com` for
+`_acme-challenge.mh.example.com` — and the provider then uses the longest zone
+it actually hosts. So a certificate for `*.mh.example.com` works whether
+`example.com` or `mh.example.com` is the hosted zone:
+
+| Hosted zone | `DomainName` / zone | `RR` / record name |
+| --- | --- | --- |
+| `example.com` | `example.com` | `_acme-challenge.mh` |
+| `mh.example.com` | `mh.example.com` | `_acme-challenge` |
+
+Alibaba and Tencent discover the zone from the provider's own "domain does not
+exist" answer, so an existing credential needs no extra permission; Cloudflare
+and Huawei query each candidate zone. When no candidate matches, the error
+names the provider, the record name and every candidate tried (plus the
+provider's refusal when it would not answer). Configuration and credentials
+are unchanged.
+
+With `manual` (or an empty provider) the challenge is attempted only once per
+process start, since there is nothing to poll; the full record name and the TXT
+value are logged, and the value is also written to the storage category, from
+where the hourly sweep removes it a day later.
 
 ### Amazon Route 53
 
@@ -107,7 +144,7 @@ write can leave a TXT value for an operator to review.
 | `domains` | string | Comma-separated domain list |
 | `acme` | string | `lets_encrypt` to enable ACME for this certificate |
 | `dns_challenge` | bool | Use DNS-01 instead of HTTP-01 |
-| `dns_provider` | string | `ali`, `cf`, `huawei`, `tencent`, `route53`, `manual` |
+| `dns_provider` | string | `ali`, `cf`, `huawei`, `tencent`, `route53`, `he`, `manual` |
 | `dns_service_url` | string | Provider endpoint and credentials |
 | `buffer_days` | int | Renew this many days before expiry |
 | `is_default` | bool | Serve this certificate when SNI matches nothing |
@@ -172,6 +209,13 @@ pub trait AcmeDnsTask: Sync + Send {
 
 then wire the provider name into the match in `lets_encrypt.rs`. See
 `dns_cf.rs` for the smallest existing example.
+
+Resolve the zone through `dns_zone::RecordName` and either
+`resolve_zone` (probe the provider's own API, longest candidate first) or
+`select_zone` (choose from a zone list the provider returns); build the record
+with `RecordName::record`. Do not split the record name in a provider: the
+shared resolver is what keeps every provider on the same `(zone, rr)` pair and
+what makes a delegated subdomain work.
 
 ## License
 

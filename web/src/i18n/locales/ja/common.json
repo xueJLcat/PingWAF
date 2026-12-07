@@ -1552,6 +1552,10 @@
         "other": "その他",
         "html": "HTML ページ"
       },
+      "compressionTitle": "レスポンス圧縮",
+      "compressionSwitch": "エッジでレスポンスを圧縮",
+      "compressionHint": "クライアントが対応している場合、対象のレスポンスを gzip、Brotli、または Zstandard で圧縮します。キャッシュの有効・無効に関係なく動作します。",
+      "compressionSaved": "レスポンス圧縮設定を保存しました",
       "imageOptimTitle": "画像最適化",
       "imageOptimHint": "JPEG / PNG のレスポンスを、ブラウザが既に受け取れるより小さい形式に再エンコードします。キャッシュの後に実行され、ヒットは保存済みのまま、ミスは返す前に最適化されます。",
       "imageOptimSwitch": "返却時に画像を最適化",
@@ -3036,7 +3040,7 @@
       "renewFailed": "更新を開始できませんでした",
       "deleteFailed": "証明書を削除できませんでした",
       "dnsProviderHint": "DNS プロバイダーを選ぶと DNS 検証を自動化できます。空欄の場合は TXT レコードを手動で追加してください。",
-      "certPemHint": "中間証明書を含む PEM 形式の証明書チェーン。",
+      "certPemHint": "リーフ証明書を先頭にして PEM チェーンを貼り付けてください。ドメインはリーフ証明書の DNS SAN から取得されます。",
       "keyPemHint": "PEM 形式の秘密鍵。書き込み専用のため、アップロード後に読み出すことはできません。",
       "event_created": "証明書が作成されました",
       "event_renewal_requested": "更新がリクエストされました",
@@ -3054,6 +3058,7 @@
       "eventDetails": "詳細",
       "dnsConfigLabel": "DNS プロバイダー認証情報",
       "dnsConfigHint": "プロバイダー API に渡すキーと値のペア（例: token、access_key_id、access_key_secret）。`endpoint` を指定すると API ホストを上書きします。",
+      "dnsConfigHeHint": "dns.he.net アカウントの username と password を追加してください。発行エージェントはホストゾーンを自動検出します。",
       "dnsConfigRoute53Hint": "公開ホストゾーンを指定するには hosted_zone_id を設定します。空欄の場合は自動検出します。エージェントは EC2 インスタンスロールなど、実行環境の AWS 認証情報を使用します。",
       "dnsProviderNone": "プロバイダーを選択",
       "issuerAgent": "発行者ノード",
@@ -3614,7 +3619,18 @@
         "headerXff": "X-Forwarded-For（デフォルト）",
         "headerRealIp": "X-Real-IP",
         "headerCf": "CF-Connecting-IP（Cloudflare）",
-        "headerTrueClient": "True-Client-IP"
+        "headerTrueClient": "True-Client-IP",
+        "headerCustom": "カスタム…",
+        "headerCustomLabel": "カスタムヘッダー名",
+        "headerCustomHint": "CDN が設定する任意の HTTP ヘッダー名（例: cdn-src-ip）。保存時に前後の空白を除去して小文字化し、データプレーンは単一の値として読み取ります。",
+        "lastHopXffOnly": "X-Forwarded-For のみに適用されます。カスタムヘッダーは単一のアドレスとして読まれ、重複したヘッダーは接続元アドレスにフォールバックします。",
+        "headerErrors": {
+          "empty": "CDN がクライアント IP を格納するヘッダー名を入力してください",
+          "tooLong": "ヘッダー名は 64 文字以内で指定してください",
+          "invalidChars": "ヘッダー名に使えるのは英数字と !#$%&'*+-.^_`|~ のみです",
+          "denied": "このヘッダーはクライアント IP の取得には使えません（ホップバイホップ・フレーミング・認証情報系のヘッダーです）",
+          "forwarded": "標準の Forwarded ヘッダーは解析されません。X-Forwarded-For を使用してください"
+        }
       },
       "verifyCertDisabledHint": "「HTTPS オリジン」をオンにすると証明書検証を設定できます（HTTP オリジンには TLS ハンドシェイクがなく、検証対象がありません）。",
       "certFollowGlobal": "証明書検証：デプロイ既定に従う",
@@ -3669,6 +3685,12 @@
     "notFound": {
       "title": "ページが見つかりません",
       "description": "お探しのページは存在しないか、移動されました。",
+      "backToDashboard": "ダッシュボードへ戻る"
+    },
+    "routeError": {
+      "title": "問題が発生しました",
+      "description": "コンソールで予期しないエラーが発生しました。ページを再読み込みするか、ダッシュボードに戻って再試行してください。",
+      "reload": "ページを再読み込み",
       "backToDashboard": "ダッシュボードへ戻る"
     },
     "pathExceptions": {

@@ -102,7 +102,6 @@ pingwaf-agent = { path = "pingwaf-agent", default-features = false }
 # not carry it. The workspace entry below carries `default-features = false`.
 pingwaf-tunnel = { workspace = true }
 anyhow = { workspace = true }
-openssl = { version = "0.10.81", optional = true }
 pingora = { workspace = true }
 regex = { workspace = true }
 rustls = { workspace = true, features = ["ring"] }
@@ -145,7 +144,6 @@ dhat = ["dep:dhat"]
 # TLS backend: exactly one of `openssl` (default) and `tls-rustls`. Build the
 # rustls variant with `--no-default-features --features tls-rustls[,full]`.
 openssl = [
-    "dep:openssl",
     "pingora/openssl",
     "pingap-acme/openssl",
     "pingap-certificate/openssl",
@@ -328,7 +326,7 @@ members = [
     "pingwaf-tunnel",
 ]
 [workspace.package]
-version = "0.33.22"
+version = "0.33.29"
 
 [workspace.dependencies]
 zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
@@ -414,25 +412,25 @@ opentelemetry_sdk = { version = "0.33.0", features = [
     "trace",
 ], default-features = false }
 path-absolutize = "4.0.1"
-pingap-acme = { version = "0.33.22", path = "pingap-acme", default-features = false }
-pingap-cache = { version = "0.33.22", path = "pingap-cache" }
-pingap-certificate = { version = "0.33.22", path = "pingap-certificate", default-features = false }
-pingap-config = { version = "0.33.22", path = "pingap-config" }
-pingap-core = { version = "0.33.22", path = "pingap-core" }
-pingap-discovery = { version = "0.33.22", path = "pingap-discovery" }
-pingap-health = { version = "0.33.22", path = "pingap-health" }
-pingap-imageoptim = { version = "0.33.22", path = "pingap-imageoptim", default-features = false }
-pingap-location = { version = "0.33.22", path = "pingap-location" }
-pingap-logger = { version = "0.33.22", path = "pingap-logger" }
-pingap-otel = { version = "0.33.22", path = "pingap-otel" }
-pingap-performance = { version = "0.33.22", path = "pingap-performance", default-features = false }
-pingap-plugin = { version = "0.33.22", path = "pingap-plugin", default-features = false }
-pingap-proxy = { version = "0.33.22", path = "pingap-proxy", default-features = false }
-pingap-pyroscope = { version = "0.33.22", path = "pingap-pyroscope" }
-pingap-sentry = { version = "0.33.22", path = "pingap-sentry" }
-pingap-upstream = { version = "0.33.22", path = "pingap-upstream", default-features = false }
-pingap-util = { version = "0.33.22", path = "pingap-util" }
-pingap-webhook = { version = "0.33.22", path = "pingap-webhook" }
+pingap-acme = { version = "0.33.29", path = "pingap-acme", default-features = false }
+pingap-cache = { version = "0.33.29", path = "pingap-cache" }
+pingap-certificate = { version = "0.33.29", path = "pingap-certificate", default-features = false }
+pingap-config = { version = "0.33.29", path = "pingap-config" }
+pingap-core = { version = "0.33.29", path = "pingap-core" }
+pingap-discovery = { version = "0.33.29", path = "pingap-discovery" }
+pingap-health = { version = "0.33.29", path = "pingap-health" }
+pingap-imageoptim = { version = "0.33.29", path = "pingap-imageoptim", default-features = false }
+pingap-location = { version = "0.33.29", path = "pingap-location" }
+pingap-logger = { version = "0.33.29", path = "pingap-logger" }
+pingap-otel = { version = "0.33.29", path = "pingap-otel" }
+pingap-performance = { version = "0.33.29", path = "pingap-performance", default-features = false }
+pingap-plugin = { version = "0.33.29", path = "pingap-plugin", default-features = false }
+pingap-proxy = { version = "0.33.29", path = "pingap-proxy", default-features = false }
+pingap-pyroscope = { version = "0.33.29", path = "pingap-pyroscope" }
+pingap-sentry = { version = "0.33.29", path = "pingap-sentry" }
+pingap-upstream = { version = "0.33.29", path = "pingap-upstream", default-features = false }
+pingap-util = { version = "0.33.29", path = "pingap-util" }
+pingap-webhook = { version = "0.33.29", path = "pingap-webhook" }
 # The edge half of the tunnel (acceptor + loopback bridge) is always compiled
 # into the data plane; the connector client is the crate's `connector` feature,
 # which only the `pingwaf-tunnel` binary enables.

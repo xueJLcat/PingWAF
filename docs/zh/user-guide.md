@@ -23,7 +23,8 @@
   `{"acme_issuer": true}`），再为站点新建 ACME 证书（HTTP-01，勾选立即启用）。
   远程 agent 默认是消费节点；不标记则 ACME 材料会被规则包剥离，站点继续用自签
   叶证书兜底。
-- **上传** —— 在 **SSL → 新建证书** 上传 PEM/key 并启用。
+- **上传** —— 在 **SSL → 新建证书** 上传 PEM 证书链及匹配的私钥。叶证书放在
+  首位，且至少包含一条 DNS SAN。上传后，控制台展示服务端从叶证书读取的域名。
 
 在替换证书就绪前，自签叶证书会继续兜底（issue #132），HTTPS 不会中断。详见
 [SSL Certificate Management](../user-guide.md#ssl-certificate-management)。
@@ -58,7 +59,7 @@ WAF/缓存/路由规则、TLS 姿态与证书。
 名 SAN 证书）要服务多个站点的场景。证书落地为**未绑定**状态：没有属主站点、
 没有边缘节点在用，`status` 跟随自身有效期。之后：
 
-1. **上传** —— `POST /api/v1/certificates`，带 `domain`、`cert_pem` 与
+1. **上传** —— `POST /api/v1/certificates`，带 `cert_pem` 与
    `key_pem`（不带 `site_id`）。
 2. **逐个绑定站点** —— `POST /api/v1/certificates/{id}/bindings`，带
    `{"site_id": "…"}`。证书不覆盖站点主机名时绑定失败（`400`，列出未覆盖的
@@ -131,6 +132,19 @@ WAF/缓存/路由规则、TLS 姿态与证书。
 [API 参考的证书章节](../api.md#certificates)（含
 [GET /certificates/{cert_id}/usage](../api.md#get-certificatescert_idusage)）。
 
+### Hurricane Electric DNS-01
+
+添加或续期 ACME 证书时，选择 **DNS-01** 和 **Hurricane Electric**（`he`）。
+使用专用的 dns.he.net 账户，填写 `username`，并优先将 `password` 设为
+`$ENV:HE_Password`。在签发进程的环境中设置 `HE_Password`。
+启用双重验证（2FA）的账户无法使用此表单登录。
+
+直接填写的登录密码会以明文存入数据库的 `acme_dns_config`，可能出现在
+API 响应和备份中，并随配置发送给签发 agent。独立运行 Pingap 时，
+`dns_service_url` 中的字面密码会以明文写入配置文件或 etcd。
+该提供商通过 dns.he.net HTML 管理表单操作 TXT 记录，仅提供尽力支持。
+页面改动可能导致区域发现或记录操作失败。
+
 ### Sharing certificates between sites
 
 一张泛域名或多主机名证书可以服务多个站点。证书保持唯一**属主**（创建时所在的
@@ -158,6 +172,38 @@ WAF/缓存/路由规则、TLS 姿态与证书。
 详见：[Sharing certificates between sites](../user-guide.md#sharing-certificates-between-sites)。
 
 ## Origin Pools & Routes（源站池与路由）
+
+### 反向代理信任（Reverse-Proxy Trust）
+
+站点位于 CDN 或反向代理（Cloudflare、nginx、负载均衡）之后时，TCP 对端是代理而非
+访客。在 Basic 页开启「反向代理信任」后，客户端 IP 从可信请求头解析：
+
+| 设置 | 说明 |
+|------|------|
+| 前端存在 CDN / 反向代理 | 开启基于请求头的客户端 IP 解析 |
+| 信任的请求头 | 承载客户端 IP 的请求头。默认 `X-Forwarded-For`；`CF-Connecting-IP`、`X-Real-IP`、`True-Client-IP` 为预设，**自定义…** 可填 CDN 实际设置的任意头（如 `cdn-src-ip`） |
+| 仅信任最近一跳 | 只取 `X-Forwarded-For` 最右侧的值，其余丢弃；对其他请求头不生效 |
+| 代理信任 IP 范围 | 允许设置可信头的直连地址/CIDR（或 IP 组）；留空表示完全不信任 |
+
+开启后，IP 拉黑、CC 防护、访问规则与日志中的客户端 IP 均取自该头。只有**所有**请求
+确实经过代理时才可开启，否则访客可自行伪造该头冒充 IP。
+
+**自定义信任头。** CDN 不使用四个预设之一（例如设置的是 `CDN-Src-IP`）时，选择
+**自定义…** 并填入头名：保存时去空格并转小写，必须是长度不超过 64 的合法 HTTP
+请求头名，且按**单值**读取——同一请求出现两次该头时回退为 TCP 对端地址。无法承载
+客户端 IP 的名称会以 `400` 拒绝：逐跳与分帧头（`connection`、`transfer-encoding`、
+`host`、`content-length` 等）、凭证类头（`authorization`、`cookie`、`set-cookie`）
+以及标准 `forwarded` 头。`forwarded` 被拒是因为数据面不解析其 `for=` 语法；请改用
+`X-Forwarded-For`（同样的信息、事实标准格式）。清空该字段（或关闭信任）会重置为
+`X-Forwarded-For`。
+
+**必须配置可信对端。** 只有直连 TCP 对端落在信任范围内时该头才被采信；其他连接一律
+使用自身地址、忽略该头。因此：
+
+- 范围要列出真正连到边缘的那一跳——Cloudflare 前端用内置 IP 组，内部负载均衡用其
+  所在子网。
+- 范围应尽量收窄。过宽的范围（`0.0.0.0/0`、整个云区域）会让其中任意主机伪造该头、
+  冒充访客 IP，IP 拉黑与 CC 防护随之失效。
 
 ### 出站代理头（Forwarded headers）
 
@@ -463,6 +509,15 @@ pingwaf-tunnel status [--config PATH]
 因此：源站若以 brotli 或 zstd 压缩响应（此前会被整体透传、替换不生效），现在
 替换照常工作。
 详见：[Response Body Replacement](../user-guide.md#response-body-replacement)。
+
+## 缓存与响应压缩（Cache & response compression）
+
+站点可在控制台 **缓存 → 响应压缩** 开启按站点的响应压缩：客户端支持 gzip、Brotli 或 Zstandard 时，边缘压缩符合条件的响应。开关默认关闭，与缓存规则无关（缓存命中时同样生效）。
+
+- `no-transform`、`206`/`Content-Range` 与 `text/event-stream` 响应不压缩（事件流被压缩器缓冲会延迟推送）。
+- 普通响应补 `Vary: Accept-Encoding`，避免共享缓存把未压缩响应复用给接受压缩的客户端。
+- 压缩可能放大 BREACH 类侧信道：响应中同时含机密信息和用户可控输入时请保持关闭。
+- 配置经 `PUT /sites/{site_id}/cache/settings` 的 `response_compression_enabled` 字段保存。
 
 ## 安全相关摘要（Security）
 

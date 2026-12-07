@@ -1552,6 +1552,10 @@
         "other": "其他类型",
         "html": "HTML 页面"
       },
+      "compressionTitle": "响应压缩",
+      "compressionSwitch": "在边缘压缩响应",
+      "compressionHint": "客户端支持时，使用 gzip、Brotli 或 Zstandard 压缩符合条件的响应。无论是否开启缓存均可使用。",
+      "compressionSaved": "响应压缩设置已保存",
       "imageOptimTitle": "图片优化",
       "imageOptimHint": "把 JPEG / PNG 响应重新编码为浏览器已支持且更小的格式。在缓存之后执行：命中缓存直接返回已存内容，未命中则在返回前优化。",
       "imageOptimSwitch": "返回时优化图片",
@@ -3036,7 +3040,7 @@
       "renewFailed": "续期失败",
       "deleteFailed": "删除证书失败",
       "dnsProviderHint": "选择 DNS 服务商可自动完成 DNS 验证；留空则需手动添加 TXT 记录。",
-      "certPemHint": "PEM 格式的证书链，需包含中间证书。",
+      "certPemHint": "粘贴 PEM 证书链，叶证书放在首位。域名从叶证书的 DNS SAN 自动读取。",
       "keyPemHint": "PEM 格式的私钥。私钥只写不可读，上传后无法再次查看。",
       "event_created": "证书已创建",
       "event_renewal_requested": "已请求续期",
@@ -3054,6 +3058,7 @@
       "eventDetails": "详情",
       "dnsConfigLabel": "DNS 服务商凭据",
       "dnsConfigHint": "以键值对形式传给服务商 API（如 token、access_key_id、access_key_secret）；填写 `endpoint` 可覆盖默认 API 地址。",
+      "dnsConfigHeHint": "添加 dns.he.net 账户的 username 和 password。签发节点会自动查找托管区域。",
       "dnsConfigRoute53Hint": "填写 hosted_zone_id 以选择公有托管区域，留空则自动发现。代理从运行环境获取 AWS 凭证，例如 EC2 实例角色。",
       "dnsProviderNone": "请选择服务商",
       "issuerAgent": "签发节点",
@@ -3614,7 +3619,18 @@
         "headerXff": "X-Forwarded-For（默认）",
         "headerRealIp": "X-Real-IP",
         "headerCf": "CF-Connecting-IP（Cloudflare）",
-        "headerTrueClient": "True-Client-IP"
+        "headerTrueClient": "True-Client-IP",
+        "headerCustom": "自定义…",
+        "headerCustomLabel": "自定义请求头名称",
+        "headerCustomHint": "填写 CDN 实际设置的任意请求头名，例如 cdn-src-ip。保存时自动去空格并转小写；数据面按单值读取该头。",
+        "lastHopXffOnly": "仅对 X-Forwarded-For 生效：自定义头按单值读取，出现重复头时回退为连接地址。",
+        "headerErrors": {
+          "empty": "请填写 CDN 用于携带客户端 IP 的请求头名称",
+          "tooLong": "请求头名称最多 64 个字符",
+          "invalidChars": "请求头名称只能包含字母、数字与 !#$%&'*+-.^_`|~",
+          "denied": "该请求头不能用于解析客户端 IP：它属于逐跳、分帧或凭证类请求头",
+          "forwarded": "标准 Forwarded 头不被解析——请改用 X-Forwarded-For"
+        }
       },
       "downstreamTimeout": {
         "title": "下游超时",
@@ -3678,6 +3694,12 @@
     "notFound": {
       "title": "页面不存在",
       "description": "您访问的页面不存在或已被移动。",
+      "backToDashboard": "返回概览"
+    },
+    "routeError": {
+      "title": "页面出错了",
+      "description": "控制台遇到未预期的错误。请刷新页面，或返回概览后重试。",
+      "reload": "刷新页面",
       "backToDashboard": "返回概览"
     },
     "pathExceptions": {

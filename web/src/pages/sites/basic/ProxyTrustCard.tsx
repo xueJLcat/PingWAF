@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Card, CardBody, CardHeader } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
+import { Input } from '@/components/ui/Input'
 import { Textarea } from '@/components/ui/Textarea'
 import { Select } from '@/components/ui/Select'
 import { Switch } from '@/components/ui/Switch'
@@ -13,7 +14,15 @@ import { errorMessage } from '@/api/errors'
 import { useCanWrite } from '@/hooks'
 import { useRegisterUnsaved } from '@/hooks/useUnsavedGuard'
 import type { IpGroupResponse, Site } from '@/api/types'
-import { parseTrustedRanges, TRUSTED_HEADER_OPTIONS } from './types'
+import {
+  isTrustedHeaderPreset,
+  normalizeTrustedHeader,
+  parseTrustedRanges,
+  TRUSTED_HEADER_CUSTOM,
+  TRUSTED_HEADER_CUSTOM_OPTION,
+  TRUSTED_HEADER_OPTIONS,
+  trustedHeaderIssue,
+} from './types'
 
 const sameIds = (a: string[], b: string[]) =>
   [...a].sort().join(',') === [...b].sort().join(',')
@@ -24,6 +33,11 @@ const sameIds = (a: string[], b: string[]) =>
  * address instead of the TCP peer. The trust scope is the union of the
  * hand-entered CIDRs and the ranges of the referenced IP groups (e.g. the
  * built-in Cloudflare subscription).
+ *
+ * The header is either one of the four presets or any other name the CDN
+ * uses (`cdn-src-ip`, …) — the data plane reads whatever name the site
+ * stores, so the custom entry only has to satisfy the server's name
+ * validation.
  */
 export function ProxyTrustCard({
   site,
@@ -36,10 +50,20 @@ export function ProxyTrustCard({
   const toast = useToast()
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
+  const storedHeader = site.trusted_header || 'x-forwarded-for'
+  const storedIsPreset = isTrustedHeaderPreset(storedHeader)
   const [enabled, setEnabled] = useState(site.trust_proxy_headers)
-  const [header, setHeader] = useState(
-    site.trusted_header || 'x-forwarded-for',
+  // A stored header outside the presets opens in custom mode with the value
+  // already in the input; a preset keeps the dropdown on that preset.
+  const [custom, setCustom] = useState(!storedIsPreset)
+  const [preset, setPreset] = useState(
+    storedIsPreset ? storedHeader : 'x-forwarded-for',
   )
+  const [customHeader, setCustomHeader] = useState(
+    storedIsPreset ? '' : storedHeader,
+  )
+  const header = custom ? customHeader : preset
+  const headerIssue = enabled ? trustedHeaderIssue(header) : null
   const [lastHop, setLastHop] = useState(site.trust_last_hop)
   const [ranges, setRanges] = useState(
     site.trusted_proxy_ranges.join('\n'),
@@ -59,10 +83,13 @@ export function ProxyTrustCard({
           ...parsedRanges,
           ...selectedGroups.flatMap((g) => g.ip_ranges),
         ]).size
+  // `trust_last_hop` only exists for the comma-separated X-Forwarded-For
+  // chain; every other header is read as a single address.
+  const lastHopApplies = normalizeTrustedHeader(header) === 'x-forwarded-for'
 
   const dirty =
     enabled !== site.trust_proxy_headers ||
-    header !== (site.trusted_header || 'x-forwarded-for') ||
+    header !== storedHeader ||
     lastHop !== site.trust_last_hop ||
     ranges !== site.trusted_proxy_ranges.join('\n') ||
     !sameIds(groupIds, savedGroupIds)
@@ -73,7 +100,7 @@ export function ProxyTrustCard({
     mutationFn: (parsedRanges: string[]) =>
       sitesApi.update(site.id, {
         trust_proxy_headers: enabled,
-        trusted_header: enabled ? header : '',
+        trusted_header: enabled ? normalizeTrustedHeader(header) : '',
         trust_last_hop: lastHop,
         trusted_proxy_ranges: parsedRanges,
         trusted_proxy_group_ids: groupIds,
@@ -106,19 +133,54 @@ export function ProxyTrustCard({
             <Select
               label={t('pages.basic.proxyTrust.header')}
               hint={t('pages.basic.proxyTrust.headerHint')}
-              value={header}
-              options={TRUSTED_HEADER_OPTIONS.map((o) => ({
-                value: o.value,
-                label: t(o.labelKey),
-              }))}
+              value={custom ? TRUSTED_HEADER_CUSTOM : preset}
+              options={[...TRUSTED_HEADER_OPTIONS, TRUSTED_HEADER_CUSTOM_OPTION].map(
+                (o) => ({
+                  value: o.value,
+                  label: t(o.labelKey),
+                }),
+              )}
               disabled={!canWrite}
-              onChange={(e) => setHeader(e.target.value)}
+              onChange={(e) => {
+                const value = e.target.value
+                if (value === TRUSTED_HEADER_CUSTOM) {
+                  // Open the input on the current selection instead of an
+                  // empty field, so the operator edits a plausible name.
+                  setCustom(true)
+                  setCustomHeader((current) => current || preset)
+                  return
+                }
+                // Back to a preset: the custom draft is dropped so a later
+                // switch to Custom… starts from the preset again.
+                setCustom(false)
+                setPreset(value)
+                setCustomHeader('')
+              }}
             />
+            {custom && (
+              <Input
+                label={t('pages.basic.proxyTrust.headerCustomLabel')}
+                hint={t('pages.basic.proxyTrust.headerCustomHint')}
+                placeholder="cdn-src-ip"
+                value={customHeader}
+                disabled={!canWrite}
+                error={
+                  headerIssue && customHeader.trim() !== ''
+                    ? t(`pages.basic.proxyTrust.headerErrors.${headerIssue}`)
+                    : undefined
+                }
+                onChange={(e) => setCustomHeader(e.target.value)}
+              />
+            )}
             <Switch
               checked={lastHop}
-              disabled={!canWrite}
+              disabled={!canWrite || !lastHopApplies}
               label={t('pages.basic.proxyTrust.lastHop')}
-              description={t('pages.basic.proxyTrust.lastHopHint')}
+              description={
+                lastHopApplies
+                  ? t('pages.basic.proxyTrust.lastHopHint')
+                  : t('pages.basic.proxyTrust.lastHopXffOnly')
+              }
               onCheckedChange={setLastHop}
             />
             <PillMultiSelect
@@ -171,6 +233,14 @@ export function ProxyTrustCard({
               onClick={() => {
                 if (parsedRanges === null) {
                   setError(t('pages.basic.proxyTrust.rangesInvalid'))
+                  return
+                }
+                // Mirror the server's name validation here so a typo is
+                // reported next to the field instead of as a 400 round-trip.
+                if (enabled && headerIssue) {
+                  setError(
+                    t(`pages.basic.proxyTrust.headerErrors.${headerIssue}`),
+                  )
                   return
                 }
                 setError(null)

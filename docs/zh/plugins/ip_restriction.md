@@ -51,6 +51,8 @@ ip_list = ["1.2.3.4", "203.0.113.0/24"]
 trusted_proxies = ["10.0.0.0/8"]
 ```
 
+通过双栈监听（`[::]:80`）接入的 IPv4 客户端，地址是 `::ffff:1.2.3.4`。它按 `1.2.3.4` 匹配、记录和计数，`ip_list` 和 `trusted_proxies` 里的 IPv4 条目对它同样生效。
+
 ## 响应
 
 | Situation | Status | Body |

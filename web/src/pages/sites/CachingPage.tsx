@@ -418,6 +418,17 @@ export function CachingPage() {
     onError: (e) => setPolicyError(errorText(e)),
   })
 
+  const saveCompression = useMutation({
+    mutationFn: (enabled: boolean) =>
+      cachingApi.updateSettings(siteId, { response_compression_enabled: enabled }),
+    onSuccess: (next) => {
+      queryClient.setQueryData<CacheSettings>(cacheKeys.settings(siteId), next)
+      toast.success(t('pages.caching.compressionSaved'))
+      invalidate()
+    },
+    onError: (e) => toast.error(t('pages.caching.actionFailed'), errorText(e)),
+  })
+
   /* ── Image optimization ────────────────────────────────────────────── */
   const imageOptimSeed = settings
     ? JSON.stringify(settings.image_optimization ?? DEFAULT_IMAGE_OPTIMIZATION)
@@ -1304,6 +1315,23 @@ export function CachingPage() {
             </CardBody>
           </Card>
 
+
+          <Card className="mb-4">
+            <CardHeader title={t('pages.caching.compressionTitle')} />
+            <CardBody>
+              {settings ? (
+                <Switch
+                  checked={settings.response_compression_enabled ?? false}
+                  disabled={!canWrite || saveCompression.isPending}
+                  onCheckedChange={(enabled) => saveCompression.mutate(enabled)}
+                  label={t('pages.caching.compressionSwitch')}
+                  description={t('pages.caching.compressionHint')}
+                />
+              ) : (
+                <Skeleton className="h-10 w-full" />
+              )}
+            </CardBody>
+          </Card>
 
           {/* ── Image optimization (image_optim plugin) ─────────────── */}
           <Card className="mb-4">

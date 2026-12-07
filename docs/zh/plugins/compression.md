@@ -61,6 +61,7 @@ min_length = 1024
 ## 使用说明
 
 - 下游模式不看 `Content-Type`；pingora 模块有自己的规则。需要显式控制时用上游模式。
-- 本插件对 `Accept-Encoding` 做子串检测，因此 `x-gzip` 可能启用 gzip，且不处理 `q=0`。若对客户端重要，请在前面放 [`accept_encoding`](accept_encoding.md) 规范化请求头。
+- 本插件按 token 边界匹配 `Accept-Encoding` 并处理 `q=0`，因此 `x-gzip` 不会启用 gzip，`gzip;q=0` 视为不接受。
+- 下游模式对 `no-transform`、`206`/`Content-Range` 与 `text/event-stream` 不压缩，并为普通响应补 `Vary: Accept-Encoding`，避免共享缓存把未压缩响应复用给接受压缩的客户端。
 - 压缩已压缩格式（JPEG、PNG、MP4、`.gz`）浪费 CPU。上游模式的 content-type 列表会处理；下游模式依赖上游 `Content-Type` 正确。
 - Brotli 超过 level 9、zstd 超过 level 12 对动态响应收益很小但很吃 CPU。两者用 4–6 是合理默认。

@@ -9,6 +9,7 @@ use rcgen::{
 };
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
+use x509_parser::extensions::GeneralName;
 
 /// Longest CA lifetime accepted, in days (ten years).
 pub const MAX_CA_DAYS: i64 = 3650;
@@ -48,6 +49,8 @@ pub struct KeyMaterial {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertMeta {
     pub subject_dn: String,
+    pub issuer_dn: String,
+    pub dns_names: Vec<String>,
     pub common_name: Option<String>,
     pub organization: Option<String>,
     /// Lowercase hex, no separators.
@@ -177,6 +180,17 @@ pub fn parse_cert_meta(cert_pem: &str) -> Result<CertMeta, MtlsError> {
     let common_name = first_attr(cert.subject().iter_common_name());
     let organization = first_attr(cert.subject().iter_organization());
     let subject_dn = cert.subject().to_string();
+    let dns_names = cert
+        .subject_alternative_name()
+        .ok()
+        .flatten()
+        .into_iter()
+        .flat_map(|san| &san.value.general_names)
+        .filter_map(|name| match name {
+            GeneralName::DNSName(name) => Some((*name).to_string()),
+            _ => None,
+        })
+        .collect();
     let serial = hex::encode(cert.raw_serial());
     // SHA-256 over the whole DER certificate, the fingerprint OpenSSL prints
     // and the one pingora reports as the peer's `cert_digest`; hashing only
@@ -190,6 +204,8 @@ pub fn parse_cert_meta(cert_pem: &str) -> Result<CertMeta, MtlsError> {
 
     Ok(CertMeta {
         subject_dn,
+        issuer_dn: cert.issuer().to_string(),
+        dns_names,
         common_name,
         organization,
         serial,
