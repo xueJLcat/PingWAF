@@ -216,7 +216,16 @@ impl Host {
         .await??;
         view.check_upstreams().await?;
         let failures = view.tls_failures.clone();
-        if self.state.publish_with_failures(pending, view, failures)?
+        let policies = pending.candidate().sites().iter()
+            .filter(|(_, envelope)| envelope.ingress.is_some())
+            .filter_map(|(id, _)| view.rules.site(*id))
+            .map(|site| site.rules.as_ref())
+            .filter(|rules| rules.status == pingwaf_agent::cache::SiteStatus::Active);
+        let published_view = view.clone();
+        let policies: Vec<_> = policies.collect();
+        if self.cache.publish_managed_auto_ban(policies.into_iter(), || {
+            self.state.publish_with_failures(pending, published_view, failures)
+        })?
             && let Some(forwarding) = self.state.forwarding()
         {
             forwarding.run(|view| view.refresh_upstreams()).await;

@@ -1657,6 +1657,8 @@ pub struct RuleCache {
     /// Dynamically blocked IPs: key = "site_id:ip"
     blocked_ips: DashMap<String, BlockedIpEntry>,
     waf_auto_ban_counters: Mutex<AutoBanCounters>,
+    /// Effective policies for custom listeners, which are absent from the default route cache.
+    managed_auto_ban: Mutex<HashMap<Arc<str>, proto::WafAutoBan>>,
     /// Secondary index over the CIDR entries of `blocked_ips`, keyed by site
     /// id, with the nets pre-parsed. The lookup slow path walks only this —
     /// per-site and parse-free — instead of scanning the whole map.
@@ -1714,6 +1716,7 @@ impl RuleCache {
             inner: ArcSwap::new(Arc::new(CachedRules::default())),
             blocked_ips: DashMap::new(),
             waf_auto_ban_counters: Mutex::new(AutoBanCounters::default()),
+            managed_auto_ban: Mutex::new(HashMap::new()),
             cidr_index: DashMap::new(),
             cache_dir: cache_dir.clone(),
             agent_id,
@@ -2576,9 +2579,12 @@ impl RuleCache {
     ) -> Option<String> {
         let ip = normalize_mapped(ip.parse().ok()?).to_string();
         let key = format!("{site_id}:{ip}");
+        let managed = self.managed_auto_ban.lock().ok()?;
         let mut counters = self.waf_auto_ban_counters.lock().ok()?;
-        let site = self.get_site_rules_by_id(site_id)?;
-        let policy = effective_auto_ban(&site)?;
+        let policy = managed.get(site_id).copied().or_else(|| {
+            self.get_site_rules_by_id(site_id)
+                .and_then(|site| effective_auto_ban(&site))
+        })?;
         if self.blocked_reason(site_id, &ip).is_some()
             || !counters.record(&key, policy, Instant::now())
         {
@@ -2610,6 +2616,27 @@ impl RuleCache {
         self.mark_blocked_dirty();
         info!(site_id, ip, rule, detail, "WAF automatic IP ban created");
         Some(format!("{detail} unblocks_at={}", expiry.to_rfc3339()))
+    }
+
+    /// Serialize rule hits with publication so a superseded view cannot
+    /// reinstall its policy or leave bans behind after a policy change.
+    pub fn publish_managed_auto_ban<'a>(
+        &self,
+        sites: impl Iterator<Item = &'a SiteRules>,
+        publish: impl FnOnce() -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
+        let next: HashMap<_, _> = sites
+            .filter_map(|site| Some((site.site_id.clone(), effective_auto_ban(site)?)))
+            .collect();
+        let mut current = self.managed_auto_ban.lock().unwrap_or_else(|e| e.into_inner());
+        if !publish()? {
+            return Ok(false);
+        }
+        for (id, previous) in current.iter() {
+            self.reconcile_auto_ban(id, Some(*previous), next.get(id).copied());
+        }
+        *current = next;
+        Ok(true)
     }
 
     fn reconcile_auto_ban(
@@ -4746,6 +4773,44 @@ mod tests {
         assert_eq!(FailoverMode::from(1), FailoverMode::Open);
         assert_eq!(FailoverMode::from(2), FailoverMode::Closed);
         assert_eq!(FailoverMode::from(99), FailoverMode::Inherit);
+    }
+
+    #[test]
+    fn managed_auto_bans_follow_only_published_site_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = RuleCache::new(dir.path().to_owned(), "test".into()).unwrap();
+        let make_site = |id: &str, threshold| {
+            RuleCache::convert_bundle(&proto::RuleBundle {
+                site_id: id.into(),
+                waf: Some(proto::WafConfig {
+                    enabled: true,
+                    mode: 2,
+                    auto_ban: Some(proto::WafAutoBan {
+                        threshold,
+                        ..proto::WafAutoBan::LEGACY
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }, &GroupTable::default())
+        };
+        let a = make_site("a", 2);
+        let b = make_site("b", 1);
+        let ip = "192.0.2.7";
+        let hit = |id| cache.record_waf_block(id, ip, "gate");
+        cache.publish_managed_auto_ban([&a, &b].into_iter(), || Ok(true)).unwrap();
+        assert!(hit("a").is_none());
+        assert!(hit("b").is_some());
+        assert!(!cache.publish_managed_auto_ban([&b].into_iter(), || Ok(false)).unwrap());
+        assert!(hit("a").is_some());
+        let changed = make_site("a", 3);
+        cache.publish_managed_auto_ban([&changed, &b].into_iter(), || Ok(true)).unwrap();
+        assert!(cache.blocked_reason("a", ip).is_none());
+        assert!(cache.blocked_reason("b", ip).is_some());
+        assert!(hit("a").is_none());
+        cache.publish_managed_auto_ban(std::iter::empty(), || Ok(true)).unwrap();
+        assert!(cache.blocked_reason("b", ip).is_none());
+        assert!(hit("b").is_none());
     }
 
     #[test]
