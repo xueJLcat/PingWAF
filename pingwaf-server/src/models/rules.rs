@@ -131,6 +131,7 @@ pub mod rules {
         /// seed rules without a managed counterpart — those travel to the
         /// data plane as ordinary custom rules.
         pub managed_rule_id: Option<String>,
+        pub skip_rule_id: Option<String>,
         pub created_at: DateTimeUtc,
         pub updated_at: DateTimeUtc,
     }

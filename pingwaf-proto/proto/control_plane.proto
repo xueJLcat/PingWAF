@@ -940,6 +940,23 @@ message WafConfig {
   // a per-site WAF setting, not a downstream connection timeout: downstream
   // timeouts belong to the listener and cannot vary per host.
   uint32 body_stage_timeout_secs = 45;
+  // Absent on older control planes, whose implicit policy was 1 hit / 600s.
+  WafAutoBan auto_ban = 46;
+  // Separate from custom_rules so older agents can never interpret a
+  // scoped exception as an unconditional WAF allow.
+  repeated WafRuleException rule_exceptions = 47;
+}
+
+message WafAutoBan {
+  bool enabled = 1;
+  uint32 window_secs = 2;
+  uint32 threshold = 3;
+  uint32 duration_secs = 4;
+}
+
+message WafRuleException {
+  string target_rule_id = 1;
+  string expression = 2;
 }
 
 enum WafMode {
@@ -1527,9 +1544,8 @@ message LogEntry {
   // Upstream info
   string upstream_addr = 40;
   uint64 upstream_latency_ms = 41;
-  // Status returned by the origin. When no origin was contacted (WAF block,
-  // challenge, cache hit, edge error) the data plane repeats `response_status`
-  // so consumers always have a final status to show.
+  // Status returned by the origin. Zero indicates no recorded upstream status.
+  // Older agents may repeat response_status when upstream_addr is empty.
   uint32 upstream_status = 42;
 
   // WAF info

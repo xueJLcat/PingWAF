@@ -238,7 +238,7 @@ export function formatRelative(
 
 /** `2026-09-25T10:30:00Z` → the `YYYY-MM-DDTHH:mm` shape `<input type=datetime-local>` wants. */
 export function toLocalInputValue(value: Date | null | undefined): string {
-  if (!value) return ''
+  if (!value || Number.isNaN(value.getTime())) return ''
   const pad = (n: number) => String(n).padStart(2, '0')
   return (
     `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}` +

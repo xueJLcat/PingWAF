@@ -81,6 +81,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .extern_path(".pingwaf.AcmeChallengeType", "crate::ssl_fields::AcmeChallengeType")
         .build_server(true)
         .build_client(true)
+        .type_attribute(
+            "WafAutoBan",
+            "#[derive(serde::Serialize, serde::Deserialize)]",
+        )
+        .type_attribute(
+            "WafRuleException",
+            "#[derive(serde::Serialize, serde::Deserialize)]",
+        )
         .compile_protos(&protos, &includes)?;
 
     Ok(())

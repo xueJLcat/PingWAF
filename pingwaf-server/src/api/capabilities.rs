@@ -45,6 +45,27 @@ use crate::api::error::ApiError;
 
 /// Minimum agent version that understands an optional path scope attached to an
 /// access or identity rule (IP / geo / basic-auth / OIDC).
+/// First release that supports a per-site automatic ban policy.
+pub const MIN_AGENT_WAF_AUTO_BAN: &str = "0.33.30";
+
+pub fn auto_ban_requirements(
+    policy: &pingwaf_proto::WafAutoBan,
+) -> Vec<ScopeRequirement> {
+    if policy.is_legacy_behavior() {
+        return Vec::new();
+    }
+    vec![ScopeRequirement {
+        min: MIN_AGENT_WAF_AUTO_BAN,
+        label: "WAF automatic IP ban policy",
+    }]
+}
+
+/// First release that supports scoped WAF rule exceptions.
+pub const WAF_RULE_EXCEPTION_REQUIREMENT: ScopeRequirement = ScopeRequirement {
+    min: "0.33.30",
+    label: "WAF rule exceptions",
+};
+
 /// First agent version that understands the compact IP-group bundle: the
 /// ranges arrive once in `SiteConfig.ip_groups` and each site references them
 /// by key, instead of repeating a large global group in every site bundle.
@@ -325,6 +346,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_ban_policy_requires_the_first_supporting_agent_release() {
+        assert!(auto_ban_requirements(&pingwaf_proto::WafAutoBan::LEGACY)
+            .is_empty());
+        let requirements =
+            auto_ban_requirements(&pingwaf_proto::WafAutoBan::RECOMMENDED);
+        assert_eq!(requirements.len(), 1);
+        assert!(!version_supports("0.33.29", requirements[0].min));
+        assert!(version_supports("0.33.30", requirements[0].min));
+    }
+
+    #[test]
+    fn rule_exceptions_require_the_first_supporting_agent_release() {
+        let minimum = WAF_RULE_EXCEPTION_REQUIREMENT.min;
+        assert!(!version_supports("0.33.29", minimum));
+        assert!(version_supports("0.33.30", minimum));
+    }
 
     #[test]
     fn version_ordering_matches_release_order() {

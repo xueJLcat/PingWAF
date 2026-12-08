@@ -32,6 +32,18 @@ describe('buildLogsDrillDownUrl', () => {
     expect(spanMs).toBe(24 * 3600_000)
   })
 
+  it('keeps the exact analytics bounds for a block-event drill-down', () => {
+    const range = { from: '2026-10-22T04:32:18.135Z', to: '2026-10-23T04:32:18.135Z' }
+    const p = params(buildLogsDrillDownUrl({
+      tab: 'security', q: 'client_ip:203.0.113.8 action:block', hours: 24, siteId: 'site-1', range,
+    }, now))
+    expect(p.get('q')).toBe('client_ip:203.0.113.8 action:block')
+    expect(p.get('tab')).toBe('security')
+    expect(p.get('site_id')).toBe('site-1')
+    expect(fromLocalInputValue(p.get('from')!)).toBe(range.from)
+    expect(fromLocalInputValue(p.get('to')!)).toBe(range.to)
+  })
+
   it('scopes to a site only when one is given', () => {
     const scoped = params(
       buildLogsDrillDownUrl({ tab: 'access', q: 'client_ip:1.2.3.4', hours: 1, siteId: 'site-1' }, now),

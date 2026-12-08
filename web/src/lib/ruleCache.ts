@@ -39,7 +39,14 @@ export function applyRuleToPage(
   if (!page) return undefined
   return {
     ...page,
-    items: page.items.map((r) => (r.id === saved.id ? saved : r)),
+    // Writes return the stored row. Keep the target name from the list
+    // until the invalidated query fetches the latest read view.
+    items: page.items.map((r) => {
+      if (r.id !== saved.id) return r
+      return saved.skip_rule_id && saved.skip_rule_name === undefined
+        ? { ...saved, skip_rule_name: r.skip_rule_name }
+        : saved
+    }),
   }
 }
 

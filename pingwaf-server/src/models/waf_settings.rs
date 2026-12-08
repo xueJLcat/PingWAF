@@ -38,6 +38,7 @@ pub struct Model {
     /// is read as "use the default" so an out-of-band row cannot disable the
     /// bound altogether.
     pub body_stage_timeout_secs: i32,
+    pub auto_ban: Json,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

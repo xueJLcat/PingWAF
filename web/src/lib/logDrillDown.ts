@@ -20,6 +20,8 @@ export interface LogDrillDown {
   hours: number
   /** Site to scope to; omit for the cross-site view. */
   siteId?: string | null
+  /** Actual bounds used by analytics, when available. */
+  range?: { from?: string; to?: string }
 }
 
 /**
@@ -32,15 +34,14 @@ export interface LogDrillDown {
  * bug this helper exists to prevent.
  */
 export function buildLogsDrillDownUrl(
-  { tab, q, hours, siteId }: LogDrillDown,
+  { tab, q, hours, siteId, range }: LogDrillDown,
   now: Date = new Date(),
 ): string {
   const params = new URLSearchParams({ tab, q, preset: String(hours) })
   if (siteId) params.set('site_id', siteId)
-  // Same local `YYYY-MM-DDTHH:mm` shape the logs page's pickers use, so the
-  // window survives the round trip through `fromLocalInputValue`.
-  params.set('to', toLocalInputValue(now))
-  params.set('from', toLocalInputValue(new Date(now.getTime() - hours * 3600_000)))
+  // Preserve the analytics query boundaries, including seconds and zone.
+  params.set('to', range?.to ?? toLocalInputValue(now))
+  params.set('from', range?.from ?? toLocalInputValue(new Date(now.getTime() - hours * 3600_000)))
   return `/logs?${params.toString()}`
 }
 

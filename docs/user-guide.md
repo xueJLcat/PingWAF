@@ -27,8 +27,12 @@ The dashboard provides:
 - **Sites**: Manage protected websites
 - **Agents**: Monitor connected data-plane agents
 - **Logs**: Security events and access logs
-- **Account**: Profile, password, personal API keys and (for
-  administrators) user management
+- **Console authentication** (administrators): console accounts, roles and
+  future sign-in policy
+- **Site authentication** (administrators): identity providers and visitor
+  accounts used by protected sites
+- **API keys**: personal API credentials; profile, password and passkeys live
+  in the top-right **Account settings** menu
 - **Settings**: Elasticsearch, global preferences, origin certificate verification, control-plane HTTPS. Administrator-only pages (**Config versions**, **Lifecycle**) redirect other roles to the dashboard. System observation lives on the dedicated **/system** page (admin-only, from the account dropdown) rather than the settings page.
 - **Config versions**: every configuration snapshot, with per-table diff and rollback
 
@@ -1155,6 +1159,15 @@ The compiled challenge scripts are injected at
 `{{ challenge_scripts | safe }}`; the required DOM ids and the no-`<script>`
 rule are described under [Challenges](#challenges-cc-protection).
 
+### Automatic bans after WAF blocks
+
+Under **Site → Protection → WAF**, configure how many blocked requests from
+one source IP trigger a temporary ban. Each Agent counts blocks for the site
+over the configured window. A ban expires at the configured time even if more
+requests arrive while it is active. Upgrade existing Agents before changing
+the policy. Existing sites keep the previous 600-second ban after one block
+until you change the settings. New sites start with automatic bans disabled.
+
 ## Log Management
 
 ### Viewing Logs
@@ -1174,12 +1187,22 @@ download. Security-log exports contain the displayed security events.
 **Security Events**: `Logs → Security`
 - Filtered by site, rule, action, time range
 - Shows matched rule, client IP, request details
+- Use **Quick Allow** on a WAF block event with an identified rule to create
+  an exception. Review the rule name and prefilled request conditions before
+  saving. Matching requests skip that rule. Other WAF checks still apply.
+  Manage the saved exception in the site's custom rules list. Upgrade the
+  serving Agents before creating exceptions.
 
 **Access Logs**: `Logs → Access`
 - All proxied requests with timing information
 - Filter by status code, path, client IP
+- The response status is what the client received. Upstream status is shown
+  when the log records an origin address and status.
 - Request headers and a body preview (up to 8 KiB by default — `--max-body-log-size`, `0` disables body capture) are stored in PostgreSQL, so requests can be inspected from the dashboard without Elasticsearch. Headers are kept **verbatim**, including `Authorization`, `Cookie` and `Set-Cookie`, so treat the log store as a credential store: restrict database/Elasticsearch access, encrypt their backups, and keep the retention window as short as investigations allow — see [Log Retention](#log-retention).
 - Static-asset requests (path ending in a configured suffix) that triggered no security rule are not recorded when the deployment-wide filter is on — see [Log Retention](#log-retention). Requests that did trigger a rule always appear here
+
+Traffic and threat charts count recorded `block` events. An origin's 403 or
+429 is visible through the HTTP status filter.
 
 #### Unassigned (no Host header) traffic
 
@@ -1263,24 +1286,33 @@ Purge old logs manually:
 Logs → Purge (select age threshold)
 ```
 
-## Account & User Management
+## Authentication & API Keys
 
-**Account** is a top-level menu, separate from Settings. It holds the signed-in
-user's profile, password, API keys, and — for administrators — the user list.
+Authentication is split by domain:
+
+- **Platform → Console auth** (administrators) manages dashboard accounts and
+  the identities that may sign in to the console.
+- **Security Assets → Site auth** (administrators) manages the deployment-wide
+  OpenID Connect providers and visitor accounts that protected sites use.
+- **Platform → API keys** holds personal API credentials for every account.
+
+The old `/account` page forwards to these surfaces, including its former
+section hashes. Profile, password and passkeys stay in the top-right
+**Account settings** menu.
 
 ### Profile & Password
 
 Update your display name and email, or change your password (current password
 required; the new one must be at least 8 characters). Changing the password,
 or the email you sign in with, signs you out everywhere — including this
-browser — so you are asked to sign in again. Your personal API keys live on the
-same page: any account can mint keys for itself, but only an administrator's
-key can carry more than `read` (a non-administrator's request is silently
-narrowed to `read`).
+browser — so you are asked to sign in again. Your personal API keys live under
+**Platform → API keys**: any account can mint keys for itself, but only an
+administrator's key can carry more than `read` (a non-administrator's request
+is silently narrowed to `read`).
 
 ### User Management (administrators)
 
-Administrators see a **Users** card on the Account page:
+Administrators see a **Users** card on **Platform → Console auth**:
 
 - **Create** accounts with an email, initial password and role
 - **Disable** accounts — a disabled account cannot sign in, and its existing
@@ -1336,7 +1368,7 @@ key. An explicitly configured secret always wins.
 
 ### Adding Agents
 
-1. Generate an API key: **Account → API keys → Create**
+1. Generate an API key: **Platform → API keys → Create**
 2. Install the agent on the edge server:
    ```bash
    pingwaf agent --server-url https://control-plane:9090 --server-ca-cert /var/lib/pingwaf/data/grpc-ca.pem --api-key YOUR_KEY
@@ -2039,7 +2071,7 @@ Settings → MCP server
 
 Every deployment hosts an MCP (Model Context Protocol) endpoint at `/mcp` on the console origin, so external AI agents — Claude Code, IDE copilots, scripts — can inspect and operate the firewall. The Settings card shows the live endpoint, the tool inventory (write tools tagged), and copy-paste client snippets.
 
-To connect a client you need an API key (**Account → API keys**) with the `read` permission; add `write`, whose owner must be an administrator, for the two tools that change state. Then paste the card's JSON into the client, or for Claude Code run:
+To connect a client you need an API key (**Platform → API keys**) with the `read` permission; add `write`, whose owner must be an administrator, for the two tools that change state. Then paste the card's JSON into the client, or for Claude Code run:
 
 ```bash
 claude mcp add --transport http pingwaf https://waf.example.com:9080/mcp \

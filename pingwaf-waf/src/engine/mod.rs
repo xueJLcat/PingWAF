@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::normalize::ValueSource;
 use crate::normalize::{normalize_request, NormalizedRequest};
-use crate::rules::expression::{evaluate, EvalContext};
+use crate::rules::expression::{evaluate, EvalContext, Expression};
 use crate::rules::managed::{default_managed_rules, managed_rule_category};
 use crate::rules::signatures::{
     ci_backtick_interleaved, ci_chr_chain, crlf_header_injection_shaped,
@@ -236,6 +236,8 @@ pub struct WafEngineConfig {
     /// unlike managed rules, a custom rule's id never starts with
     /// `PINGWAF-`, so membership here is the only downgrade source.
     pub monitor_custom_rules: std::collections::HashSet<String>,
+    /// Request predicates that skip evaluation of one Stage-2 rule.
+    pub rule_exceptions: HashMap<String, Vec<Expression>>,
     /// Soft wall-clock ceiling for one inspection.
     ///
     /// Deep detection stops if it is exceeded and the verdict carries
@@ -275,6 +277,7 @@ impl Default for WafEngineConfig {
             monitor_managed_rules: std::collections::HashSet::new(),
             disabled_managed_rules: std::collections::HashSet::new(),
             monitor_custom_rules: std::collections::HashSet::new(),
+            rule_exceptions: HashMap::new(),
             inspection_deadline: DEFAULT_INSPECTION_DEADLINE,
         }
     }
@@ -508,6 +511,7 @@ pub struct WafEngine {
     monitor_stacks: StackSet,
     monitor_managed_rules: std::collections::HashSet<String>,
     monitor_custom_rules: std::collections::HashSet<String>,
+    rule_exceptions: HashMap<String, Vec<Expression>>,
     inspection_deadline: Duration,
     /// Categories covered by a managed rule on the per-rule monitor switch.
     ///
@@ -610,6 +614,7 @@ impl WafEngine {
             monitor_stacks: config.monitor_stacks,
             monitor_managed_rules: config.monitor_managed_rules.clone(),
             monitor_custom_rules: config.monitor_custom_rules.clone(),
+            rule_exceptions: config.rule_exceptions.clone(),
             inspection_deadline: config.inspection_deadline,
             fast_path_monitored,
         }
@@ -1667,7 +1672,14 @@ impl WafEngine {
             // Managed rules see the blocking-only score snapshot; custom
             // rules see the full aggregate.
             let rule_ctx = if is_managed { &block_ctx } else { &ctx };
-            if !evaluate(&rule.expression, rule_ctx) {
+            if !evaluate(&rule.expression, rule_ctx)
+                || (rule.action == RuleAction::Block
+                    && self.rule_exceptions.get(rule.id.as_ref()).is_some_and(
+                        |scopes| {
+                            scopes.iter().any(|scope| evaluate(scope, rule_ctx))
+                        },
+                    ))
+            {
                 continue;
             }
             let rule_monitored = self.rule_monitored(rule);
@@ -2744,6 +2756,77 @@ mod tests {
             Some("59cee22a-enforce"),
             "details: {}",
             v.details
+        );
+    }
+
+    #[test]
+    fn rule_exception_only_skips_the_target_for_matching_requests() {
+        use crate::rules::expression::parse_expression;
+        let rule = |id, expression| {
+            CompiledRule::compile(
+                id,
+                id,
+                expression,
+                RuleAction::Block,
+                3,
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let engine = WafEngine::new(&WafEngineConfig {
+            rules: vec![
+                rule("target", r#"http.request.uri.path starts_with "/sample""#),
+                rule("other", r#"http.request.uri.query eq "mode=other""#),
+            ],
+            rule_exceptions: HashMap::from([(
+                "target".to_string(),
+                vec![parse_expression(
+                    r#"http.request.uri.path eq "/sample" and http.request.method eq "GET""#,
+                ).unwrap()],
+            )]),
+            enable_managed_rules: false,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            engine.inspect(&req("GET", "/sample", "")).action,
+            WafAction::Pass
+        );
+        assert_eq!(
+            engine
+                .inspect(&req("POST", "/sample", ""))
+                .enforced_rule_id
+                .as_deref(),
+            Some("target"),
+        );
+        assert_eq!(
+            engine
+                .inspect(&req("GET", "/sample", "mode=other"))
+                .enforced_rule_id
+                .as_deref(),
+            Some("other"),
+        );
+    }
+
+    #[test]
+    fn rule_exception_can_target_a_managed_rule() {
+        use crate::rules::expression::parse_expression;
+        let engine = WafEngine::new(&WafEngineConfig {
+            enable_managed_rules: true,
+            rule_exceptions: HashMap::from([(
+                "PINGWAF-1010".to_string(),
+                vec![parse_expression(r#"http.request.uri.path eq "/sample""#)
+                    .unwrap()],
+            )]),
+            ..Default::default()
+        });
+        let mut request = req("GET", "/sample", "");
+        request.headers[0].1 = "sqlmap".into();
+        assert_eq!(engine.inspect(&request).action, WafAction::Pass);
+        request.path = "/other".into();
+        assert_eq!(
+            engine.inspect(&request).enforced_rule_id.as_deref(),
+            Some("PINGWAF-1010"),
         );
     }
 

@@ -65,6 +65,46 @@ key exchange is required, including for sites with a saved TLS 1.2 ceiling.
 
 ## [Unreleased]
 
+## [PingWAF 0.33.31] — 2026-12-08
+
+### Changed
+
+- **Console and site authentication are separate navigation domains.** The
+  former Account page is split into **Platform → Console auth** (dashboard
+  accounts), **Security Assets → Site auth** (site identity providers and
+  visitor accounts) and **Platform → API keys**. `/account` and its old
+  section hashes redirect to the matching page, with non-administrators sent
+  to their own API keys. The site access tab is now **Sign-in**, and its
+  "local account" wording is now **site visitor account**. No API, database
+  or session changes.
+
+## [PingWAF 0.33.30] — 2026-12-07
+
+### Added
+
+- **Per-site automatic WAF IP bans.** Configure the hit threshold, counting
+  window, and ban duration independently of request blocking. Existing sites
+  keep the one-hit, 600-second behavior until changed. New sites start with
+  automatic bans disabled. Changing the policy requires an Agent that supports
+  the configuration.
+- **Rule-scoped WAF exceptions from security events.** Open Quick Allow from
+  a WAF block event and review the linked rule and request conditions before
+  saving an exception. Matching requests skip the selected rule. Other WAF
+  checks still apply.
+
+### Fixed
+
+- **Block analytics use recorded security decisions.** Threat IPs, traffic
+  rankings, geographic threat markers and block trends count security events
+  with action `block`. Origin 403/429 responses remain visible in HTTP status
+  metrics. Threat IP links open Security Events with the same site and time
+  range, and edge-generated replies leave the upstream status blank.
+
+### Changed
+
+- **Logs open with 10 rows per page.** Access and security logs offer page
+  sizes of 10, 20, 50 and 100.
+
 ## [PingWAF 0.33.29] — 2026-12-07
 
 ### Fixed

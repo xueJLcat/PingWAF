@@ -44,7 +44,7 @@ export const analyticsApi = {
   topRules: (params: RangeQuery = {}) =>
     apiClient.get<TopRule[]>('/analytics/top-rules', { query: { limit: 10, ...params } }),
 
-  /** `blocked_only: true` filters to IPs that actually got blocked requests. */
+  /** `blocked_only: true` ranks IPs by recorded block events. */
   topIps: (params: TopIpsQuery = {}) =>
     apiClient.get<TopIp[]>('/analytics/top-ips', { query: { limit: 10, ...params } }),
 

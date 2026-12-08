@@ -4,7 +4,9 @@ use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, Value,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -59,17 +61,10 @@ const STATS_LIMIT: i64 = 20;
 pub struct CountryStat {
     pub country_code: String,
     pub requests: i64,
-    /// Requests the WAF refused in the same window (HTTP 403/429, the same
-    /// definition `analytics::top-ips` uses). Drives the globe's threat layer,
-    /// so the map can show where attacks come from next to where traffic does.
+    /// Recorded security block events in the same window.
+    /// Drives the globe's threat layer.
     pub blocked: i64,
 }
-
-/// WAF refusal, matching `analytics::BLOCKED_REQUESTS_FILTER` — one definition
-/// per surface so "blocked" cannot mean 403-only on one page and 403+429 on
-/// another.
-const BLOCKED_SQL: &str =
-    "COUNT(*) FILTER (WHERE status_code = 403 OR status_code = 429)";
 
 /// Routes contributed to `/api/v1`.
 pub fn routes() -> Router<AppState> {
@@ -103,32 +98,13 @@ async fn geo_stats(
 
     let since =
         chrono::Utc::now() - chrono::Duration::hours(STATS_WINDOW_HOURS);
-    let rows = query_all(
-        &state.db,
-        &format!(
-            "SELECT country_code, COUNT(*) AS requests, {BLOCKED_SQL} AS blocked \
-             FROM access_logs \
-             WHERE site_id = $1 AND timestamp >= $2 \
-               AND country_code IS NOT NULL AND country_code <> '' \
-             GROUP BY country_code ORDER BY requests DESC LIMIT $3"
-        ),
-        vec![id.into(), since.into(), STATS_LIMIT.into()],
+    country_stats(
+        &state,
+        "site_id = $1 AND timestamp >= $2",
+        vec![id.into(), since.into()],
+        STATS_LIMIT,
     )
-    .await?;
-
-    Ok(Json(
-        rows.iter()
-            .map(|row| CountryStat {
-                country_code: row
-                    .try_get::<String>("", "country_code")
-                    .unwrap_or_default(),
-                requests: row
-                    .try_get::<i64>("", "requests")
-                    .unwrap_or_default(),
-                blocked: row.try_get::<i64>("", "blocked").unwrap_or_default(),
-            })
-            .collect(),
-    ))
+    .await
 }
 
 /// `GET /api/v1/geo/global-stats`
@@ -153,13 +129,8 @@ async fn geo_global_stats(
 
     // Same visibility rule the config-push path uses: administrators see
     // everything, tenants see the sites they own.
-    let mut sql = format!(
-        "SELECT country_code, COUNT(*) AS requests, {BLOCKED_SQL} AS blocked \
-         FROM access_logs \
-         WHERE timestamp >= $1 \
-           AND country_code IS NOT NULL AND country_code <> ''"
-    );
-    let mut values: Vec<sea_orm::Value> = vec![since.into()];
+    let mut scope = "timestamp >= $1".to_string();
+    let mut values: Vec<Value> = vec![since.into()];
     if !current.is_admin() {
         let owned: Vec<site::Model> = site::Entity::find()
             .filter(site::Column::UserId.eq(current.id))
@@ -170,15 +141,38 @@ async fn geo_global_stats(
         }
         let placeholders: Vec<String> =
             (2..=owned.len() + 1).map(|n| format!("${n}")).collect();
-        sql.push_str(&format!(" AND site_id IN ({})", placeholders.join(",")));
+        scope
+            .push_str(&format!(" AND site_id IN ({})", placeholders.join(",")));
         for s in &owned {
             values.push(s.id.into());
         }
     }
-    sql.push_str(&format!(
-        " GROUP BY country_code ORDER BY requests DESC LIMIT ${}",
-        values.len() + 1
-    ));
+    country_stats(&state, &scope, values, limit).await
+}
+
+/// Apply the same time and site scope to traffic and security events.
+async fn country_stats(
+    state: &AppState,
+    scope: &str,
+    mut values: Vec<Value>,
+    limit: i64,
+) -> Result<Json<Vec<CountryStat>>, ApiError> {
+    let country_scope =
+        format!("{scope} AND country_code IS NOT NULL AND country_code <> ''");
+    let limit_parameter = values.len() + 1;
+    let sql = format!(
+        "WITH traffic AS ( \
+             SELECT country_code, COUNT(*) AS requests FROM access_logs \
+             WHERE {country_scope} GROUP BY country_code \
+         ), blocks AS ( \
+             SELECT country_code, COUNT(*) AS blocked FROM security_events \
+             WHERE {country_scope} AND action = 'block' GROUP BY country_code \
+         ) \
+         SELECT country_code, COALESCE(traffic.requests, 0) AS requests, \
+                COALESCE(blocks.blocked, 0) AS blocked \
+         FROM traffic FULL JOIN blocks USING (country_code) \
+         ORDER BY requests DESC, blocked DESC, country_code ASC LIMIT ${limit_parameter}"
+    );
     values.push(limit.into());
 
     let rows = query_all(&state.db, &sql, values).await?;

@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from 'react-router-dom'
 import { Plus, Trash, CaretUpDown, BracketsCurly } from '@phosphor-icons/react'
 import { Dialog } from '@/components/ui/Dialog'
 import { Button } from '@/components/ui/Button'
@@ -19,6 +20,7 @@ import {
 import { rulesApi, ruleKeys } from '@/api/rules'
 import { buildRulePayload, type RuleFormState } from '@/lib/ruleCache'
 import { siteKeys } from '@/api/sites'
+import { managedRulesApi, wafSettingsKeys } from '@/api/wafSettings'
 import {
   buildExpression,
   REQUEST_FIELDS,
@@ -90,6 +92,14 @@ export interface RuleDialogProps {
   presetTags?: string[]
   /** Expression pre-filled when the dialog is opened from a template. */
   presetExpression?: string
+  createPreset?: {
+    form: Pick<RuleFormState, 'name' | 'description' | 'action' | 'mode' | 'severity'>
+    conditions: ExpressionCondition[]
+    skipRuleId?: string
+    skipRuleName?: string
+    title: string
+    description: string
+  }
 }
 
 export function RuleDialog({
@@ -100,6 +110,7 @@ export function RuleDialog({
   rule,
   presetTags,
   presetExpression,
+  createPreset,
 }: RuleDialogProps) {
   const { t } = useTranslation()
   const toast = useToast()
@@ -119,7 +130,7 @@ export function RuleDialog({
   // (the supported "adjust state when props change" pattern) so the first paint
   // already shows the right values.
   const seedKey = open
-    ? JSON.stringify([rule?.id ?? 'new', presetExpression ?? '', presetTags ?? []])
+    ? JSON.stringify([rule?.id ?? 'new', presetExpression ?? '', presetTags ?? [], createPreset])
     : ''
   const [lastSeedKey, setLastSeedKey] = useState<string | null>(null)
   if (seedKey !== lastSeedKey) {
@@ -144,9 +155,10 @@ export function RuleDialog({
       } else {
         setForm({
           ...emptyForm(),
+          ...createPreset?.form,
           tags: presetTags ? [...presetTags] : [],
         })
-        setConditions([emptyCondition()])
+        setConditions(createPreset?.conditions ?? [emptyCondition()])
         setCombinator('and')
         setEditor(presetExpression ? 'raw' : 'builder')
         setRaw(presetExpression ?? '')
@@ -167,6 +179,23 @@ export function RuleDialog({
    * server rejects any other field for override rows.
    */
   const isManaged = Boolean(rule?.managed_rule_id)
+  const skipRuleId = rule?.skip_rule_id ?? createPreset?.skipRuleId
+  const managedTarget = skipRuleId?.startsWith('PINGWAF-') ?? false
+  const lookupTarget = open && Boolean(skipRuleId) && !rule && !createPreset?.skipRuleName
+  const managedRules = useQuery({
+    queryKey: wafSettingsKeys.managedRules(),
+    queryFn: managedRulesApi.list,
+    enabled: lookupTarget && managedTarget,
+  })
+  const targetRule = useQuery({
+    queryKey: ruleKeys.detail(siteId, skipRuleId ?? ''),
+    queryFn: () => rulesApi.get(siteId, skipRuleId ?? ''),
+    enabled: lookupTarget && !managedTarget,
+  })
+  const targetName = rule?.skip_rule_name ?? createPreset?.skipRuleName ??
+    (managedTarget ? managedRules.data?.find((entry) => entry.id === skipRuleId)?.name : targetRule.data?.name)
+  const targetPending = lookupTarget && (managedTarget ? managedRules.isPending : targetRule.isPending)
+  const relatedRuleLink = skipRuleId && `/sites/${siteId}/security/protection?tab=${managedTarget ? 'managed' : 'custom'}&rule=${encodeURIComponent(skipRuleId)}`
 
   const groupOptions = useMemo(
     () => [
@@ -179,6 +208,8 @@ export function RuleDialog({
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ruleKeys.all(siteId) })
     void queryClient.invalidateQueries({ queryKey: siteKeys.detail(siteId) })
+    void queryClient.invalidateQueries({ queryKey: wafSettingsKeys.posture(siteId) })
+    void queryClient.invalidateQueries({ queryKey: wafSettingsKeys.settings(siteId) })
   }
 
   const save = useMutation({
@@ -210,6 +241,10 @@ export function RuleDialog({
         setError(t('pages.waf.expressionRequired'))
         return
       }
+      if (skipRuleId && editor === 'builder' && conditions.some((condition) => !condition.value.trim())) {
+        setError(t('pages.waf.ruleExceptionIncomplete'))
+        return
+      }
       if (editor === 'builder' && conditions.length === 0) {
         setError(t('pages.waf.expressionRequired'))
         return
@@ -232,7 +267,8 @@ export function RuleDialog({
       setError(t('pages.waf.allowBlockConflict'))
       return
     }
-    save.mutate(buildRulePayload(rule, form, expression))
+    const payload = buildRulePayload(rule, form, expression)
+    save.mutate(!rule && skipRuleId ? { ...payload, skip_rule_id: skipRuleId } : payload)
   }
 
   const updateCondition = (index: number, patch: Partial<ExpressionCondition>) => {
@@ -244,20 +280,44 @@ export function RuleDialog({
       open={open}
       onClose={save.isPending ? () => undefined : onClose}
       size="lg"
-      title={rule ? t('pages.waf.editRule') : t('pages.waf.addRule')}
-      description={t('pages.waf.ruleDialogDescription')}
+      title={createPreset?.title ?? (skipRuleId
+        ? t('pages.waf.editRuleException')
+        : rule ? t('pages.waf.editRule') : t('pages.waf.addRule'))}
+      description={createPreset?.description ?? (skipRuleId ? undefined : t('pages.waf.ruleDialogDescription'))}
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={save.isPending}>
             {t('common.cancel')}
           </Button>
           <Button variant="primary" onClick={submit} loading={save.isPending}>
-            {rule ? t('common.save') : t('common.create')}
+            {rule ? t('common.save') : t(skipRuleId ? 'pages.waf.createRuleException' : 'common.create')}
           </Button>
         </>
       }
     >
       <div className="flex flex-col gap-4">
+        {skipRuleId && (
+          <section
+            aria-label={t('pages.waf.relatedRule')}
+            className="rounded-lg border border-line bg-recessed px-4 py-3"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-xs font-medium text-fg-subtle">{t('pages.waf.relatedRule')}</h3>
+                <p className="mt-1 break-words text-sm font-semibold text-fg-strong">
+                  {targetName || t(targetPending ? 'common.loading' : 'pages.waf.relatedRuleUnavailable')}
+                </p>
+                <p className="pw-mono mt-1 break-all text-xs text-fg-subtle">{skipRuleId}</p>
+              </div>
+              {targetName && relatedRuleLink && (
+                <Link to={relatedRuleLink} className="text-xs font-medium text-link hover:underline">
+                  {t('pages.waf.viewRelatedRule')}
+                </Link>
+              )}
+            </div>
+            <p className="mt-2 text-[13px] text-fg-subtle">{t('pages.waf.ruleExceptionEffect')}</p>
+          </section>
+        )}
         {isManaged && (
           <p className="rounded-md border border-brand/40 bg-brand-soft px-3 py-2 text-[13px] text-fg">
             {t('pages.waf.managedOverrideNotice')}
@@ -297,7 +357,7 @@ export function RuleDialog({
         <div>
           <div className="mb-2 flex items-center justify-between gap-3">
             <span className="text-[13px] font-medium text-fg">
-              {t('pages.waf.expression')}
+              {t(skipRuleId ? 'pages.waf.ruleExceptionConditions' : 'pages.waf.expression')}
             </span>
             <div className="flex items-center gap-1 rounded-md border border-line bg-recessed p-0.5">
               {(['builder', 'raw'] as const).map((mode) => (
@@ -401,7 +461,7 @@ export function RuleDialog({
                             }
                           />
                         </div>
-                      ) : field?.choices ? (
+                      ) : field?.choices && (!condition.value || field.choices.includes(condition.value)) ? (
                         <Select
                           aria-label={t('pages.waf.value')}
                           className="h-9"
@@ -479,72 +539,76 @@ export function RuleDialog({
         </div>
 
         {/* ── Enforcement ────────────────────────────────────────────── */}
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <Select
-            label={t('pages.waf.action')}
-            value={form.action}
-            options={RULE_ACTIONS.map((a) => ({ value: a, label: t(`actions.${a}`, a) }))}
-            disabled={isManaged}
-            onChange={(e) => {
-              const action = e.target.value
-              setForm((f) => {
-                // An allow rule is the exemption itself: neither block nor
-                // off can apply. Fall back to monitor and explain why.
-                const mode =
-                  isAllowBlockConflict(action, f.mode) ? ALLOW_FALLBACK_MODE : f.mode
-                return { ...f, action, mode }
-              })
-              setModeHint(
-                isAllowBlockConflict(action, form.mode)
-                  ? t('pages.waf.allowBlockFallback')
-                  : null,
-              )
-            }}
-          />
-          <Select
-            label={t('pages.waf.mode')}
-            value={form.mode}
-            // Everything before this field is read-only for a managed
-            // override, so the mode picker is the first control the dialog's
-            // own focus logic can land on.
-            autoFocus={isManaged}
-            hint={
-              form.action === 'allow'
-                ? t('pages.waf.allowModeHint')
-                : t('pages.waf.ruleModeHint')
-            }
-            options={RULE_MODES.map((m) => ({
-              value: m,
-              label: t(`pages.waf.mode_${m}`),
-              disabled: !isModeAllowedForAction(form.action, m),
-            }))}
-            onChange={(e) => setForm((f) => ({ ...f, mode: e.target.value }))}
-          />
-          <Input
-            type="number"
-            label={t('common.priority')}
-            value={form.priority}
-            min={0}
-            hint={t('pages.waf.priorityHint')}
-            disabled={isManaged}
-            onChange={(e) => setForm((f) => ({ ...f, priority: Number(e.target.value) }))}
-          />
-        </div>
+        {!skipRuleId && (
+          <>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <Select
+                label={t('pages.waf.action')}
+                value={form.action}
+                options={RULE_ACTIONS.map((a) => ({ value: a, label: t(`actions.${a}`, a) }))}
+                disabled={isManaged}
+                onChange={(e) => {
+                  const action = e.target.value
+                  setForm((f) => {
+                    // An allow rule is the exemption itself: neither block nor
+                    // off can apply. Fall back to monitor and explain why.
+                    const mode =
+                      isAllowBlockConflict(action, f.mode) ? ALLOW_FALLBACK_MODE : f.mode
+                    return { ...f, action, mode }
+                  })
+                  setModeHint(
+                    isAllowBlockConflict(action, form.mode)
+                      ? t('pages.waf.allowBlockFallback')
+                      : null,
+                  )
+                }}
+              />
+              <Select
+                label={t('pages.waf.mode')}
+                value={form.mode}
+                // Everything before this field is read-only for a managed
+                // override, so the mode picker is the first control the dialog's
+                // own focus logic can land on.
+                autoFocus={isManaged}
+                hint={
+                  form.action === 'allow'
+                    ? t('pages.waf.allowModeHint')
+                    : t('pages.waf.ruleModeHint')
+                }
+                options={RULE_MODES.map((m) => ({
+                  value: m,
+                  label: t(`pages.waf.mode_${m}`),
+                  disabled: !isModeAllowedForAction(form.action, m),
+                }))}
+                onChange={(e) => setForm((f) => ({ ...f, mode: e.target.value }))}
+              />
+              <Input
+                type="number"
+                label={t('common.priority')}
+                value={form.priority}
+                min={0}
+                hint={t('pages.waf.priorityHint')}
+                disabled={isManaged}
+                onChange={(e) => setForm((f) => ({ ...f, priority: Number(e.target.value) }))}
+              />
+            </div>
 
-        <div className="rounded-md border border-line bg-recessed px-3 py-2 text-[13px] text-fg-subtle">
-          <p className="font-medium text-fg">
-            {t('pages.waf.actionModeGuideTitle')}
-          </p>
-          <p className="mt-1">{t('pages.waf.actionModeGuideIntro')}</p>
-          <ul className="mt-1.5 space-y-0.5">
-            <li>· {t('pages.waf.actionModeGuideBlock')}</li>
-            <li>· {t('pages.waf.actionModeGuideMonitor')}</li>
-            <li>· {t('pages.waf.actionModeGuideAllow')}</li>
-            <li>· {t('pages.waf.actionModeGuideLog')}</li>
-          </ul>
-          <p className="mt-1.5">{t('pages.waf.actionModeGuideSiteMode')}</p>
-        </div>
+            <div className="rounded-md border border-line bg-recessed px-3 py-2 text-[13px] text-fg-subtle">
+              <p className="font-medium text-fg">
+                {t('pages.waf.actionModeGuideTitle')}
+              </p>
+              <p className="mt-1">{t('pages.waf.actionModeGuideIntro')}</p>
+              <ul className="mt-1.5 space-y-0.5">
+                <li>· {t('pages.waf.actionModeGuideBlock')}</li>
+                <li>· {t('pages.waf.actionModeGuideMonitor')}</li>
+                <li>· {t('pages.waf.actionModeGuideAllow')}</li>
+                <li>· {t('pages.waf.actionModeGuideLog')}</li>
+              </ul>
+              <p className="mt-1.5">{t('pages.waf.actionModeGuideSiteMode')}</p>
+            </div>
 
+          </>
+        )}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <p className="mb-2 text-[13px] font-medium text-fg">
@@ -589,11 +653,13 @@ export function RuleDialog({
         <Switch
           checked={form.enabled}
           onCheckedChange={(enabled) => setForm((f) => ({ ...f, enabled }))}
-          label={t('common.enabled')}
+          label={t(skipRuleId ? 'pages.waf.ruleExceptionEnabled' : 'common.enabled')}
           description={
-            form.action === 'allow'
-              ? t('pages.waf.allowEnabledHint')
-              : t('pages.waf.enabledHint')
+            skipRuleId
+              ? undefined
+              : form.action === 'allow'
+                ? t('pages.waf.allowEnabledHint')
+                : t('pages.waf.enabledHint')
           }
         />
 

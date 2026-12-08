@@ -14,9 +14,9 @@ const intro = {
     primary: { label: "Empezar en 5 minutos", path: "/quickstart/" },
     secondary: { label: "Leer la documentación", path: "/docs/" },
     stats: [
-      { value: "4 fases", label: "Normalizar → firmas → expresiones → puntuación" },
-      { value: "7 RPC", label: "Protocolo gRPC del plano de control" },
-      { value: "5 proveedores", label: "Integraciones ACME DNS-01" },
+      { value: "Autoalojado", label: "Protección de nivel Cloudflare en tu entorno" },
+      { value: "Nube híbrida", label: "Plano de control central, agentes de borde distribuidos" },
+      { value: "Gran empresa", label: "Multi-sitio, multi-equipo y listo para auditoría" },
     ],
     pills: [
       { icon: "shield-check", text: "SQLi · XSS · RCE · traversal" },
@@ -29,24 +29,24 @@ const intro = {
   },
   proof: [
     {
-      value: "Apache-2.0",
-      label: "Código abierto de extremo a extremo",
-      note: "Sin coste por petición y sin dependencia de un servicio alojado.",
+      value: "Gratis",
+      label: "Código abierto real, realmente gratis, sin límites de funciones",
+      note: "Sin coste por petición ni bloqueo; modificación y redistribución libres.",
     },
     {
       value: "Rust",
       label: "Plano de datos con memoria segura",
-      note: "Pingora + tokio en un único binario autocontenido.",
+      note: "Basado en Pingora de Cloudflare, probado a gran escala y con estabilidad contrastada.",
     },
     {
-      value: "PostgreSQL",
-      label: "Estado del plano de control",
-      note: "Sitios, reglas, instantáneas de configuración y auditoría.",
+      value: "Nativo en IA",
+      label: "Soporte nativo de MCP, agente integrado",
+      note: "Incluye skills y un modo de solo lectura por defecto, listo para usar.",
     },
     {
-      value: "gRPC",
-      label: "Sincronización en caliente",
-      note: "Flujos bidireccionales, sin reiniciar procesos.",
+      value: "PQC",
+      label: "Criptografía poscuántica",
+      note: "TLS 1.3 con X25519MLKEM768, preparado para la transición cuántica.",
     },
     {
       value: "96.6%",

@@ -337,7 +337,10 @@
       "trafficLogs": "流量与日志",
       "securityAssets": "安全资产",
       "platform": "平台"
-    }
+    },
+    "adminAuth": "管理认证",
+    "siteAuth": "站点认证",
+    "apiKeys": "API 密钥"
   },
   "sidebar": {
     "collapse": "收起",
@@ -639,7 +642,7 @@
       "noTraffic": "暂无流量",
       "noTrafficDescription": "当节点开始代理请求后，流量数据将在此显示。",
       "topThreatIps": "威胁 IP 排行",
-      "topThreatIpsDescription": "产生最多被拦截请求的 IP。",
+      "topThreatIpsDescription": "按 PingWAF 记录的拦截事件数排序。",
       "noThreats": "未检测到威胁",
       "noThreatsDescription": "所选时间窗口内没有被拦截的请求。",
       "quickActions": "快捷操作",
@@ -901,6 +904,13 @@
       "allPaths": "全站",
       "pathMatchType": "匹配方式",
       "pathRegexHint": "未锚定匹配、默认区分大小写（可用 (?i) 忽略）。",
+      "autoBan": {
+        "title": "WAF 自动封禁",
+        "hint": "每个节点按站点和来源 IP 统计实际被 WAF 拦截的请求。达到阈值才封禁来源 IP。关闭后 WAF 仍拦截违规请求，并清除本策略的现有封禁。",
+        "window_secs": "计数窗口（秒）",
+        "threshold": "拦截次数阈值",
+        "duration_secs": "封禁时长（秒）"
+      },
       "bodyStageTimeout": "请求体检查超时（秒）",
       "bodyStageTimeoutHint": "数据面检查请求体时最多扣留的时长，超时后放行（fail-open）。这不是下游连接超时。",
       "activeRules": "活跃规则",
@@ -960,6 +970,16 @@
       "noResultsDescription": "没有规则匹配当前筛选条件。",
       "operator": "运算符",
       "paranoiaLevel": "防护等级",
+      "ruleException": "规则豁免",
+      "relatedRule": "关联规则",
+      "relatedRuleUnavailable": "规则已删除或不可用",
+      "viewRelatedRule": "查看规则",
+      "ruleExceptionEffect": "匹配下方条件的请求只跳过这条规则，其余 WAF 防护继续生效。",
+      "ruleExceptionConditions": "匹配条件",
+      "ruleExceptionEnabled": "启用此豁免",
+      "editRuleException": "编辑规则豁免",
+      "createRuleException": "创建豁免",
+      "ruleExceptionIncomplete": "请填写每一个匹配条件，或明确删除不需要的条件。",
       "actionModeGuideTitle": "动作与防护模式怎么填",
       "actionModeGuideIntro": "动作 = 命中后做什么；防护模式 = 这条规则是否真的执行。",
       "actionModeGuideBlock": "真正拦截：动作=拦截，模式=拦截（站点模式也要为拦截）",
@@ -2083,6 +2103,13 @@
       "quickActions": "快捷操作：",
       "searchThisIp": "搜索此 IP",
       "searchThisPath": "搜索此路径",
+      "quickAllow": {
+        "title": "快速加白",
+        "noTarget": "此事件未记录可关联的拦截规则",
+        "scope": "核对关联规则和匹配条件后，在 {{host}} 所属站点创建豁免。",
+        "name": "事件 #{{id}} 规则豁免",
+        "source": "来源安全事件 #{{id}}"
+      },
       "blockIp": "拉黑 IP",
       "blockIpConfirm": "确认拉黑 {{ip}}？该 IP 将立即无法访问此站点。",
       "blockDuration": "拉黑时长",
@@ -2551,11 +2578,12 @@
       "authMode": "登录方式",
       "authModeHint": "访客在本站点如何完成认证。",
       "authMode_oidc": "仅身份提供方",
-      "authMode_local": "仅本地账号",
-      "authMode_both": "本地账号 + 身份提供方入口",
+      "authMode_local": "仅站点访客账号",
+      "authMode_both": "站点访客账号 + 身份提供方入口",
       "authModeDetail_oidc": "所有访客都被送往身份提供方登录。",
-      "authModeDetail_local": "访客使用本部署内的账号登录，并需通过工作量证明验证。",
-      "authModeDetail_both": "登录页同时提供本地登录表单与身份提供方入口。"
+      "authModeDetail_local": "访客使用本部署内的站点访客账号登录，并需通过工作量证明验证。",
+      "authModeDetail_both": "登录页同时提供站点访客登录表单与身份提供方入口。",
+      "manageProviders": "管理身份源"
     },
     "account": {
       "title": "API 密钥与用户",
@@ -3219,7 +3247,7 @@
       "tabIpRules": "IP 规则",
       "tabGeo": "地域限制",
       "tabBasicAuth": "Basic 认证",
-      "tabOidc": "OIDC 认证"
+      "tabOidc": "登录认证"
     },
     "configVersions": {
       "title": "配置版本",
@@ -3838,6 +3866,19 @@
       "trustNote": "是否采信客户端带来的 XFF 由「信任代理头」设置决定；未开启时客户端 IP 为 TCP 对端。",
       "saved": "代理头转发已更新",
       "saveFailed": "更新代理头转发失败"
+    },
+    "adminAuth": {
+      "title": "管理认证",
+      "description": "管理控制台账号及可登录该控制台的身份。"
+    },
+    "siteAuth": {
+      "title": "站点认证",
+      "description": "受保护站点使用的身份源与访客账号。",
+      "quickNav": "快速导航"
+    },
+    "apiKeys": {
+      "title": "API 密钥",
+      "description": "管理 Agent 与集成使用的 API 凭据。"
     }
   },
   "challengeLevels": {

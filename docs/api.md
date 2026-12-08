@@ -2819,7 +2819,8 @@ Patch semantics: omitted fields keep their current value.
   "monitor_categories": ["sqli"],
   "monitor_stacks": ["java"],
   "monitor_managed_rules": ["930120"],
-  "body_stage_timeout_secs": 10
+  "body_stage_timeout_secs": 10,
+  "auto_ban": { "enabled": true, "window_secs": 60, "threshold": 5, "duration_secs": 300 }
 }
 ```
 
@@ -2877,6 +2878,21 @@ client hold a connection. Keeping it small is therefore the security-relevant
 direction — 30s is the ceiling because holding a body longer than that turns
 every slowloris-style client into a connection-exhaustion vector.
 
+#### `auto_ban`
+
+Optional site policy for automatic source-IP bans after WAF request blocks.
+Submit all four fields when updating it. `window_secs` accepts 1–600,
+`threshold` accepts 1–100, and `duration_secs` accepts 1–86400. Each agent
+counts final WAF block verdicts per site and source IP in a rolling window.
+The request that reaches the threshold creates a ban. Requests refused by
+an active ban do not extend it. The setting leaves request blocking, rate
+limiting and manual blocks independent.
+
+New sites start disabled with values `60`, `5`, and `300`. Upgrading an
+existing site preserves the historical one-hit, 600-second ban. Changing
+that behavior requires Agent 0.33.30 or newer on the site's serving nodes.
+Disabling automatic bans clears the site's WAF-originated bans and counters.
+
 **Response (200)** — the same fields on `GET` and `PUT`:
 
 ```json
@@ -2889,6 +2905,7 @@ every slowloris-style client into a connection-exhaustion vector.
   "monitor_stacks": ["java"],
   "monitor_managed_rules": ["930120"],
   "body_stage_timeout_secs": 30,
+  "auto_ban": { "enabled": false, "window_secs": 60, "threshold": 5, "duration_secs": 300 },
   "created_at": "2025-01-01T00:00:00Z",
   "updated_at": "2025-01-01T00:00:00Z"
 }
@@ -3125,6 +3142,14 @@ Create a rule.
   "tags": ["sqli", "owasp-a03"]
 }
 ```
+
+To create a scoped exception, send `skip_rule_id` with the ID of a blocking
+custom rule on the same site or the stable ID of a blocking managed rule.
+Use `expression` for the match conditions, `action: "log"` and
+`mode: "monitor"`. Matching requests skip only the specified rule. Other
+rules and the engine's independent score and signature checks remain active.
+The exception uses the same edit, enable and delete endpoints as custom
+rules. Its target is immutable. This feature requires Agent 0.33.30 or newer.
 
 ### GET /sites/{site_id}/rules/{rule_id}
 
@@ -3781,10 +3806,11 @@ Rows are only as complete as the agent that produced them: `scheme`, `protocol`
 and the response fields come from agents on 0.15.0 or newer. Against an older
 agent those columns stay `null` and the console shows the request side only.
 
-`upstream_status` is the status the **origin** returned. When no origin was
-contacted — a WAF block or challenge, a cache hit, an edge error — it repeats
-the final `status_code` the client received, so new rows always carry a value;
-rows written before the field existed (or by older agents) are `null`.
+`status_code` is the response the client received. New access-log entries set
+`upstream_status` only when an upstream address and response status are
+available. A historical edge-generated entry can contain the client status in
+both fields. The console displays the upstream status only when an upstream
+address is present.
 
 ### GET /logs/access/{id}
 
@@ -3951,7 +3977,9 @@ Time-series request data.
 `p50_latency_ms` / `p90_latency_ms` / `p99_latency_ms`
 (`PERCENTILE_CONT` over the rows in the bucket). The latency chart plots the
 three percentiles because a mean hides the tail users actually feel; a bucket
-with no rows reports `0` for each.
+with no access logs reports `0` for each. `blocked` counts security events with
+action `block` in the same scope. HTTP client errors still count responses by
+status code. Buckets with only recorded blocks are included.
 
 ### GET /analytics/traffic
 
@@ -4007,14 +4035,15 @@ Top client IPs by request count.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `blocked_only` | boolean | `false` | `true` restricts the ranking to IPs with at least one blocked request (HTTP 403 or 429) and orders by `blocked DESC, requests DESC, client_ip ASC`. Absent or `false` keeps the historical "top client IPs" behavior: no filter, ordered by request count only. |
+| `blocked_only` | boolean | `false` | `true` ranks IPs with recorded block events by `blocked DESC, requests DESC, client_ip ASC`. Absent or `false` ranks IPs by access-log request count. |
 
 Accepted values for `blocked_only`: `true`, `false`, `1`, `0`, `yes`, `no`
-(any casing). Anything else is rejected with **400 `invalid_blocked_only`**
-rather than silently falling back to `false`, so a typo cannot quietly change
-the ranking. A present-but-empty value (`?blocked_only=`) is rejected too; omit
-the parameter for the default. `blocked_only=false` is byte-for-byte the statement the endpoint
-served before the parameter existed.
+(any casing). Other values, including an empty value, return **400
+`invalid_blocked_only`**.
+
+Both modes count security events with action `block` in the requested scope.
+Origin HTTP 403 and 429 responses contribute to the request count. Request
+counts and ASN come from access logs.
 
 **Response:** one row per client IP — `client_ip`, `country_code` (nullable),
 `requests`, `blocked`, `top_site_id` (nullable; the site the address last hit,
@@ -4889,9 +4918,9 @@ not be resolved is skipped.
 | `limit` | int | Maximum countries returned (default: 100, clamped to 1-250) |
 
 **Response (200):** the same shape as the per-site stats, sorted by requests
-descending (`blocked` is the number of requests the WAF refused in the same
-window — HTTP 403/429, the same definition `/analytics/top-ips` uses — which is
-what the globe's red threat bubbles are sized and shaded by). Rows:
+descending. In both endpoints, `blocked` counts security events with action
+`block` in the same site and time scope. This count sizes and shades the globe's
+red threat bubbles. Rows:
 ```json
 [
   {"country_code": "CN", "requests": 5210, "blocked": 610},

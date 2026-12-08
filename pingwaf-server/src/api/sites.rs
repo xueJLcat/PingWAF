@@ -2521,8 +2521,20 @@ where
         .filter(rule::Column::SiteId.eq(source_id))
         .all(txn)
         .await?;
+    let cloned_rule_ids: HashMap<_, _> = source_rules
+        .iter()
+        .map(|row| (row.id, Uuid::new_v4()))
+        .collect();
     let mut copied = 0usize;
-    for row in source_rules {
+    for mut row in source_rules {
+        if let Some(new_target) = row
+            .skip_rule_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .and_then(|id| cloned_rule_ids.get(&id))
+        {
+            row.skip_rule_id = Some(new_target.to_string());
+        }
         let row_id = row.id;
         match check_rule_fields(
             &row.name,
@@ -2532,14 +2544,16 @@ where
             row.severity,
         ) {
             Ok(RuleRowFix::Keep) => {
-                clone_rule_row(row, new_id, &group_ids, timestamp)
-                    .insert(txn)
-                    .await?;
+                let mut node =
+                    clone_rule_row(row, new_id, &group_ids, timestamp);
+                node.id = Set(cloned_rule_ids[&row_id]);
+                node.insert(txn).await?;
                 copied += 1;
             },
             Ok(RuleRowFix::AllowOffMonitor) => {
                 let mut node =
                     clone_rule_row(row, new_id, &group_ids, timestamp);
+                node.id = Set(cloned_rule_ids[&row_id]);
                 node.mode = Set(crate::models::mode::MONITOR.to_string());
                 node.insert(txn).await?;
                 copied += 1;
@@ -6269,6 +6283,7 @@ mod tests {
             mode: "block".to_string(),
             priority: 10,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: now,
             updated_at: now,
         };

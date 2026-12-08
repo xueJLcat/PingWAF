@@ -358,6 +358,7 @@ async fn seed_waf_defaults_with_mode(
             mode: Set(rule_mode.to_string()),
             priority: Set(index as i32),
             managed_rule_id: Set(spec.managed_rule_id.map(String::from)),
+            skip_rule_id: Set(None),
             created_at: Set(timestamp),
             updated_at: Set(timestamp),
         }
@@ -587,6 +588,7 @@ mod tests {
             mode: crate::models::mode::MONITOR.into(),
             priority: 0,
             managed_rule_id: mid.map(String::from),
+            skip_rule_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

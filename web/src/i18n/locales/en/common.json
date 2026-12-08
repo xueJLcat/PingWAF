@@ -337,7 +337,10 @@
       "trafficLogs": "Traffic & Logs",
       "securityAssets": "Security Assets",
       "platform": "Platform"
-    }
+    },
+    "adminAuth": "Console auth",
+    "siteAuth": "Site auth",
+    "apiKeys": "API keys"
   },
   "sidebar": {
     "collapse": "Collapse",
@@ -639,7 +642,7 @@
       "noTraffic": "No traffic yet",
       "noTrafficDescription": "Traffic data will appear here once your agents start proxying requests.",
       "topThreatIps": "Top threat IPs",
-      "topThreatIpsDescription": "IPs generating the most blocked requests.",
+      "topThreatIpsDescription": "IPs ranked by the number of block events recorded by PingWAF.",
       "noThreats": "No threats detected",
       "noThreatsDescription": "No blocked requests in the selected time window.",
       "quickActions": "Quick actions",
@@ -901,6 +904,13 @@
       "allPaths": "All paths",
       "pathMatchType": "Path match",
       "pathRegexHint": "Unanchored regex, case-sensitive by default (use (?i) to ignore case).",
+      "autoBan": {
+        "title": "Automatic WAF bans",
+        "hint": "Each agent counts blocked WAF requests per site and source IP. The IP is banned when it reaches the threshold. Turning this off clears bans from this policy while WAF request blocking continues.",
+        "window_secs": "Counting window (seconds)",
+        "threshold": "Blocked request threshold",
+        "duration_secs": "Ban duration (seconds)"
+      },
       "bodyStageTimeout": "Body inspection timeout (seconds)",
       "bodyStageTimeoutHint": "How long the data plane may hold a request while inspecting its body; on timeout it is allowed through (fail-open). Not a downstream connection timeout.",
       "activeRules": "Active rules",
@@ -960,6 +970,16 @@
       "noResultsDescription": "No rules match the current filters.",
       "operator": "Operator",
       "paranoiaLevel": "Paranoia level",
+      "ruleException": "Rule exception",
+      "relatedRule": "Related rule",
+      "relatedRuleUnavailable": "Rule unavailable",
+      "viewRelatedRule": "View rule",
+      "ruleExceptionEffect": "Requests that match the conditions below skip this rule. Other WAF checks still apply.",
+      "ruleExceptionConditions": "Match conditions",
+      "ruleExceptionEnabled": "Enable this exception",
+      "editRuleException": "Edit rule exception",
+      "createRuleException": "Create exception",
+      "ruleExceptionIncomplete": "Fill in each match condition or remove the condition explicitly.",
       "actionModeGuideTitle": "How to fill in action and mode",
       "actionModeGuideIntro": "Action = what happens on a match; mode = whether this rule actually enforces.",
       "actionModeGuideBlock": "Really block: action = block, mode = block (site mode must also be block)",
@@ -2083,6 +2103,13 @@
       "quickActions": "Quick actions:",
       "searchThisIp": "Search this IP",
       "searchThisPath": "Search this path",
+      "quickAllow": {
+        "title": "Quick allow",
+        "noTarget": "This event has no identified blocking rule",
+        "scope": "Review the rule and its match conditions before creating the exception on the site serving {{host}}.",
+        "name": "Rule exception from event #{{id}}",
+        "source": "Source security event #{{id}}"
+      },
       "blockIp": "Block IP",
       "blockIpConfirm": "Block {{ip}}? It will immediately lose access to this site.",
       "blockDuration": "Duration",
@@ -2551,11 +2578,12 @@
       "authMode": "Sign-in method",
       "authModeHint": "How visitors authenticate at this site.",
       "authMode_oidc": "Identity provider only",
-      "authMode_local": "Local account only",
-      "authMode_both": "Local account, with provider link",
+      "authMode_local": "Site visitor account only",
+      "authMode_both": "Site visitor account, with provider link",
       "authModeDetail_oidc": "Every visitor is sent to the identity provider to sign in.",
-      "authModeDetail_local": "Visitors sign in with an account held on this deployment, protected by a proof-of-work challenge.",
-      "authModeDetail_both": "The login page offers the local form and a link to the identity provider."
+      "authModeDetail_local": "Visitors sign in with a site visitor account held on this deployment, protected by a proof-of-work challenge.",
+      "authModeDetail_both": "The login page offers the site visitor form and a link to the identity provider.",
+      "manageProviders": "Manage identity providers"
     },
     "account": {
       "title": "API Keys & Users",
@@ -3219,7 +3247,7 @@
       "tabIpRules": "IP rules",
       "tabGeo": "Geo restrictions",
       "tabBasicAuth": "Basic auth",
-      "tabOidc": "OIDC"
+      "tabOidc": "Sign-in"
     },
     "configVersions": {
       "title": "Configuration versions",
@@ -3838,6 +3866,19 @@
       "trustNote": "Whether an inbound XFF is trusted is decided by the proxy-trust settings; when off, the client IP is the TCP peer.",
       "saved": "Forwarded headers updated",
       "saveFailed": "Could not update forwarded headers"
+    },
+    "adminAuth": {
+      "title": "Console authentication",
+      "description": "Manage console accounts and the identities that can sign in to this dashboard."
+    },
+    "siteAuth": {
+      "title": "Site authentication",
+      "description": "Identity providers and visitor accounts that protected sites use.",
+      "quickNav": "Quick navigation"
+    },
+    "apiKeys": {
+      "title": "API keys",
+      "description": "Manage credentials for agents and integrations."
     }
   },
   "challengeLevels": {

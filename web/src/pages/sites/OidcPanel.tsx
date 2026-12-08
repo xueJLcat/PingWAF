@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useParams } from 'react-router-dom'
+import { Link, useParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -69,8 +69,8 @@ function OidcForm({ siteId }: { siteId: string }) {
     enabled: Boolean(siteId),
   })
 
-  // Providers are deployment-wide and live on the Account page; this panel
-  // only picks one, so the list is read here rather than duplicated.
+  // Providers are deployment-wide and live on the site-authentication page;
+  // this panel only picks one, so the list is read here rather than duplicated.
   const providersQuery = useQuery({
     queryKey: oidcProviderKeys.all,
     queryFn: oidcProviderApi.list,
@@ -242,9 +242,10 @@ function OidcForm({ siteId }: { siteId: string }) {
                 <p className="-mt-2 text-xs text-fg-subtle">
                   {t(`pages.oidc.authModeDetail_${config.auth_mode}`)}
                 </p>
-                {/* The issuer and client credentials live on the Account
-                    page: they belong to the provider, which several sites
-                    share. This panel picks one and adds what is per-site.
+                {/* The issuer and client credentials live on the site
+                    authentication page: they belong to the provider, which
+                    several sites share. This panel picks one and adds what is
+                    per-site.
                     A `local` site has no provider, so the picker is hidden
                     rather than shown as a required field it is not. */}
                 {config.auth_mode !== 'local' && (
@@ -275,6 +276,14 @@ function OidcForm({ siteId }: { siteId: string }) {
                       })),
                   ]}
                 />
+                )}
+                {canWrite && (
+                  <Link
+                    to="/site-auth#oidc-providers"
+                    className="text-xs font-medium text-fg-brand-strong hover:underline"
+                  >
+                    {t('pages.oidc.manageProviders')}
+                  </Link>
                 )}
                 <Input
                   label={t('pages.oidc.cookieSecret')}

@@ -14,9 +14,9 @@ const intro = {
     primary: { label: "5 分で開始", path: "/quickstart/" },
     secondary: { label: "ドキュメントを読む", path: "/docs/" },
     stats: [
-      { value: "4 フェーズ", label: "正規化 → シグネチャ → 式 → スコア" },
-      { value: "7 RPC", label: "コントロールプレーンの gRPC プロトコル" },
-      { value: "5 プロバイダ", label: "DNS-01 ACME 連携" },
+      { value: "セルフホスト", label: "Cloudflare 級の防御を自社環境で" },
+      { value: "ハイブリッドクラウド", label: "集中コントロールプレーンと分散エッジ" },
+      { value: "大規模企業", label: "マルチサイト・複数チーム・監査に対応" },
     ],
     pills: [
       { icon: "shield-check", text: "SQLi · XSS · RCE · パストラバーサル" },
@@ -29,24 +29,24 @@ const intro = {
   },
   proof: [
     {
-      value: "Apache-2.0",
-      label: "エンドツーエンドでオープンソース",
-      note: "リクエスト課金もホスト型サービスへの依存もありません。",
+      value: "真に無料",
+      label: "真のオープンソース、機能制限なしで完全にカスタマイズ可能",
+      note: "リクエスト課金も機能ロックもなく、自由に改変・再配布できます。",
     },
     {
       value: "Rust",
       label: "メモリ安全なデータプレーン",
-      note: "Pingora と tokio を 1 つの自己完結バイナリに。",
+      note: "Cloudflare の Pingora を中核に採用。大規模環境で実証済みで、安定性に優れています。",
     },
     {
-      value: "PostgreSQL",
-      label: "コントロールプレーンの状態",
-      note: "サイト、ルール、設定スナップショット、監査履歴。",
+      value: "AI ネイティブ",
+      label: "MCP ネイティブ対応、エージェント内蔵",
+      note: "スキルを同梱し、既定は読み取り専用で使いやすく。",
     },
     {
-      value: "gRPC",
-      label: "ルールのホット同期",
-      note: "双方向ストリーム。プロセスの再起動は不要。",
+      value: "PQC",
+      label: "耐量子暗号に対応",
+      note: "TLS 1.3 で X25519MLKEM768 に対応し、量子計算時代に備えます。",
     },
     {
       value: "96.6%",

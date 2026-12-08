@@ -337,7 +337,10 @@
       "trafficLogs": "トラフィックとログ",
       "securityAssets": "セキュリティ資産",
       "platform": "プラットフォーム"
-    }
+    },
+    "adminAuth": "コンソール認証",
+    "siteAuth": "サイト認証",
+    "apiKeys": "API キー"
   },
   "sidebar": {
     "collapse": "折りたたむ",
@@ -639,7 +642,7 @@
       "noTraffic": "トラフィックがありません",
       "noTrafficDescription": "エージェントがリクエストをプロキシし始めると、トラフィックデータがここに表示されます。",
       "topThreatIps": "脅威 IP トップ",
-      "topThreatIpsDescription": "最も多くのブロックリクエストを生成した IP。",
+      "topThreatIpsDescription": "PingWAF が記録したブロックイベント数で IP を順位付けします。",
       "noThreats": "脅威は検出されていません",
       "noThreatsDescription": "選択した時間範囲内にブロックされたリクエストはありません。",
       "quickActions": "クイック操作",
@@ -901,6 +904,13 @@
       "allPaths": "全パス",
       "pathMatchType": "パス一致方式",
       "pathRegexHint": "未アンカー一致、既定では大文字小文字を区別（(?i) で無効化）。",
+      "autoBan": {
+        "title": "WAF の自動 IP ブロック",
+        "hint": "各エージェントで、WAF がブロックしたリクエストをサイトと送信元 IP ごとに集計します。しきい値に達すると IP をブロックします。オフにすると、このポリシーによる IP ブロックを解除し、WAF のリクエストブロックは継続します。",
+        "window_secs": "集計ウィンドウ（秒）",
+        "threshold": "ブロック件数のしきい値",
+        "duration_secs": "IP ブロック期間（秒）"
+      },
       "bodyStageTimeout": "リクエストボディ検査タイムアウト（秒）",
       "bodyStageTimeoutHint": "データプレーンがリクエストボディを検査する間、リクエストを保持できる最長時間です。タイムアウト時は通過させます（fail-open）。下流接続のタイムアウトではありません。",
       "activeRules": "アクティブルール",
@@ -960,6 +970,16 @@
       "noResultsDescription": "現在のフィルターにマッチするルールがありません。",
       "operator": "演算子",
       "paranoiaLevel": "警戒レベル",
+      "ruleException": "ルール除外",
+      "relatedRule": "関連ルール",
+      "relatedRuleUnavailable": "ルールを参照できません",
+      "viewRelatedRule": "ルールを表示",
+      "ruleExceptionEffect": "下記の条件に一致するリクエストはこのルールを除外します。他の WAF 検査は適用されます。",
+      "ruleExceptionConditions": "一致条件",
+      "ruleExceptionEnabled": "この除外を有効にする",
+      "editRuleException": "ルール除外を編集",
+      "createRuleException": "除外を作成",
+      "ruleExceptionIncomplete": "すべての条件に値を入力するか、不要な条件を削除してください。",
       "actionModeGuideTitle": "アクションとモードの設定方法",
       "actionModeGuideIntro": "アクション = 一致時に何をするか。モード = このルールを実際に実行するかどうか。",
       "actionModeGuideBlock": "実際にブロック: アクション=ブロック、モード=ブロック（サイトモードもブロックにする）",
@@ -2083,6 +2103,13 @@
       "quickActions": "クイック操作：",
       "searchThisIp": "この IP を検索",
       "searchThisPath": "このパスを検索",
+      "quickAllow": {
+        "title": "クイック許可",
+        "noTarget": "このイベントではブロックしたルールを特定できません",
+        "scope": "関連ルールと一致条件を確認して、{{host}} のサイトに除外を作成します。",
+        "name": "イベント #{{id}} のルール除外",
+        "source": "元のセキュリティイベント #{{id}}"
+      },
       "blockIp": "IP をブロック",
       "blockIpConfirm": "{{ip}} をブロックしますか？直ちにこのサイトへのアクセスが拒否されます。",
       "blockDuration": "ブロック期間",
@@ -2551,11 +2578,12 @@
       "authMode": "サインイン方式",
       "authModeHint": "このサイトで訪問者がどのように認証するか。",
       "authMode_oidc": "ID プロバイダーのみ",
-      "authMode_local": "ローカルアカウントのみ",
-      "authMode_both": "ローカルアカウント + ID プロバイダー",
+      "authMode_local": "サイト訪問者アカウントのみ",
+      "authMode_both": "サイト訪問者アカウント + ID プロバイダー",
       "authModeDetail_oidc": "すべての訪問者は ID プロバイダーへ送られてサインインします。",
-      "authModeDetail_local": "訪問者はこのデプロイのアカウントでサインインし、プルーフオブワーク検証を受けます。",
-      "authModeDetail_both": "ログインページにローカルフォームと ID プロバイダーへのリンクの両方を表示します。"
+      "authModeDetail_local": "訪問者はこのデプロイのサイト訪問者アカウントでサインインし、プルーフオブワーク検証を受けます。",
+      "authModeDetail_both": "ログインページにサイト訪問者フォームと ID プロバイダーへのリンクの両方を表示します。",
+      "manageProviders": "ID プロバイダーを管理"
     },
     "account": {
       "title": "API キーとユーザー",
@@ -3219,7 +3247,7 @@
       "tabIpRules": "IP ルール",
       "tabGeo": "地域制限",
       "tabBasicAuth": "Basic 認証",
-      "tabOidc": "OIDC 認証"
+      "tabOidc": "サインイン認証"
     },
     "configVersions": {
       "title": "設定バージョン",
@@ -3829,6 +3857,19 @@
       "trustNote": "受信 XFF を信頼するかは「プロキシヘッダーを信頼」設定で決まります。無効時は TCP ピアがクライアント IP です。",
       "saved": "転送ヘッダーを更新しました",
       "saveFailed": "転送ヘッダーを更新できませんでした"
+    },
+    "adminAuth": {
+      "title": "コンソール認証",
+      "description": "このコンソールにサインインできるアカウントと ID を管理します。"
+    },
+    "siteAuth": {
+      "title": "サイト認証",
+      "description": "保護されたサイトが使用する ID プロバイダーと訪問者アカウント。",
+      "quickNav": "クイックナビゲーション"
+    },
+    "apiKeys": {
+      "title": "API キー",
+      "description": "エージェントと連携用の API 認証情報を管理します。"
     }
   },
   "challengeLevels": {

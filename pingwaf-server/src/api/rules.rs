@@ -1,5 +1,7 @@
 //! WAF rule management: rule groups and the rules inside them.
 
+use std::collections::{HashMap, HashSet};
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -7,8 +9,8 @@ use axum::routing::{get, put};
 use axum::Json;
 use axum::Router;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -81,6 +83,9 @@ pub struct CreateRuleRequest {
     #[serde(default)]
     pub description: Option<String>,
     pub expression: String,
+    /// Scoped exception that skips only this specific managed or custom rule.
+    #[serde(default)]
+    pub skip_rule_id: Option<String>,
     #[serde(default = "default_action")]
     pub action: String,
     #[serde(default = "default_severity")]
@@ -448,12 +453,75 @@ async fn delete_group(
 }
 
 /// `GET /api/v1/sites/{site_id}/rules`
+#[derive(serde::Serialize)]
+struct RuleView {
+    #[serde(flatten)]
+    rule: rule::Model,
+    skip_rule_name: Option<String>,
+}
+
+/// Resolve every custom target on this page in one site-scoped query. The
+/// linked name follows renames, and an orphaned exception remains identifiable.
+async fn rule_target_names(
+    db: &DatabaseConnection,
+    site_id: Uuid,
+    rows: &[rule::Model],
+) -> Result<HashMap<String, String>, ApiError> {
+    let mut ids = HashSet::new();
+    let mut managed = false;
+    for target in rows.iter().filter_map(|row| row.skip_rule_id.as_deref()) {
+        if let Ok(id) = Uuid::parse_str(target) {
+            ids.insert(id);
+        } else if target.starts_with("PINGWAF-") {
+            managed = true;
+        }
+    }
+
+    let mut names = HashMap::new();
+    if !ids.is_empty() {
+        let targets: Vec<(Uuid, String)> = rule::Entity::find()
+            .filter(rule::Column::SiteId.eq(site_id))
+            .filter(rule::Column::Id.is_in(ids))
+            .select_only()
+            .column(rule::Column::Id)
+            .column(rule::Column::Name)
+            .into_tuple()
+            .all(db)
+            .await?;
+        names.extend(
+            targets.into_iter().map(|(id, name)| (id.to_string(), name)),
+        );
+    }
+    if managed {
+        names.extend(
+            pingwaf_waf::managed_rule_catalogue(pingwaf_waf::WafLevel::Strict)
+                .into_iter()
+                .map(|target| (target.id, target.name)),
+        );
+    }
+
+    Ok(names)
+}
+
+impl RuleView {
+    fn new(rule: rule::Model, names: &HashMap<String, String>) -> Self {
+        let skip_rule_name = rule
+            .skip_rule_id
+            .as_ref()
+            .and_then(|id| names.get(id).cloned());
+        Self {
+            rule,
+            skip_rule_name,
+        }
+    }
+}
+
 async fn list_rules(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
     Query(query): Query<ListQuery>,
-) -> Result<Json<Page<rule::Model>>, ApiError> {
+) -> Result<Json<Page<RuleView>>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
     let pagination = query.pagination.normalise();
@@ -483,7 +551,62 @@ async fn list_rules(
 
     let total = paginator.num_items().await?;
     let rows = paginator.fetch_page(pagination.index()).await?;
-    Ok(Json(Page::new(rows, total, pagination)))
+    let names = rule_target_names(&state.db, id, &rows).await?;
+    let views = rows
+        .into_iter()
+        .map(|row| RuleView::new(row, &names))
+        .collect();
+    Ok(Json(Page::new(views, total, pagination)))
+}
+
+fn validate_rule_exception(
+    rule_action: &str,
+    rule_mode: &str,
+) -> Result<(), ApiError> {
+    if rule_action != action::LOG || rule_mode != mode::MONITOR {
+        return Err(ApiError::BadRequest(
+            "a rule exception requires action=log and mode=monitor".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn check_exception_agents(
+    db: &impl sea_orm::ConnectionTrait,
+    site_id: Uuid,
+) -> Result<(), ApiError> {
+    use crate::api::capabilities::{
+        ensure_scope_supported, WAF_RULE_EXCEPTION_REQUIREMENT,
+    };
+    ensure_scope_supported(
+        db,
+        site_id,
+        &[WAF_RULE_EXCEPTION_REQUIREMENT],
+    )
+    .await
+}
+
+async fn resolve_exception_target(
+    db: &impl sea_orm::ConnectionTrait,
+    site_id: Uuid,
+    rule_id: &str,
+) -> Result<String, ApiError> {
+    if let Ok(id) = Uuid::parse_str(rule_id) {
+        let target = find_rule(db, site_id, id).await?;
+        if target.action == action::BLOCK && target.skip_rule_id.is_none() {
+            return Ok(target
+                .managed_rule_id
+                .unwrap_or_else(|| target.id.to_string()));
+        }
+    } else if pingwaf_waf::managed_rule_catalogue(pingwaf_waf::WafLevel::Strict)
+        .iter()
+        .any(|rule| rule.id == rule_id && rule.action == action::BLOCK)
+    {
+        return Ok(rule_id.to_string());
+    }
+    Err(ApiError::BadRequest(
+        "the exception target must be a blocking WAF rule".into(),
+    ))
 }
 
 /// `POST /api/v1/sites/{site_id}/rules`
@@ -504,6 +627,13 @@ async fn create_rule(
         &payload.mode,
         payload.severity,
     )?;
+    let skip_rule_id = if let Some(target) = payload.skip_rule_id.as_deref() {
+        validate_rule_exception(&payload.action, &payload.mode)?;
+        check_exception_agents(&tx, id).await?;
+        Some(resolve_exception_target(&tx, id, target).await?)
+    } else {
+        None
+    };
     let tags = normalise_tags(&payload.tags)?;
     let group_id = match non_empty(&payload.group_id) {
         Some(raw) => {
@@ -528,6 +658,7 @@ async fn create_rule(
         // it from a client, so a custom rule can never claim to mirror a
         // managed rule (which would stop it being pushed as a custom rule).
         managed_rule_id: Set(None),
+        skip_rule_id: Set(skip_rule_id),
         site_id: Set(id),
         name: Set(payload.name.trim().to_string()),
         description: Set(non_empty(&payload.description)),
@@ -555,11 +686,14 @@ async fn show_rule(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, rule_id)): Path<(String, String)>,
-) -> Result<Json<rule::Model>, ApiError> {
+) -> Result<Json<RuleView>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "rule id")?;
     load_site_read(&state.db, id, &current).await?;
-    Ok(Json(find_rule(&state.db, id, target).await?))
+    let row = find_rule(&state.db, id, target).await?;
+    let names =
+        rule_target_names(&state.db, id, std::slice::from_ref(&row)).await?;
+    Ok(Json(RuleView::new(row, &names)))
 }
 
 /// `PUT /api/v1/sites/{site_id}/rules/{rule_id}`
@@ -596,6 +730,7 @@ async fn update_rule(
     }
     // Effective values for the combination check: a PATCH that changes only one
     // side must still be validated against the stored other side.
+    let is_exception = row.skip_rule_id.is_some();
     let mut effective_action = row.action.clone();
     let mut effective_mode = row.mode.clone();
     let mut active: rule::ActiveModel = row.into();
@@ -647,6 +782,12 @@ async fn update_rule(
         active.mode = Set(rule_mode);
     }
     validate_action_mode(&effective_action, &effective_mode)?;
+    if is_exception {
+        validate_rule_exception(&effective_action, &effective_mode)?;
+        if payload.enabled != Some(false) {
+            check_exception_agents(&tx, id).await?;
+        }
+    }
     if let Some(priority) = payload.priority {
         active.priority = Set(priority);
     }
@@ -768,6 +909,7 @@ mod tests {
             mode: "block".to_string(),
             priority: 10,
             managed_rule_id: None,
+            skip_rule_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -776,6 +918,7 @@ mod tests {
         // Even a disabled override: removing it re-enables the managed rule.
         let managed = rule::Model {
             managed_rule_id: Some("PINGWAF-1010".to_string()),
+            skip_rule_id: None,
             ..custom
         };
         assert!(matches!(

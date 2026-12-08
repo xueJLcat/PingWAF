@@ -431,6 +431,7 @@ fn control_plane_waf(blocking: bool) -> Arc<WafEngine> {
         monitor_managed_rules: HashSet::new(),
         disabled_managed_rules: HashSet::new(),
         monitor_custom_rules: HashSet::new(),
+        rule_exceptions: Default::default(),
         threshold: 40,
         paranoia_level: 2,
         max_decode_layers: 3,

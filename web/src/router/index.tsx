@@ -25,6 +25,9 @@ import { AsnDataPage } from '@/pages/AsnDataCard'
 import { MaintenanceTargetsPage } from '@/pages/MaintenanceTargetsPage'
 import { NotificationsPage } from '@/pages/NotificationsPage'
 import { AccountPage } from '@/pages/AccountPage'
+import { AdminAuthPage } from '@/pages/AdminAuthPage'
+import { SiteAuthPage } from '@/pages/SiteAuthPage'
+import { ApiKeysPage } from '@/pages/ApiKeysPage'
 import { ProfilePage } from '@/pages/ProfilePage'
 import { SystemPage } from '@/pages/SystemPage'
 import { NotFoundPage } from '@/pages/NotFoundPage'
@@ -154,7 +157,25 @@ export const router = createBrowserRouter([
       // Global surfaces. The per-site counterparts live under `/sites/:siteId`.
       { path: 'ssl', element: <GlobalSslPage /> },
       { path: 'traffic', element: <GlobalTrafficPage /> },
+      // The old aggregate page forwards bookmarks to the split surfaces.
       { path: 'account', element: <AccountPage /> },
+      {
+        path: 'admin-auth',
+        element: (
+          <RequireAdmin>
+            <AdminAuthPage />
+          </RequireAdmin>
+        ),
+      },
+      {
+        path: 'site-auth',
+        element: (
+          <RequireAdmin>
+            <SiteAuthPage />
+          </RequireAdmin>
+        ),
+      },
+      { path: 'api-keys', element: <ApiKeysPage /> },
       // Personal settings (profile, password, passkeys) — reached from the
       // top-right user menu, deliberately absent from the sidebar.
       { path: 'profile', element: <ProfilePage /> },

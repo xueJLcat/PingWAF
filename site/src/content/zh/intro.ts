@@ -14,9 +14,9 @@ const intro = {
     primary: { label: "5 分钟上手", path: "/quickstart/" },
     secondary: { label: "阅读文档", path: "/docs/" },
     stats: [
-      { value: "4 个阶段", label: "归一化 → 签名 → 表达式 → 评分" },
-      { value: "7 个 RPC", label: "控制面 gRPC 协议" },
-      { value: "5 家服务商", label: "DNS-01 ACME 集成" },
+      { value: "私有部署", label: "Cloudflare 级防护，运行在你自己的环境" },
+      { value: "混合云架构", label: "集中控制面，分布式边缘 Agent" },
+      { value: "中大型企业", label: "多站点、多团队与合规审计就绪" },
     ],
     pills: [
       { icon: "shield-check", text: "SQLi · XSS · RCE · 路径穿越" },
@@ -29,24 +29,24 @@ const intro = {
   },
   proof: [
     {
-      value: "Apache-2.0",
-      label: "端到端开源",
-      note: "没有按请求计费，也不依赖任何托管服务。",
+      value: "真开源，真免费",
+      label: "不限制功能使用，完全可自定义",
+      note: "无按请求计费，无功能锁定，代码可自由修改与分发。",
     },
     {
       value: "Rust",
       label: "内存安全的数据面",
-      note: "Pingora + tokio，单个自包含二进制。",
+      note: "核心为 Cloudflare 的 Pingora，已经过大规模验证，稳定性可靠。",
     },
     {
-      value: "PostgreSQL",
-      label: "控制面状态存储",
-      note: "站点、规则、配置快照与审计记录。",
+      value: "AI 原生",
+      label: "原生支持 MCP，内置 Agent",
+      note: "项目自带 Skill，默认只读模式，方便使用。",
     },
     {
-      value: "gRPC",
-      label: "规则热同步",
-      note: "双向流推送，进程无需重启。",
+      value: "PQC",
+      label: "支持后量子密码算法",
+      note: "TLS 1.3 支持 X25519MLKEM768，提前抵御量子计算威胁。",
     },
     {
       value: "96.6%",

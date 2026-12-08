@@ -300,3 +300,29 @@ mod heartbeat_compatibility {
         assert!(peer.decode_legacy_reports(true, false).is_err());
     }
 }
+
+impl WafAutoBan {
+    pub const RECOMMENDED: Self = Self {
+        enabled: false,
+        window_secs: 60,
+        threshold: 5,
+        duration_secs: 300,
+    };
+
+    pub const LEGACY: Self = Self {
+        enabled: true,
+        window_secs: 60,
+        threshold: 1,
+        duration_secs: 600,
+    };
+
+    pub fn is_valid(&self) -> bool {
+        (1..=600).contains(&self.window_secs)
+            && (1..=100).contains(&self.threshold)
+            && (1..=86400).contains(&self.duration_secs)
+    }
+
+    pub fn is_legacy_behavior(&self) -> bool {
+        self.enabled && self.threshold == 1 && self.duration_secs == 600
+    }
+}

@@ -3,6 +3,7 @@ import type {
   ManagedRule,
   UpdateWafSettingsRequest,
   WafPosture,
+  WafAutoBan,
   WafSettings,
 } from './types'
 
@@ -30,6 +31,10 @@ export const managedRulesApi = {
   list: () => apiClient.get<ManagedRule[]>('/managed-rules'),
 }
 
+export const defaultWafAutoBan: WafAutoBan = {
+  enabled: false, window_secs: 60, threshold: 5, duration_secs: 300,
+}
+
 /** Sensible defaults matching the server-side `find_or_create` row. */
 export function defaultWafSettings(): WafSettings {
   return {
@@ -40,6 +45,7 @@ export function defaultWafSettings(): WafSettings {
     paranoia_level: 2,
     advanced_mode: false,
     body_stage_timeout_secs: 30,
+    auto_ban: defaultWafAutoBan,
     monitor_categories: [],
     monitor_stacks: [],
     monitor_managed_rules: [],

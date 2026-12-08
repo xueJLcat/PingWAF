@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -15,7 +15,10 @@ use tracing::{debug, info, warn};
 
 use pingwaf_proto::control_plane as proto;
 
+mod auto_ban;
 mod persist;
+
+use auto_ban::AutoBanCounters;
 
 use persist::{
     check_format_version, content_crc32, content_matches, write_atomic,
@@ -560,25 +563,14 @@ where
     None
 }
 
-/// The site's effective WAF enforcement state: `(engine mode, observation)`.
-/// A missing WAF config means the engine is off.
-fn site_enforcement(site: Option<&SiteRules>) -> (WafMode, bool) {
-    match site {
-        Some(s) => (
-            s.waf_config
-                .as_ref()
-                .map(|c| c.mode)
-                .unwrap_or(WafMode::Off),
-            s.observation_mode,
-        ),
-        None => (WafMode::Off, false),
+/// Only an enforcing site with automatic bans enabled can accumulate hits.
+fn effective_auto_ban(site: &SiteRules) -> Option<proto::WafAutoBan> {
+    let waf = site.waf_config.as_ref()?;
+    if site.observation_mode || !waf.enabled || waf.mode != WafMode::Block {
+        return None;
     }
-}
-
-/// True when the state enforces WAF block verdicts (block mode without
-/// observation), i.e. WAF auto-blocks may be produced.
-fn waf_enforcing(state: (WafMode, bool)) -> bool {
-    state.0 == WafMode::Block && !state.1
+    let policy = waf.auto_ban.unwrap_or(proto::WafAutoBan::LEGACY);
+    (policy.enabled && policy.is_valid()).then_some(policy)
 }
 
 /// Persisted site status values, matching `models::sites::site_status` on the
@@ -636,6 +628,10 @@ pub struct WafConfig {
     /// Caches written before this field existed default to 30.
     #[serde(default = "default_body_stage_timeout")]
     pub body_stage_timeout_secs: u32,
+    #[serde(default)]
+    pub auto_ban: Option<proto::WafAutoBan>,
+    #[serde(default)]
+    pub rule_exceptions: Vec<proto::WafRuleException>,
     /// Site-level WAF grading. Defaults keep old on-disk caches (written
     /// before these fields existed) enforcing everything.
     #[serde(default)]
@@ -1660,6 +1656,7 @@ pub struct RuleCache {
     inner: ArcSwap<CachedRules>,
     /// Dynamically blocked IPs: key = "site_id:ip"
     blocked_ips: DashMap<String, BlockedIpEntry>,
+    waf_auto_ban_counters: Mutex<AutoBanCounters>,
     /// Secondary index over the CIDR entries of `blocked_ips`, keyed by site
     /// id, with the nets pre-parsed. The lookup slow path walks only this —
     /// per-site and parse-free — instead of scanning the whole map.
@@ -1716,6 +1713,7 @@ impl RuleCache {
         let cache = Arc::new(Self {
             inner: ArcSwap::new(Arc::new(CachedRules::default())),
             blocked_ips: DashMap::new(),
+            waf_auto_ban_counters: Mutex::new(AutoBanCounters::default()),
             cidr_index: DashMap::new(),
             cache_dir: cache_dir.clone(),
             agent_id,
@@ -1981,7 +1979,7 @@ impl RuleCache {
             .load()
             .sites
             .get(site_id.as_str())
-            .map(|s| site_enforcement(Some(s)));
+            .and_then(|s| effective_auto_ban(s));
 
         // Built once here and shared into the snapshot by pointer: the rcu
         // closure can retry on contention, and a bundle push must not
@@ -2079,12 +2077,8 @@ impl RuleCache {
             .load()
             .sites
             .get(site_id.as_str())
-            .map(|s| site_enforcement(Some(s)));
-        if previous.is_some_and(waf_enforcing)
-            && !current.is_some_and(waf_enforcing)
-        {
-            self.clear_waf_auto_blocks(&site_id);
-        }
+            .and_then(|s| effective_auto_ban(s));
+        self.reconcile_auto_ban(&site_id, previous, current);
 
         // Persist (debounced: a full sync pushes one bundle per site).
         if let Err(e) = self.persist_after_update() {
@@ -2123,12 +2117,12 @@ impl RuleCache {
         // Pre-sync enforcement state per site, so leaving enforcing mode
         // (block → monitor/off, observation on) drops the site's stale
         // WAF auto-blocks after the swap.
-        let previous: HashMap<String, (WafMode, bool)> = self
+        let previous: HashMap<String, Option<proto::WafAutoBan>> = self
             .inner
             .load()
             .sites
             .iter()
-            .map(|(id, s)| (id.to_string(), site_enforcement(Some(s))))
+            .map(|(id, s)| (id.to_string(), effective_auto_ban(s)))
             .collect();
 
         // The bundles embed the same registry in every site; one pass over
@@ -2265,12 +2259,12 @@ impl RuleCache {
                 .load()
                 .sites
                 .get(site.id.as_str())
-                .map(|s| site_enforcement(Some(s)));
-            if previous.get(&site.id).copied().is_some_and(waf_enforcing)
-                && !current.is_some_and(waf_enforcing)
-            {
-                self.clear_waf_auto_blocks(&site.id);
-            }
+                .and_then(|s| effective_auto_ban(s));
+            self.reconcile_auto_ban(
+                &site.id,
+                previous.get(&site.id).copied().flatten(),
+                current,
+            );
         }
 
         if let Err(e) = self.persist_after_update() {
@@ -2572,9 +2566,75 @@ impl RuleCache {
         self.mark_blocked_dirty();
     }
 
+    /// Record a final WAF block using the latest synced policy. An existing
+    /// ban keeps its reason and expiration, including other policy sources.
+    pub fn record_waf_block(
+        &self,
+        site_id: &str,
+        ip: &str,
+        rule: &str,
+    ) -> Option<String> {
+        let ip = normalize_mapped(ip.parse().ok()?).to_string();
+        let key = format!("{site_id}:{ip}");
+        let mut counters = self.waf_auto_ban_counters.lock().ok()?;
+        let site = self.get_site_rules_by_id(site_id)?;
+        let policy = effective_auto_ban(&site)?;
+        if self.blocked_reason(site_id, &ip).is_some()
+            || !counters.record(&key, policy, Instant::now())
+        {
+            return None;
+        }
+
+        if self.blocked_ips.len() >= MAX_BLOCKED_IP_ENTRIES {
+            self.enforce_blocked_capacity();
+        }
+        let dashmap::mapref::entry::Entry::Vacant(slot) =
+            self.blocked_ips.entry(key)
+        else {
+            return None;
+        };
+        let now = Utc::now();
+        let expiry =
+            now + chrono::Duration::seconds(policy.duration_secs.into());
+        let detail = format!(
+            "hits={} window_secs={} duration_secs={}",
+            policy.threshold, policy.window_secs, policy.duration_secs,
+        );
+        slot.insert(BlockedIpEntry {
+            ip: ip.clone(),
+            site_id: site_id.to_string(),
+            reason: format!("waf: {rule} ({detail})"),
+            blocked_at: now,
+            expires_at: Some(expiry),
+        });
+        self.mark_blocked_dirty();
+        info!(site_id, ip, rule, detail, "WAF automatic IP ban created");
+        Some(format!("{detail} unblocks_at={}", expiry.to_rfc3339()))
+    }
+
+    fn reconcile_auto_ban(
+        &self,
+        site_id: &str,
+        previous: Option<proto::WafAutoBan>,
+        current: Option<proto::WafAutoBan>,
+    ) {
+        if previous == current {
+            return;
+        }
+        // Any policy change invalidates the bans it produced: a ban created
+        // under a one-hit/600s policy must not outlive a switch to a higher
+        // threshold or a shorter duration. `clear_waf_auto_blocks` also
+        // drops the counters, so the next hit starts from the new policy.
+        self.clear_waf_auto_blocks(site_id);
+    }
+
     /// Unblock an IP for a site.
     pub fn unblock_ip(&self, site_id: &str, ip: &str) {
         let key = format!("{}:{}", site_id, ip);
+        let mut counters = self.waf_auto_ban_counters.lock().ok();
+        if let (Some(counters), Ok(addr)) = (counters.as_mut(), ip.parse()) {
+            counters.forget(&format!("{site_id}:{}", normalize_mapped(addr)));
+        }
         let removed = self.blocked_ips.remove(&key).is_some();
         self.index_remove_key(&key);
         if removed {
@@ -2590,6 +2650,10 @@ impl RuleCache {
     /// would otherwise keep refusing clients for up to the full window even
     /// though the engine no longer produces block verdicts.
     pub fn clear_waf_auto_blocks(&self, site_id: &str) -> usize {
+        let mut counters = self.waf_auto_ban_counters.lock().ok();
+        if let Some(counters) = counters.as_mut() {
+            counters.clear_site(site_id);
+        }
         let prefix = format!("{site_id}:");
         let stale: Vec<String> = self
             .blocked_ips
@@ -2601,10 +2665,16 @@ impl RuleCache {
             })
             .map(|e| e.key().clone())
             .collect();
-        let removed = stale.len();
+        let mut removed = 0;
         for key in &stale {
-            self.blocked_ips.remove(key);
-            self.index_remove_key(key);
+            if self
+                .blocked_ips
+                .remove_if(key, |_, entry| entry.reason.starts_with("waf: "))
+                .is_some()
+            {
+                self.index_remove_key(key);
+                removed += 1;
+            }
         }
         if removed > 0 {
             info!(
@@ -2621,6 +2691,10 @@ impl RuleCache {
     /// the site itself is deleted: its entries would otherwise linger until
     /// their expiry (and be re-loaded from disk on restart).
     pub fn clear_site_blocks(&self, site_id: &str) -> usize {
+        let mut counters = self.waf_auto_ban_counters.lock().ok();
+        if let Some(counters) = counters.as_mut() {
+            counters.clear_site(site_id);
+        }
         let prefix = format!("{site_id}:");
         let stale: Vec<String> = self
             .blocked_ips
@@ -3592,6 +3666,8 @@ impl RuleCache {
             } else {
                 w.body_stage_timeout_secs
             },
+            auto_ban: w.auto_ban,
+            rule_exceptions: w.rule_exceptions.clone(),
             advanced_mode: w.advanced_mode,
             monitor_categories: w.monitor_categories.clone(),
             monitor_stacks: w.monitor_stacks.clone(),

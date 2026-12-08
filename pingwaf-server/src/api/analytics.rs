@@ -84,10 +84,8 @@ pub struct RangeQuery {
 pub struct TopIpsQuery {
     #[serde(flatten)]
     pub range: RangeQuery,
-    /// `true` restricts the ranking to IPs that produced at least one blocked
-    /// request (403/429) and orders them by block count — what the dashboard's
-    /// "top threat IPs" card promises. Absent or `false` keeps the historical
-    /// "top client IPs" ordering used by the per-site traffic page.
+    /// `true` ranks IPs by security events with action=block. Absent or
+    /// `false` keeps the access-log ranking used by the site traffic page.
     #[serde(default)]
     pub blocked_only: Option<String>,
 }
@@ -927,10 +925,11 @@ async fn requests_over_time(
 
     // The interval is validated against a fixed whitelist above, so it is safe
     // to inline; binding it would make PostgreSQL infer `unknown` for the type.
-    let interval = resolved.interval.clone();
-    let (where_sql, values) = resolved.filter("access_logs");
+    let interval = &resolved.interval;
+    let (access_where, values) = resolved.filter("access_logs");
+    let (event_where, _) = resolved.filter("security_events");
     let sql = format!(
-        "SELECT date_trunc('{interval}', timestamp) AS bucket, \
+        "WITH traffic AS (SELECT date_trunc('{interval}', timestamp) AS bucket, \
                 COUNT(*) AS requests, \
                 COUNT(*) FILTER (WHERE cache_status = 'hit') AS cache_hits, \
                 COALESCE(SUM(response_size) FILTER (WHERE cache_status = 'hit'), 0)::BIGINT AS cache_saved_bytes, \
@@ -940,54 +939,35 @@ async fn requests_over_time(
                 COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY total_latency_ms), 0)::BIGINT AS p50_latency_ms, \
                 COALESCE(PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY total_latency_ms), 0)::BIGINT AS p90_latency_ms, \
                 COALESCE(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY total_latency_ms), 0)::BIGINT AS p99_latency_ms \
-         FROM access_logs WHERE {where_sql} \
-         GROUP BY bucket ORDER BY bucket ASC"
+         FROM access_logs WHERE {access_where} GROUP BY bucket), \
+         blocks AS ( \
+             SELECT date_trunc('{interval}', timestamp) AS bucket, COUNT(*) AS blocked \
+             FROM security_events WHERE {event_where} AND action = 'block' GROUP BY bucket \
+         ) \
+         SELECT bucket, traffic.requests, traffic.cache_hits, traffic.cache_saved_bytes, \
+                traffic.client_errors, traffic.server_errors, traffic.avg_latency_ms, \
+                traffic.p50_latency_ms, traffic.p90_latency_ms, traffic.p99_latency_ms, blocks.blocked \
+         FROM traffic FULL JOIN blocks USING (bucket) ORDER BY 1 ASC"
     );
 
     let rows = query_all(&state.db, &sql, values).await?;
-    let mut buckets: Vec<TimeBucket> = Vec::with_capacity(rows.len());
-    for row in &rows {
-        buckets.push(TimeBucket {
-            bucket: try_get::<DateTime<Utc>>(row, "bucket")
-                .unwrap_or_else(Utc::now),
-            requests: get_value::<i64>(row, "requests"),
-            cache_hits: get_value::<i64>(row, "cache_hits"),
-            cache_saved_bytes: get_value::<i64>(row, "cache_saved_bytes"),
-            client_errors: get_value::<i64>(row, "client_errors"),
-            server_errors: get_value::<i64>(row, "server_errors"),
-            avg_latency_ms: get_value::<i64>(row, "avg_latency_ms"),
-            p50_latency_ms: get_value::<i64>(row, "p50_latency_ms"),
-            p90_latency_ms: get_value::<i64>(row, "p90_latency_ms"),
-            p99_latency_ms: get_value::<i64>(row, "p99_latency_ms"),
-            blocked: 0,
-        });
-    }
-
-    // Fold the blocked counts in from the security events table so the chart can
-    // overlay attacks on traffic with a single request.
-    let (event_where, event_values) = resolved.filter("security_events");
-    let event_sql = format!(
-        "SELECT date_trunc('{interval}', timestamp) AS bucket, COUNT(*) AS blocked \
-         FROM security_events \
-         WHERE {event_where} AND action <> 'allow' \
-         GROUP BY bucket ORDER BY bucket ASC"
-    );
-    if let Ok(event_rows) = query_all(&state.db, &event_sql, event_values).await
-    {
-        for row in &event_rows {
-            let Some(bucket) = try_get::<DateTime<Utc>>(row, "bucket") else {
-                continue;
-            };
-            let blocked = get_value::<i64>(row, "blocked");
-            if let Some(target) =
-                buckets.iter_mut().find(|item| item.bucket == bucket)
-            {
-                target.blocked = blocked;
-            }
-        }
-    }
-
-    Ok(Json(buckets))
+    Ok(Json(
+        rows.iter()
+            .map(|row| TimeBucket {
+                bucket: get_value::<DateTime<Utc>>(row, "bucket"),
+                requests: get_value::<i64>(row, "requests"),
+                cache_hits: get_value::<i64>(row, "cache_hits"),
+                cache_saved_bytes: get_value::<i64>(row, "cache_saved_bytes"),
+                client_errors: get_value::<i64>(row, "client_errors"),
+                server_errors: get_value::<i64>(row, "server_errors"),
+                avg_latency_ms: get_value::<i64>(row, "avg_latency_ms"),
+                p50_latency_ms: get_value::<i64>(row, "p50_latency_ms"),
+                p90_latency_ms: get_value::<i64>(row, "p90_latency_ms"),
+                p99_latency_ms: get_value::<i64>(row, "p99_latency_ms"),
+                blocked: get_value::<i64>(row, "blocked"),
+            })
+            .collect(),
+    ))
 }
 
 /// `GET /api/v1/analytics/traffic` — egress bytes per fixed-width bucket.
@@ -1228,49 +1208,58 @@ async fn top_rules(
     ))
 }
 
-/// The blocked-response predicate, shared by the projected `blocked` column and
-/// the `blocked_only` HAVING clause so the two can never drift apart.
-const BLOCKED_REQUESTS_FILTER: &str =
-    "COUNT(*) FILTER (WHERE status_code = 403 OR status_code = 429)";
-
-/// Statement for `top-ips`; see [`top_rules_sql`] for the bound-limit rule.
-///
-/// `blocked_only` filters *after* grouping (`HAVING`), so `limit` still means
-/// "the top N of the blocked subset" — the dashboard's threat table must not be
-/// crowded out by high-traffic IPs that were never blocked. PostgreSQL does not
-/// allow output aliases in `HAVING`, so the aggregate is repeated there;
-/// `ORDER BY` may use the alias.
+/// Both rankings count block events. Traffic ranks by requests, while the
+/// threat ranking ranks by blocks and can include IPs with no access logs.
 fn top_ips_sql(
     resolved: &Resolved,
     blocked_only: bool,
 ) -> (String, Vec<Value>) {
-    let (where_sql, mut values) = resolved.filter("access_logs");
+    let (access_where, mut values) = resolved.filter("access_logs");
     let placeholder = resolved.next_placeholder();
     values.push(Value::from(resolved.bound_limit()));
 
-    let (having, order) = if blocked_only {
-        (
-            format!("HAVING {BLOCKED_REQUESTS_FILTER} > 0 "),
-            "ORDER BY blocked DESC, requests DESC, client_ip ASC",
+    let (event_where, _) = resolved.filter("security_events");
+    let sql = if blocked_only {
+        format!(
+            "WITH blocked_ips AS ( \
+                 SELECT client_ip, COUNT(*) AS blocked, \
+                        MAX(country_code) AS country_code, \
+                        (ARRAY_AGG(site_id ORDER BY timestamp DESC))[1] AS top_site_id \
+                 FROM security_events WHERE {event_where} AND action = 'block' \
+                 GROUP BY client_ip \
+             ) \
+             SELECT blocked_ips.client_ip, \
+                    COALESCE(traffic.country_code, blocked_ips.country_code) AS country_code, \
+                    traffic.requests, blocked_ips.blocked, \
+                    COALESCE(traffic.top_site_id, blocked_ips.top_site_id) AS top_site_id, \
+                    traffic.asn \
+             FROM blocked_ips CROSS JOIN LATERAL ( \
+                 SELECT MAX(country_code) AS country_code, COUNT(*) AS requests, \
+                        (ARRAY_AGG(site_id ORDER BY timestamp DESC))[1] AS top_site_id, \
+                        MAX(CASE WHEN asn > 0 AND asn <= {MAX_ASN} THEN asn END) AS asn \
+                 FROM access_logs WHERE {access_where} AND access_logs.client_ip = blocked_ips.client_ip \
+             ) AS traffic \
+             ORDER BY blocked_ips.blocked DESC, traffic.requests DESC, blocked_ips.client_ip ASC \
+             LIMIT ${placeholder}"
         )
     } else {
-        (String::new(), "ORDER BY requests DESC")
+        format!(
+            "WITH traffic AS ( \
+                 SELECT client_ip, MAX(country_code) AS country_code, COUNT(*) AS requests, \
+                        (ARRAY_AGG(site_id ORDER BY timestamp DESC))[1] AS top_site_id, \
+                        MAX(CASE WHEN asn > 0 AND asn <= {MAX_ASN} THEN asn END) AS asn \
+                 FROM access_logs WHERE {access_where} \
+                 GROUP BY client_ip ORDER BY requests DESC, client_ip ASC LIMIT ${placeholder} \
+             ), blocks AS ( \
+                 SELECT security_events.client_ip, COUNT(*) AS blocked \
+                 FROM security_events JOIN traffic USING (client_ip) \
+                 WHERE {event_where} AND action = 'block' GROUP BY security_events.client_ip \
+             ) \
+             SELECT traffic.*, COALESCE(blocks.blocked, 0) AS blocked \
+             FROM traffic LEFT JOIN blocks USING (client_ip) \
+             ORDER BY traffic.requests DESC, traffic.client_ip ASC"
+        )
     };
-
-    // The ASN projection follows `top_asns_sql`'s validity range: an address
-    // the edge never resolved (`0`), a legacy out-of-range value, or a mix
-    // inside one IP's rows all collapse to NULL rather than to a plausible
-    // wrong network. The CASE is evaluated per row before the aggregate.
-    let sql = format!(
-        "SELECT client_ip, \
-                MAX(country_code) AS country_code, \
-                COUNT(*) AS requests, \
-                {BLOCKED_REQUESTS_FILTER} AS blocked, \
-                (ARRAY_AGG(site_id ORDER BY timestamp DESC))[1] AS top_site_id, \
-                MAX(CASE WHEN asn > 0 AND asn <= {MAX_ASN} THEN asn END) AS asn \
-         FROM access_logs WHERE {where_sql} \
-         GROUP BY client_ip {having}{order} LIMIT ${placeholder}"
-    );
     (sql, values)
 }
 
@@ -1636,7 +1625,11 @@ mod tests {
             ] {
                 let placeholder =
                     format!("LIMIT ${}", resolved.next_placeholder());
-                assert!(sql.ends_with(&placeholder), "{sql}");
+                assert!(
+                    sql.ends_with(&placeholder)
+                        || sql.contains(&format!("{placeholder} )")),
+                    "{sql}"
+                );
                 // No digit may follow `LIMIT `: that would be an interpolated
                 // value rather than the bound parameter.
                 let after_limit =
@@ -1650,33 +1643,36 @@ mod tests {
         }
     }
 
-    /// The dashboard's "top threat IPs" contract: only IPs with at least one
-    /// blocked request, ranked by block count. `blocked_only=false` must keep
-    /// the historical "top client IPs" shape byte for byte, because the
-    /// per-site traffic page shares this statement.
     #[test]
-    fn top_ips_filters_blocked_only_when_asked() {
-        let (sql, _) = top_ips_sql(&resolved(None), false);
-        assert!(!sql.contains("HAVING"), "{sql}");
-        assert!(
-            sql.ends_with("GROUP BY client_ip ORDER BY requests DESC LIMIT $3"),
-            "{sql}"
-        );
-
-        let scoped = resolved(Some(Uuid::new_v4()));
-        let (sql, values) = top_ips_sql(&scoped, true);
-        assert!(
-            sql.contains(&format!("HAVING {BLOCKED_REQUESTS_FILTER} > 0")),
-            "{sql}"
-        );
-        assert!(
-            sql.contains("ORDER BY blocked DESC, requests DESC, client_ip ASC"),
-            "{sql}"
-        );
-        // The projected `blocked` column and the HAVING filter must be the
-        // same aggregate expression; two occurrences prove they are.
-        assert_eq!(sql.matches(BLOCKED_REQUESTS_FILTER).count(), 2, "{sql}");
-        assert_eq!(values.len(), scoped.next_placeholder());
+    fn top_ips_count_block_events_and_scope_access_metadata() {
+        for scope in [resolved(None), resolved(Some(Uuid::new_v4()))] {
+            let (threats, values) = top_ips_sql(&scope, true);
+            let site = if scope.site_id.is_some() {
+                " AND site_id = $3"
+            } else {
+                ""
+            };
+            let (traffic, _) = top_ips_sql(&scope, false);
+            assert!(!traffic.contains("status_code"), "{traffic}");
+            assert!(traffic.contains(&format!(
+                "WHERE security_events.timestamp >= $1 AND security_events.timestamp < $2{site} AND action = 'block'"
+            )), "{traffic}");
+            assert!(
+                traffic.contains("ORDER BY traffic.requests DESC"),
+                "{traffic}"
+            );
+            assert!(!threats.contains("status_code"), "{threats}");
+            assert!(threats.contains(&format!(
+                "FROM security_events WHERE security_events.timestamp >= $1 AND security_events.timestamp < $2{site} AND action = 'block'"
+            )), "{threats}");
+            assert!(threats.contains(&format!(
+                "FROM access_logs WHERE access_logs.timestamp >= $1 AND access_logs.timestamp < $2{site} AND access_logs.client_ip = blocked_ips.client_ip"
+            )), "{threats}");
+            assert!(threats.contains(
+                "ORDER BY blocked_ips.blocked DESC, traffic.requests DESC, blocked_ips.client_ip ASC"
+            ), "{threats}");
+            assert_eq!(values.len(), scope.next_placeholder());
+        }
     }
 
     /// The threat table labels each address with the network it belongs to.

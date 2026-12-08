@@ -13,6 +13,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   ShieldWarning,
+  ShieldCheck,
   Warning,
   ListDashes,
   MagnifyingGlass,
@@ -43,11 +44,13 @@ import { useToast } from '@/components/ui/Toast'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { ErrorState } from '@/components/ErrorState'
 import { IpGroupPickerDialog } from '@/components/logs/IpGroupPickerDialog'
+import { RuleDialog, type RuleDialogProps } from '@/components/waf/RuleDialog'
 import { agentsApi } from '@/api/agents'
 import { errorMessage } from '@/api/errors'
 import { downloadJson, fileTimestamp, logKeys, logsApi, readAccessLogPage, readEventCapture } from '@/api/logs'
 import { apiProtectionApi, apiProtectionKeys } from '@/api/apiProtection'
 import { blockedIpsApi } from '@/api/blockedIps'
+import { ruleKeys, rulesApi } from '@/api/rules'
 import { countryFlag } from '@/api/geo'
 import { useCanWrite, useSitesList } from '@/hooks'
 import { useAuthStore } from '@/stores/authStore'
@@ -91,7 +94,7 @@ const RANGE_PRESETS = [
   { value: 'custom', label: '…' },
 ]
 
-const PAGE_SIZES = [25, 50, 100, 200]
+const PAGE_SIZES = [10, 20, 50, 100]
 
 const ACTION_TONE: Record<string, 'danger' | 'warning' | 'info' | 'success' | 'neutral'> = {
   block: 'danger',
@@ -359,14 +362,20 @@ export function LogsPage() {
   const siteId = searchParams.get('site_id') ?? ''
   const fromValue = searchParams.get('from') ?? window.from
   const toValue = searchParams.get('to') ?? window.to
+  const fromInput = toLocalInputValue(new Date(fromValue))
+  const toInput = toLocalInputValue(new Date(toValue))
   const preset =
     searchParams.get('preset') ??
     (searchParams.has('from') || searchParams.has('to') ? 'custom' : '24')
 
   const [draft, setDraft] = useState(searchText)
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(50)
+  const [pageSize, setPageSize] = useState(PAGE_SIZES[0])
   const [selectedEvent, setSelectedEvent] = useState<SecurityEvent | null>(null)
+  const [quickAllow, setQuickAllow] = useState<{
+    siteId: string
+    preset: NonNullable<RuleDialogProps['createPreset']>
+  } | null>(null)
   const [selectedLog, setSelectedLog] = useState<AccessLog | null>(null)
   const [selectedControl, setSelectedControl] = useState<ControlPlaneAccessLog | null>(null)
   const [purgeOpen, setPurgeOpen] = useState(false)
@@ -763,6 +772,67 @@ export function LogsPage() {
     enabled: Boolean(selectedEvent?.request_id),
   })
   const capture = rawRequestQuery.data
+  const rawRequest: AccessLog | null = capture?.status === 'found' ? capture.log : null
+
+  const quickAllowSiteId = quickAllow?.siteId ?? ''
+  const { data: quickAllowGroups } = useQuery({
+    queryKey: ruleKeys.groups(quickAllowSiteId),
+    queryFn: () => rulesApi.listGroups(quickAllowSiteId),
+    select: (page) => page.items,
+    enabled: canWrite && Boolean(quickAllowSiteId),
+  })
+
+  const isWafBlock = selectedEvent &&
+    ['waf', 'managed'].includes(selectedEvent.event_type ?? '') &&
+    ['block', 'blocked'].includes(selectedEvent.action)
+  const loggedRuleId = selectedEvent?.rule_id
+  const hasBlockingRule = Boolean(loggedRuleId &&
+    /^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|PINGWAF-[0-9]+)$/i.test(loggedRuleId) &&
+    selectedEvent?.waf_details?.split('; ').some((detail, index) => {
+      const entry = index === 0 ? detail.replace(/^[^:]+: /, '') : detail
+      return entry.startsWith(`${loggedRuleId} [`) &&
+        /\] rule_action=block sev=\d+$/.test(entry)
+    }))
+  const quickAllowMatch = isWafBlock && hasBlockingRule && loggedRuleId &&
+    selectedEvent.site_id && selectedEvent.host?.trim() &&
+    selectedEvent.path?.trim() && selectedEvent.method.trim() &&
+    selectedEvent.client_ip.trim() && !selectedEvent.client_ip.includes('/')
+    ? { ...selectedEvent, site_id: selectedEvent.site_id, host: selectedEvent.host, path: selectedEvent.path, rule_id: loggedRuleId }
+    : null
+
+  const openQuickAllow = () => {
+    if (!canWrite || !quickAllowMatch) return
+    const event = quickAllowMatch
+
+    // The security event stores the routing host, which omits a port and is
+    // lowercased. Prefer the captured request value used by the WAF engine.
+    const headers = Object.entries(rawRequest?.request_headers ?? {})
+    const headerValue = (name: string) =>
+      headers.find(([key]) => key.toLowerCase() === name)?.[1]
+    const host = headerValue('host')?.trim() || headerValue(':authority')?.trim() || event.host
+    setQuickAllow({
+      siteId: event.site_id,
+      preset: {
+        title: t('pages.logs.quickAllow.title'),
+        description: t('pages.logs.quickAllow.scope', { host: event.host }),
+        skipRuleId: event.rule_id,
+        skipRuleName: event.rule_name?.trim() || undefined,
+        form: {
+          name: t('pages.logs.quickAllow.name', { id: event.id }),
+          description: t('pages.logs.quickAllow.source', { id: event.id }),
+          action: 'log',
+          mode: 'monitor',
+          severity: 1,
+        },
+        conditions: [
+          { field: 'http.host', operator: 'eq', value: host },
+          { field: 'http.request.method', operator: 'eq', value: event.method },
+          { field: 'http.request.uri.path', operator: 'eq', value: event.path },
+          { field: 'ip.src', operator: 'eq', value: event.client_ip },
+        ],
+      },
+    })
+  }
 
   const fullLogQuery = useQuery({
     queryKey: ['access-log-detail', selectedLog?.id],
@@ -1562,8 +1632,8 @@ export function LogsPage() {
             <Input
               type="datetime-local"
               label={t('pages.logs.from')}
-              value={fromValue}
-              max={toValue}
+              value={fromInput}
+              max={toInput}
               onChange={(e) =>
                 updateQuery({ from: e.target.value, preset: 'custom' })
               }
@@ -1571,8 +1641,8 @@ export function LogsPage() {
             <Input
               type="datetime-local"
               label={t('pages.logs.to')}
-              value={toValue}
-              min={fromValue}
+              value={toInput}
+              min={fromInput}
               onChange={(e) =>
                 updateQuery({ to: e.target.value, preset: 'custom' })
               }
@@ -1698,7 +1768,7 @@ export function LogsPage() {
 
       {/* Security event detail */}
       <Dialog
-        open={selectedEvent !== null}
+        open={selectedEvent !== null && quickAllow === null}
         onClose={() => setSelectedEvent(null)}
         size="lg"
         title={t('pages.logs.eventDetail')}
@@ -1748,11 +1818,12 @@ export function LogsPage() {
                       <Link
                         to={ruleLink(selectedEvent)}
                         className="text-link hover:underline"
+                        title={selectedEvent.rule_id}
                       >
-                        {selectedEvent.rule_id}
+                        {selectedEvent.rule_name?.trim() || selectedEvent.rule_id}
                       </Link>
                     ) : (
-                      selectedEvent.rule_id
+                      selectedEvent.rule_name?.trim() || selectedEvent.rule_id
                     )
                   ) : undefined,
                 ],
@@ -1778,6 +1849,21 @@ export function LogsPage() {
                   onClick={() => searchValue('client_ip', selectedEvent.client_ip)}
                 />
               </Tooltip>
+              {isWafBlock && (
+                <Tooltip content={t(hasBlockingRule
+                  ? 'pages.logs.quickAllow.title'
+                  : 'pages.logs.quickAllow.noTarget')}>
+                  <Button
+                    size="icon"
+                    variant="secondary"
+                    className="pw-touch-target"
+                    aria-label={t('pages.logs.quickAllow.title')}
+                    icon={<ShieldCheck weight="duotone" className="h-4 w-4" />}
+                    disabled={!canWrite || !quickAllowMatch}
+                    onClick={openQuickAllow}
+                  />
+                </Tooltip>
+              )}
               <Tooltip content={t('pages.logs.blockIp')}>
                 <Button
                   size="icon"
@@ -1846,6 +1932,17 @@ export function LogsPage() {
           </div>
         )}
       </Dialog>
+
+      {quickAllow && canWrite && (
+        <RuleDialog
+          open
+          onClose={() => setQuickAllow(null)}
+          siteId={quickAllow.siteId}
+          groups={quickAllowGroups ?? []}
+          rule={null}
+          createPreset={quickAllow.preset}
+        />
+      )}
 
       {/* Access log detail */}
       <Dialog
@@ -1916,6 +2013,7 @@ export function LogsPage() {
                 ],
                 [
                   t('pages.logs.upstreamStatus'),
+                  selectedFull.upstream_addr &&
                   selectedFull.upstream_status != null &&
                   selectedFull.upstream_status > 0
                     ? String(selectedFull.upstream_status)

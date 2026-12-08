@@ -662,6 +662,8 @@ export interface Rule {
    * URL/expression are read-only — the dialog must not submit other fields.
    */
   managed_rule_id?: string | null
+  skip_rule_id?: string | null
+  skip_rule_name?: string | null
   group_id: string | null
   site_id: string
   name: string
@@ -692,6 +694,7 @@ export interface UpdateGroupRequest {
 }
 
 export interface CreateRuleRequest {
+  skip_rule_id?: string
   name: string
   group_id?: string | null
   description?: string | null
@@ -766,6 +769,13 @@ export const WAF_CATEGORIES: WafCategory[] = [
 
 export const WAF_STACKS: WafStack[] = ['java', 'php', 'python', 'node']
 
+export interface WafAutoBan {
+  enabled: boolean
+  window_secs: number
+  threshold: number
+  duration_secs: number
+}
+
 /** `models::waf_settings::Model` — the persisted site-level grading knobs. */
 export interface WafSettings {
   id: string
@@ -779,6 +789,7 @@ export interface WafSettings {
   advanced_mode: boolean
   /** Body-stage inspection budget in seconds (1-30); 0/missing means 30. */
   body_stage_timeout_secs: number
+  auto_ban: WafAutoBan
   monitor_categories: WafCategory[] | string[]
   monitor_stacks: WafStack[] | string[]
   monitor_managed_rules: string[]
@@ -796,6 +807,7 @@ export interface UpdateWafSettingsRequest {
   paranoia_level?: number
   advanced_mode?: boolean
   body_stage_timeout_secs?: number
+  auto_ban?: WafAutoBan
   monitor_categories?: string[]
   monitor_stacks?: string[]
   monitor_managed_rules?: string[]
@@ -1105,7 +1117,7 @@ export interface RangeQuery {
 
 /**
  * `api::analytics::RangeQuery` + `blocked_only` — `GET /analytics/top-ips`
- * only. `true` filters to IPs with at least one blocked request (server sorts
+ * only. `true` filters to IPs with at least one block event (server sorts
  * by `blocked DESC`); omitted/false keeps the plain "top client IPs" behavior.
  * Kept separate from `RangeQuery` on purpose: no other endpoint accepts it.
  */

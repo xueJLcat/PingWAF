@@ -14,9 +14,9 @@ const intro = {
     primary: { label: "Démarrer en 5 minutes", path: "/quickstart/" },
     secondary: { label: "Lire la documentation", path: "/docs/" },
     stats: [
-      { value: "4 phases", label: "Normaliser → signatures → expressions → score" },
-      { value: "7 RPC", label: "Protocole gRPC du plan de contrôle" },
-      { value: "5 fournisseurs", label: "Intégrations ACME DNS-01" },
+      { value: "Auto-hébergé", label: "Protection de niveau Cloudflare dans votre environnement" },
+      { value: "Cloud hybride", label: "Plan de contrôle centralisé, agents de bordure distribués" },
+      { value: "Grands comptes", label: "Multi-sites, multi-équipes et prêt pour l'audit" },
     ],
     pills: [
       { icon: "shield-check", text: "SQLi · XSS · RCE · traversal" },
@@ -29,24 +29,24 @@ const intro = {
   },
   proof: [
     {
-      value: "Apache-2.0",
-      label: "Open source de bout en bout",
-      note: "Aucune facturation à la requête, aucune dépendance hébergée.",
+      value: "Gratuit",
+      label: "Vraiment open source, vraiment gratuit, sans limitation de fonctionnalités",
+      note: "Pas de facturation à la requête ni de verrouillage ; modification et redistribution libres.",
     },
     {
       value: "Rust",
       label: "Plan de données à mémoire sûre",
-      note: "Pingora + tokio dans un binaire autonome.",
+      note: "Au cœur, Pingora de Cloudflare, éprouvé à grande échelle et fiable.",
     },
     {
-      value: "PostgreSQL",
-      label: "État du plan de contrôle",
-      note: "Sites, règles, instantanés de configuration et audit.",
+      value: "Natif IA",
+      label: "Prise en charge native de MCP, agent intégré",
+      note: "Des skills inclus et un mode lecture seule par défaut, prêt à l'emploi.",
     },
     {
-      value: "gRPC",
-      label: "Synchronisation à chaud",
-      note: "Flux bidirectionnels, sans redémarrage.",
+      value: "PQC",
+      label: "Cryptographie post-quantique",
+      note: "TLS 1.3 avec X25519MLKEM768, prêt pour la transition quantique.",
     },
     {
       value: "96.6%",

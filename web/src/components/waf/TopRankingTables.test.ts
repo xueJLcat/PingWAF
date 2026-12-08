@@ -65,16 +65,17 @@ describe('top ranking tables are shared between the dashboard and site traffic',
   })
 
   it('both pages drill down into the matching log rows through the shared builder', () => {
-    for (const page of [
-      'src/pages/DashboardPage.tsx',
-      'src/pages/sites/TrafficPage.tsx',
-    ]) {
-      const src = read(page)
-      expect(src, page).toMatch(/drillDown\('access'/)
-      expect(src, page).toMatch(/drillDown\('security'/)
-      // 窗口由共享的构建器写入（只传 preset 会让日志页回落到 24h）。
-      expect(src, page).toContain('buildLogsDrillDownUrl')
-      expect(src, page).not.toContain('LOGS_PRESET')
+    const dashboard = read('src/pages/DashboardPage.tsx')
+    const traffic = read('src/pages/sites/TrafficPage.tsx')
+
+    expect(dashboard).toContain("drillDown('security', `client_ip:${r.client_ip} action:block`)")
+    expect(dashboard).toContain("rankingLogUrl('security', 'action:block')")
+    expect(dashboard).toContain('buildLogsDrillDownUrl({ tab, q, hours, siteId, range })')
+    expect(traffic).toMatch(/drillDown\('access'/)
+    expect(traffic).toMatch(/drillDown\('security'/)
+    for (const src of [dashboard, traffic]) {
+      expect(src).toContain('buildLogsDrillDownUrl')
+      expect(src).not.toContain('LOGS_PRESET')
     }
   })
 })

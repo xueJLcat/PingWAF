@@ -74,6 +74,12 @@ export function buildRuleColumns(deps: RuleColumnsDeps): Column<Rule>[] {
               </span>
             )}
           </div>
+          {r.skip_rule_id && (
+            <p className="mt-0.5 truncate text-xs text-fg-subtle" title={r.skip_rule_name ?? r.skip_rule_id}>
+              {t('pages.waf.relatedRule')}{' · '}
+              <span className="font-medium text-fg">{r.skip_rule_name ?? t('pages.waf.relatedRuleUnavailable')}</span>
+            </p>
+          )}
           <p className="pw-mono truncate text-xs text-fg-subtle" title={r.expression}>
             {r.expression}
           </p>
@@ -86,15 +92,17 @@ export function buildRuleColumns(deps: RuleColumnsDeps): Column<Rule>[] {
       accessor: (r) => r.action,
       cell: (r) => (
         <Badge tone={ACTION_TONE[r.action] ?? 'neutral'}>
-          {t(`actions.${r.action}`, r.action)}
+          {r.skip_rule_id
+            ? t('pages.waf.ruleException')
+            : t(`actions.${r.action}`, r.action)}
         </Badge>
       ),
     },
     {
       key: 'mode',
       header: t('pages.waf.mode'),
-      accessor: (r) => r.mode,
-      cell: (r) => (
+      accessor: (r) => r.skip_rule_id ? '' : r.mode,
+      cell: (r) => r.skip_rule_id ? <span className="text-fg-subtle">—</span> : (
         <Badge
           tone={MODE_TONE[r.mode] ?? 'neutral'}
           dot

@@ -154,21 +154,6 @@ export function DashboardPage() {
 
   const { data: sites } = useSitesList()
 
-  /**
-   * Opens the matching log rows for a ranking row — the same drill-down the
-   * site traffic page offers, so both tables behave identically. The selected
-   * window travels with the link (`buildLogsDrillDownUrl`), otherwise a 30-day
-   * ranking would land on a 24-hour query.
-   *
-   * The site filter is only applied when the dashboard itself is scoped: a
-   * cross-site threat IP is ranked across every site, and narrowing the logs to
-   * the site it happened to hit last would show a fraction of the rows the
-   * ranking counted.
-   */
-  const drillDown = (tab: 'access' | 'security', q: string) => {
-    navigate(buildLogsDrillDownUrl({ tab, q, hours, siteId: siteId || null }))
-  }
-
   // Recomputed only when the window or the site filter changes, so the 30s
   // refetch keeps a stable query key and does not invalidate the cache each tick.
   const range = useMemo<RangeQuery>(() => {
@@ -181,6 +166,11 @@ export function DashboardPage() {
       ...(siteId ? { site_id: siteId } : {}),
     }
   }, [hours, siteId])
+
+  const rankingLogUrl = (tab: 'access' | 'security', q: string) =>
+    buildLogsDrillDownUrl({ tab, q, hours, siteId, range })
+  const drillDown = (tab: 'access' | 'security', q: string) =>
+    navigate(rankingLogUrl(tab, q))
 
   const summary = useQuery({
     queryKey: analyticsKeys.summary(range),
@@ -1014,7 +1004,7 @@ export function DashboardPage() {
             title={t('pages.dashboard.topThreatIps')}
             description={t('pages.dashboard.topThreatIpsDescription')}
             action={
-              <Link to="/logs">
+              <Link to={rankingLogUrl('security', 'action:block')}>
                 <Button variant="ghost" size="sm" icon={<ArrowRight weight="bold" className="h-3.5 w-3.5" />}>
                   {t('common.viewAll')}
                 </Button>
@@ -1028,7 +1018,7 @@ export function DashboardPage() {
               error={topIps.error}
               onRetry={() => void topIps.refetch()}
               siteIdFor={(r) => r.top_site_id ?? null}
-              onRowClick={(r) => drillDown('access', `client_ip:${r.client_ip}`)}
+              onRowClick={(r) => drillDown('security', `client_ip:${r.client_ip} action:block`)}
               showAsn
               emptyTitle={t('pages.dashboard.noThreats')}
               emptyDescription={t('pages.dashboard.noThreatsDescription')}

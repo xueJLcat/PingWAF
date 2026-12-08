@@ -240,21 +240,21 @@ export function CustomRulesPanel() {
     }
   }
 
-  // Deep link from the log console: /sites/:siteId/security/protection?rule=<id>
-  // opens that rule's dialog once the list has loaded. `null` until the first
-  // matching pass, so a link present at mount still opens; the param is
-  // stripped on close so revisiting the same link opens the dialog again.
+  // The linked rule can be outside the current search or the first page.
   const requestedRuleId = searchParams.get('rule')
+  const listedRule = allRules.find((rule) => rule.id === requestedRuleId)
+  const requestedRuleQuery = useQuery({
+    queryKey: ruleKeys.detail(siteId, requestedRuleId ?? ''),
+    queryFn: () => rulesApi.get(siteId, requestedRuleId ?? ''),
+    enabled: canWrite && Boolean(requestedRuleId) && !rulesQuery.isPending && !listedRule,
+  })
+  const requestedRule = listedRule ?? requestedRuleQuery.data
   const [lastRequestedRuleId, setLastRequestedRuleId] = useState<string | null>(null)
-  if (
-    canWrite &&
-    requestedRuleId &&
-    !rulesQuery.isPending &&
-    requestedRuleId !== lastRequestedRuleId
-  ) {
-    setLastRequestedRuleId(requestedRuleId)
-    const rule = allRules.find((r) => r.id === requestedRuleId)
-    if (rule) openEdit(rule)
+  if (canWrite && requestedRule && requestedRule.id !== lastRequestedRuleId) {
+    setLastRequestedRuleId(requestedRule.id)
+    openEdit(requestedRule)
+  } else if (!requestedRuleId && lastRequestedRuleId !== null) {
+    setLastRequestedRuleId(null)
   }
 
   /* ── Columns ─────────────────────────────────────────────────────── */
