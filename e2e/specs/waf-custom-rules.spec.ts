@@ -379,14 +379,15 @@ test.describe('WAF custom rules', () => {
         'cause=site-mode-monitor',
       )
 
-      // The rule id shown in the event is a deep link back to the rule dialog:
+      // The rule name shown in the event is a deep link back to the rule dialog:
       // the log and the configuration must agree on what fired.
       const ruleLink = monitorDetail.getByRole('link', {
-        name: /^[0-9a-f-]{36}$/,
+        name: editedName, exact: true,
       })
       await expect(ruleLink).toBeVisible()
-      const ruleId = (await ruleLink.innerText()).trim()
+      const ruleId = await ruleLink.getAttribute('title')
       expect(ruleId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+      expect(new URL(await ruleLink.getAttribute('href') ?? '', page.url()).searchParams.get('rule')).toBe(ruleId)
       await shot(page, 'custom-rules-08-monitor-event-detail')
       await ruleLink.click()
       await expect(page).toHaveURL(
