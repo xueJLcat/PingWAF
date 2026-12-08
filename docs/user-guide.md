@@ -1629,7 +1629,7 @@ impossible without being paired.
 one-time pairing command:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh \
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh \
   | sudo bash -s -- --mode tunnel \
       --server-url https://control-plane:9090 \
       --server-ca-cert control-plane.pem \

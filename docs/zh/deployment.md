@@ -58,9 +58,7 @@ curl -sk -o /dev/null -w '%{http_code}\n' https://localhost:9080/healthz   # 期
   管理员口令由安装器随机生成，且全新数据库在改密前拒绝一切写操作；仍建议用防火墙把 9080 限制在管理网，或用 TLS 反向代理暴露。
   `--listen-public` 只用于远程 agent 场景开放 9090。
 - **校验 release 校验和**：每个发布资产都有 `.sha256`；缺失、格式错误或不匹配时安装器直接退出，不会安装被篡改/截断的包。
-- **Agent 模式下载专用构建**：`--mode agent` 优先下载 `pingwaf-agent-<os>-<arch>.tar.xz`
-  （仅数据面，不含 PostgreSQL / REST API / 控制台），并以 `/usr/local/bin/pingwaf`
-  名称安装，单元与升级路径不变；更早的 release 没有该资产时回退到完整二进制并告警。
+- **节点安装来源**：正式面板的“增加节点”命令按自身的 `pwlocal.*` 标签从 xueJLcat/PingWAF 获取安装脚本和原生发布包。开发构建使用 dev 脚本及 fork 的 Latest。当前原生包支持 Linux/amd64，需要 Python 3 和 xz。安装器核对 SHA-256 后，将包中的边缘程序安装至 `/usr/local/bin/pingwaf-agent`。
 - **随机管理员口令**：未提供 `--admin-password`/`PINGWAF_ADMIN_PASSWORD` 时生成随机口令并**只打印一次**（结束前保存好）；不再有内置默认口令。
 - **生成 `PINGWAF_SECRET_KEY`**：二进制安装器写入 `/etc/pingwaf/pingwaf.env`（`0600`，属主 `pingwaf`，systemd 通过
   `EnvironmentFile=-/etc/pingwaf/pingwaf.env` 读取）；compose 安装器写入 `.env`（`0600`）。升级时保留已有主密钥——静默轮换会使已密封的渠道/AI/备份凭据无法解密。

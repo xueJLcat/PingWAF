@@ -38,11 +38,6 @@ use crate::models::{
 };
 use crate::tunnel_policy;
 
-/// Installer published with the repository root, fetched over HTTPS so a bare
-/// host needs nothing but `curl` (same script the agent uses).
-const INSTALL_SCRIPT_URL: &str =
-    "https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh";
-
 const MAX_NAME_LEN: usize = 120;
 const MAX_DESCRIPTION_LEN: usize = 500;
 
@@ -720,8 +715,9 @@ fn pairing_command(
     token: &str,
 ) -> String {
     let server_url = crate::api::agents::agent_server_url(state, headers);
+    let installer = super::fork_installer(option_env!("PINGWAF_RELEASE_TAG"));
     format!(
-        "curl -fsSL {INSTALL_SCRIPT_URL} | sudo bash -s -- --mode tunnel \
+        "{installer} --mode tunnel \
          --server-url {server_url} --token {token}"
     )
 }

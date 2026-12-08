@@ -86,7 +86,7 @@ cargo build --release --bin pingwaf --features full
 Los binarios precompilados para **Linux (amd64 / arm64)** están disponibles en [Releases](https://github.com/shuaiZend/PingWAF/releases):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh | sudo bash -s -- --mode all-in-one
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh | sudo bash -s -- --mode all-in-one
 ```
 
 ### Puertos predeterminados

@@ -119,7 +119,7 @@ const install = {
     copied: "已复制",
     emptyHint:
       "Agent 模式还需要控制面地址与注册密钥——命令仍然会生成，但在两者补齐之前 Agent 无法注册。",
-    scriptUrl: "https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh",
+    scriptUrl: "https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh",
   },
   deployment: {
     tabs: { compose: "Docker Compose", script: "脚本安装" },

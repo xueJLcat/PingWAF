@@ -63,10 +63,10 @@ Linux では `install.sh` がアーカイブを取得し、`/usr/local/bin` に�
 
 ```bash
 # 対話ウィザード：インストール計画の表示と確認つき
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh -o install.sh && bash install.sh
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh -o install.sh && bash install.sh
 
 # 1 行・無人（パイプ経由は端末がないため質問なし）
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh | bash -s -- --mode all-in-one
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh | bash -s -- --mode all-in-one
 ```
 
 主なオプション：`--mode all-in-one|server|agent`、ユニット作成を省略する `--no-systemd`、質問なしで初期値を渡す `--admin-email` / `--admin-password` / `--tls-sans`（対応する `PINGWAF_*` 環境変数でも可）、変更せずに計画だけ確認する `--dry-run`。

@@ -568,7 +568,7 @@ also ships a hardened unit file, [`pingwaf.service`](../pingwaf.service).
 >   SANs and the version, shows an installation plan, and asks for
 >   confirmation.
 > - **One line, unattended** —
->   `curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh | sudo bash -s -- --mode all-in-one`
+>   `curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh | sudo bash -s -- --mode all-in-one`
 >   installs with the given values and defaults and never prompts (piping
 >   means there is no terminal to prompt on; flags go after `-s --`).
 >   `--dry-run` prints the resolved plan without changing anything.

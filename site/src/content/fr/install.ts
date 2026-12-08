@@ -120,7 +120,7 @@ const install = {
     copied: "Copié",
     emptyHint:
       "Le mode agent a encore besoin d'une URL de plan de contrôle et d'une clé d'enrôlement — la commande est générée, mais l'agent ne pourra pas s'enregistrer tant que les deux ne sont pas fournis.",
-    scriptUrl: "https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh",
+    scriptUrl: "https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh",
   },
   deployment: {
     tabs: { compose: "Docker Compose", script: "Script d'installation" },

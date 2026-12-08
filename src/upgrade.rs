@@ -7,8 +7,8 @@
 //! * the download goes through `curl`, which the installer already requires
 //!   (and which the container healthcheck uses), so the agent build does not
 //!   grow an HTTP client or a second TLS stack;
-//! * the archive is `.tar.gz`, decoded with the `flate2`/`tar` pair the build
-//!   already carries;
+//! * native fork archives use system tar and xz; legacy gzip archives use
+//!   the bundled flate2 and tar libraries;
 //! * the release's `.sha256` sidecar is verified **before** anything is
 //!   extracted, and the extracted binary is asked for its version before it
 //!   replaces the installed one — a truncated download or a swapped artifact
@@ -27,7 +27,46 @@ use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::GzDecoder;
 
 /// Where releases are published. `--repo` overrides it for a fork or a mirror.
-pub const DEFAULT_REPO: &str = "shuaiZend/PingWAF";
+pub const DEFAULT_REPO: &str = "xueJLcat/PingWAF";
+
+fn local_iteration(tag: &str) -> Option<u64> {
+    let (number, label) = tag.strip_prefix("pwlocal.")?.split_once('.')?;
+    if label.is_empty()
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return None;
+    }
+    number.parse().ok()
+}
+
+/// Resolve the commit-qualified archive name from the exact tag's assets.
+fn fork_asset(repo: &str, tag: &str, arch: &str) -> Result<String> {
+    let body = curl(&format!(
+        "https://api.github.com/repos/{repo}/releases/tags/{tag}"
+    ))?;
+    let release: serde_json::Value = serde_json::from_slice(&body)?;
+    let pattern = regex::Regex::new(&format!(
+        r"^pingwaf-[0-9]+\.[0-9]+\.[0-9]+-{}-[0-9a-f]{{12}}-linux-{}\.tar\.xz$",
+        regex::escape(tag),
+        regex::escape(arch)
+    ))?;
+    let assets = release["assets"]
+        .as_array()
+        .context("release has no assets")?;
+    let mut names = assets
+        .iter()
+        .filter_map(|asset| asset["name"].as_str())
+        .filter(|name| pattern.is_match(name));
+    let name = names.next().with_context(|| {
+        format!("no native linux/{arch} archive in {repo} {tag}")
+    })?;
+    anyhow::ensure!(names.next().is_none(), "ambiguous native release assets");
+    Ok(format!(
+        "https://github.com/{repo}/releases/download/{tag}/{name}"
+    ))
+}
 
 /// Binary name of this build: the release archive is named after it.
 pub fn program() -> &'static str {
@@ -190,23 +229,15 @@ pub fn print_version(check: bool) -> Result<()> {
     if !check {
         return Ok(());
     }
-    match latest_version(DEFAULT_REPO) {
-        Ok(latest) => {
-            if is_newer(&latest, current_version()) {
-                println!(
-                    "  latest : {latest} (update available: {} upgrade)",
-                    program()
-                );
-            } else {
-                println!("  latest : {latest} (up to date)");
-            }
-            Ok(())
-        },
-        Err(err) => {
-            println!("  latest : unavailable ({err})");
-            Err(err)
-        },
-    }
+    upgrade(&crate::cli::UpgradeOpts {
+        repo: DEFAULT_REPO.into(),
+        check: true,
+        version: None,
+        force: false,
+        binary: None,
+        no_restart: true,
+        service: None,
+    })
 }
 
 /// Reads a `.sha256` sidecar (`<hash>  <file>`) and returns the hash.
@@ -330,8 +361,34 @@ pub fn upgrade(opts: &crate::cli::UpgradeOpts) -> Result<()> {
         Some(version) => normalize_version(version),
         None => latest_version(repo)?,
     };
-    let current = current_version();
-    let newer = is_newer(&target, current);
+    let native = local_iteration(&target);
+    if repo.eq_ignore_ascii_case(DEFAULT_REPO)
+        && target.starts_with("pwlocal.")
+        && native.is_none()
+    {
+        bail!("invalid fork release tag {target}");
+    }
+    let current = if native.is_some() {
+        option_env!("PINGWAF_RELEASE_TAG").unwrap_or(current_version())
+    } else {
+        current_version()
+    };
+    let newer = if let Some(candidate) = native {
+        match local_iteration(current) {
+            Some(installed) => candidate > installed,
+            None if opts.force && !opts.check => true,
+            None => {
+                println!(
+                    "{}: source build {} has no fork iteration; requested release {target}. Use --force to install it.",
+                    program(),
+                    crate::version::git_hash()
+                );
+                return Ok(());
+            },
+        }
+    } else {
+        is_newer(&target, current)
+    };
     if opts.check {
         if newer {
             println!("{}: update available ({current} -> {target})", program());
@@ -352,8 +409,11 @@ pub fn upgrade(opts: &crate::cli::UpgradeOpts) -> Result<()> {
     }
 
     let arch = release_arch()?;
-    let tag = format!("v{target}");
-    let url = asset_url(repo, &tag, arch);
+    let url = if native.is_some() {
+        fork_asset(repo, &target, arch)?
+    } else {
+        asset_url(repo, &format!("v{target}"), arch)
+    };
     let binary = target_binary(opts.binary.as_deref())?;
     let binary = std::fs::canonicalize(&binary)
         .with_context(|| format!("cannot resolve {}", binary.display()))?;
@@ -397,7 +457,8 @@ fn install_into(
     target: &str,
     binary: &Path,
 ) -> Result<()> {
-    let archive = work.join("release.tar.gz");
+    let asset = url.rsplit('/').next().context("empty release URL")?;
+    let archive = work.join(asset);
     curl_to(url, &archive)?;
     let sidecar = curl(&format!("{url}.sha256"))?;
     let expected = expected_hash(&sidecar)?;
@@ -410,7 +471,24 @@ fn install_into(
     }
 
     let extracted = work.join(program());
-    extract_from_targz(&archive, program(), &extracted)?;
+    let expected_banner = if let Some(directory) = asset.strip_suffix(".tar.xz")
+    {
+        let status = Command::new("tar")
+            .arg("-xJOf")
+            .arg(&archive)
+            .arg(format!("{directory}/{}", program()))
+            .stdout(std::fs::File::create(&extracted)?)
+            .status()
+            .context("extract native release (requires tar and xz)")?;
+        anyhow::ensure!(status.success(), "missing {} in {asset}", program());
+        directory
+            .rsplit('-')
+            .nth(2)
+            .context("missing build commit")?
+    } else {
+        extract_from_targz(&archive, program(), &extracted)?;
+        target
+    };
     make_executable(&extracted)?;
 
     // Prove the artifact is the version it claims to be before it replaces
@@ -429,7 +507,10 @@ fn install_into(
         bail!("the downloaded binary exited non-zero for --version");
     }
     let banner = String::from_utf8_lossy(&probe.stdout);
-    if !banner.contains(target) {
+    if !banner.contains(expected_banner)
+        || (asset.ends_with(".tar.xz")
+            && cfg!(feature = "edge") != banner.contains(", edge"))
+    {
         bail!(
             "the downloaded binary reports '{}', expected version {target}; nothing was replaced",
             banner.trim()
@@ -525,7 +606,10 @@ mod tests {
     }
 
     #[test]
-    fn asset_names_match_the_release_pipeline() {
+    fn fork_iterations_and_legacy_asset_names() {
+        assert_eq!(local_iteration("pwlocal.140.nodeinstall"), Some(140));
+        assert_eq!(local_iteration("v0.33.31"), None);
+        assert_eq!(local_iteration("pwlocal.x.invalid"), None);
         // The workflow publishes `pingwaf-agent-linux-{amd64,arm64}.tar.gz`;
         // a rename there must fail this test rather than 404 an upgrade.
         assert_eq!(
@@ -536,8 +620,8 @@ mod tests {
             )
         );
         assert_eq!(
-            release_api("shuaiZend/PingWAF"),
-            "https://api.github.com/repos/shuaiZend/PingWAF/releases/latest"
+            release_api(DEFAULT_REPO),
+            "https://api.github.com/repos/xueJLcat/PingWAF/releases/latest"
         );
     }
 }

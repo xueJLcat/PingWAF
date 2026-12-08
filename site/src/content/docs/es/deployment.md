@@ -58,10 +58,10 @@ En Linux, `install.sh` descarga el paquete, instala en `/usr/local/bin`, escribe
 
 ```bash
 # asistente interactivo, con plan de instalación y confirmación
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh -o install.sh && bash install.sh
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh -o install.sh && bash install.sh
 
 # una línea, desatendida (sin preguntas — un pipe no tiene terminal)
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh | bash -s -- --mode all-in-one
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh | bash -s -- --mode all-in-one
 ```
 
 Flags: `--mode all-in-one|server|agent`, `--no-systemd` para omitir la unidad, `--admin-email` / `--admin-password` / `--tls-sans` (o las variables `PINGWAF_*` equivalentes) para sembrar valores sin preguntas, y `--dry-run` para previsualizar el plan sin instalar.

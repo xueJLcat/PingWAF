@@ -191,16 +191,16 @@ The installer runs in two modes:
 
 ```bash
 # Interactive: answer the questions, defaults in brackets
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh -o install.sh
 bash install.sh
 
 # One line, unattended (add sudo when the user cannot write /usr/local/bin)
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh | sudo bash -s -- --mode all-in-one
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh | sudo bash -s -- --mode all-in-one
 
 # Agent enrolled against a remote control plane. The gRPC listener serves
 # TLS by default, so use https:// and point --server-ca-cert at the CA that
 # signed the control plane's certificate (Settings → Control plane HTTPS):
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh | sudo bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh | sudo bash -s -- \
   --mode agent --server-url https://10.0.0.1:9090 --api-key pwk_xxx \
   --server-ca-cert /path/to/grpc-ca.pem
 ```
@@ -256,22 +256,12 @@ the script resolved from your options.
   refuses every write until you do. `--listen-public` (or
   `PINGWAF_LISTEN_PUBLIC=1`) opens gRPC too, which only remote agents need.
 
-> Prebuilt release assets are published for **Linux** (amd64/arm64) only; on
-> macOS, [build from source](./quick-start.md#path-2-build-from-source).
->
-> Each release ships four archives per architecture:
-> `pingwaf-linux-{amd64,arm64}.tar.xz` / `.tar.gz` for the control plane and
-> all-in-one modes, and `pingwaf-agent-linux-{amd64,arm64}.tar.xz` / `.tar.gz`
-> for the agent-only build (no PostgreSQL, REST API or embedded dashboard),
-> each with a `.sha256` sidecar. `install.sh --mode agent` prefers the
-> `pingwaf-agent` asset and installs it as `/usr/local/bin/pingwaf-agent`
-> (`pingwaf-agent.service`). On an existing agent install, re-running the
-> installer updates only the `[agent]` keys you pass explicitly in
-> `/etc/pingwaf/pingwaf.toml` (that file wins over `PINGWAF_*`, and the unit
-> carries no duplicate), keeping a timestamped backup; a release
-> that predates it falls back to the full binary with a warning. The installer
-> prefers the `.tar.xz` asset, skips straight to `.tar.gz` when `xz(1)` is not
-> installed locally, and falls back on a failed download.
+> The fork publishes a native Linux/amd64 archive and a SHA-256 sidecar in
+> xueJLcat/PingWAF Releases. The installer requires Python 3 and xz. In agent
+> mode it installs the archive's edge binary as `/usr/local/bin/pingwaf-agent`.
+> A packaged panel pins the installer script and the release to its own
+> `pwlocal.*` tag. A development panel uses the dev script and the fork's
+> Latest release. An unavailable platform or checksum stops installation.
 >
 > The binaries are linked against the glibc of the runner that builds them
 > (Ubuntu 24.04, **glibc 2.39**), so they run on Debian 12+/Ubuntu 24.04+ and

@@ -120,7 +120,7 @@ const install = {
     copied: "Copied",
     emptyHint:
       "Agent mode still needs a control plane URL and an enrollment key — the command is generated, but the agent cannot register until both are provided.",
-    scriptUrl: "https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh",
+    scriptUrl: "https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh",
   },
   deployment: {
     tabs: { compose: "Docker Compose", script: "Install script" },

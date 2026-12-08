@@ -34,7 +34,7 @@ The console (Edge Agents → Tunnels) creates the tunnel and prints a one-time
 pairing command:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh \
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh \
   | sudo bash -s -- --mode tunnel \
       --server-url https://control-plane.example.com:9090 \
       --server-ca-cert control-plane.pem \

@@ -132,7 +132,7 @@ const quickstart = {
           },
         },
       ],
-      note: "On Linux you can skip the build: curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh | sudo bash -s -- --mode all-in-one",
+      note: "On Linux you can skip the build: curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh | sudo bash -s -- --mode all-in-one",
       scene: {
         id: "agents",
         caption: "A source build can run as the control plane, then enroll agents from the fleet page.",

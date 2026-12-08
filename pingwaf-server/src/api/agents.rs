@@ -379,11 +379,6 @@ pub struct EnrollResponse {
     pub certificate_warning: Option<String>,
 }
 
-/// Installer published with the repository root, fetched over HTTPS so a bare
-/// host needs nothing but `curl`.
-const INSTALL_SCRIPT_URL: &str =
-    "https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh";
-
 /// Port assumed when the operator's address omits one.
 const DEFAULT_GRPC_PORT: &str = "9090";
 
@@ -582,8 +577,8 @@ fn install_command_for(
         flags.push_str(&format!(" --server-tls-name {name}"));
     }
     flags.push_str(&format!(" --api-key {token}"));
-    let install =
-        format!("curl -fsSL {INSTALL_SCRIPT_URL} | sudo bash -s -- {flags}");
+    let installer = super::fork_installer(option_env!("PINGWAF_RELEASE_TAG"));
+    let install = format!("{installer} {flags}");
     match ca_pem {
         Some(pem) => format!(
             "cat > {CA_TEMP_PATH} <<'{CA_HEREDOC_DELIMITER}'\n{}\n{CA_HEREDOC_DELIMITER}\n{install}",
@@ -2552,8 +2547,8 @@ mod tests {
         );
         assert_eq!(
             plain,
-            "curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh \
-             | sudo bash -s -- --mode agent --server-url https://waf.example.com:9090 --api-key pwk_test"
+            format!("{} --mode agent --server-url https://waf.example.com:9090 --api-key pwk_test",
+                crate::api::fork_installer(option_env!("PINGWAF_RELEASE_TAG")))
         );
 
         let pinned = install_command_for(

@@ -53,7 +53,7 @@ minutes: 12
 **边缘节点 → 隧道 → Create tunnel**。控制台会创建隧道并显示一次性配对命令：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh \
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh \
   | sudo bash -s -- --mode tunnel \
       --server-url https://control-plane:9090 \
       --server-ca-cert control-plane.pem \

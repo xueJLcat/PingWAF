@@ -1224,3 +1224,28 @@ mod tests {
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     }
 }
+
+/// A native release pins both the installer and its binary to the panel tag.
+fn fork_installer(tag: Option<&str>) -> String {
+    let reference = tag.unwrap_or("dev");
+    let mut command = format!(
+        "curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/{reference}/install.sh | sudo bash -s --"
+    );
+    if let Some(tag) = tag {
+        command.push_str(&format!(" --version {tag}"));
+    }
+    command
+}
+
+#[cfg(test)]
+mod fork_installer_tests {
+    use super::fork_installer;
+
+    #[test]
+    fn release_and_dev_commands_use_the_fork() {
+        let base = "curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/";
+        assert_eq!(fork_installer(None), format!("{base}dev/install.sh | sudo bash -s --"));
+        let tag = "pwlocal.140.nodeinstall";
+        assert_eq!(fork_installer(Some(tag)), format!("{base}{tag}/install.sh | sudo bash -s -- --version {tag}"));
+    }
+}

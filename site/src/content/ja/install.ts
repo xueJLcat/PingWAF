@@ -120,7 +120,7 @@ const install = {
     copied: "コピーしました",
     emptyHint:
       "agent モードにはコントロールプレーン URL と登録キーがまだ必要です — コマンドは生成されますが、両方が揃うまで Agent は登録できません。",
-    scriptUrl: "https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh",
+    scriptUrl: "https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh",
   },
   deployment: {
     tabs: { compose: "Docker Compose", script: "スクリプトインストール" },

@@ -70,10 +70,10 @@ Before upgrading the control plane, back up PostgreSQL. Migration `000104` check
 
 ```bash
 # interactive prompts, with an installation plan and confirmation
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh -o install.sh && bash install.sh
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh -o install.sh && bash install.sh
 
 # one line, unattended (no prompts — piping means there is no terminal)
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh | bash -s -- --mode all-in-one
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh | bash -s -- --mode all-in-one
 ```
 
 In agent mode the installer downloads the agent-only archive (`pingwaf-agent-<os>-<arch>`, the data plane without PostgreSQL, the REST API or the dashboard) and installs it as `/usr/local/bin/pingwaf`, so the unit and commands stay the same. The generated unit also pins mimalloc's first arena from the memory ceiling (64 MiB below 1 GiB, 256 MiB below 4 GiB, 512 MiB up to 16 GiB, else 1 GiB; eager commit only at 4 GiB and above), because mimalloc creates that arena before the runtime can set the option. Flags: `--mode all-in-one|server|agent`, `--no-systemd` to skip the unit, `--admin-email` / `--admin-password` / `--tls-sans` (or the matching `PINGWAF_*` environment variables) to seed settings without prompts, and `--dry-run` to preview the plan without installing.
@@ -130,7 +130,7 @@ Then give that edge a public ingress address in **Agents → [node] → Tunnel i
 **Connector:** create the tunnel in **Agents → Tunnels**, copy the one-time pairing command and run it inside the private network:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh \
+curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh \
   | sudo bash -s -- --mode tunnel \
       --server-url https://control-plane:9090 \
       --server-ca-cert control-plane.pem \

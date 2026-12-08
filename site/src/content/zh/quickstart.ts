@@ -132,7 +132,7 @@ const quickstart = {
           },
         },
       ],
-      note: "在 Linux 上可以跳过构建：curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh | sudo bash -s -- --mode all-in-one",
+      note: "在 Linux 上可以跳过构建：curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh | sudo bash -s -- --mode all-in-one",
       scene: {
         id: "agents",
         caption: "源码构建可以先作为控制面运行，再从集群页面纳管 Agent。",

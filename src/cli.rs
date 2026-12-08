@@ -100,7 +100,7 @@ pub struct UpgradeOpts {
     #[arg(long)]
     pub service: Option<String>,
     /// GitHub repository to download from (owner/name)
-    #[arg(long, default_value = "shuaiZend/PingWAF")]
+    #[arg(long, default_value = crate::upgrade::DEFAULT_REPO)]
     pub repo: String,
 }
 
@@ -652,7 +652,7 @@ fn print_version(args: &[String]) -> ! {
 fn wants_version(args: &[String]) -> bool {
     args.iter()
         .skip(1)
-        .any(|arg| arg == "--version" || arg == "-V")
+        .any(|arg| arg == "-V" || (arg == "--version" && !args.get(1).is_some_and(|cmd| cmd == "upgrade")))
 }
 
 /// Reads one secret from a file: surrounding whitespace and the trailing
@@ -1143,6 +1143,7 @@ mod tests {
         assert!(wants_version(&argv(&["pingwaf", "-V"])));
         assert!(wants_version(&argv(&["pingwaf", "server", "--version"])));
         assert!(!wants_version(&argv(&["pingwaf", "server", "--config=x"])));
+        assert!(!wants_version(&argv(&["pingwaf", "upgrade", "--version", "pwlocal.139.managedban"])));
         assert!(!wants_version(&argv(&["pingwaf"])));
     }
 

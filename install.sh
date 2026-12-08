@@ -3,20 +3,16 @@
 # PingWAF Installation Script
 # ─────────────────────────────────────────────────────────────────────────────
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh | bash -s -- --mode agent --server-url https://... --api-key pwk_...
+#   curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh | bash -s -- --mode agent --server-url https://... --api-key pwk_...
 #   ./install.sh                     # interactive prompts (needs a terminal)
 #   ./install.sh [--version X.Y.Z] [--mode all-in-one|server|agent|tunnel]
 #
 # Options:
 #   --version         Install a specific version (default: latest)
 #   --mode            Operating mode: all-in-one, server, agent, tunnel
-#                     (default: all-in-one). Agent mode installs the agent-only
-#                     build (no control plane or dashboard) as
-#                     /usr/local/bin/pingwaf; agent mode installs the data-plane
-#                     build as /usr/local/bin/pingwaf-agent (unit
-#                     pingwaf-agent.service); tunnel mode installs the tunnel
-#                     connector as /usr/local/bin/pingwaf-tunnel
+#                     Agent installs /usr/local/bin/pingwaf-agent; tunnel
+#                     installs /usr/local/bin/pingwaf-tunnel.
 #   --server-url      Control plane gRPC URL (agent mode)
 #   --api-key         Agent enrollment token (agent mode)
 #   --token           One-time tunnel pairing token (tunnel mode), shown in the
@@ -186,10 +182,8 @@ is_loopback_host() {
 }
 
 # ─── Constants ────────────────────────────────────────────────────────────────
-REPO="shuaiZend/PingWAF"
-# Name the binary is installed under. It stays `pingwaf` in every mode so the
-# systemd unit, the config path and an in-place upgrade keep working; what
-# changes is which release asset is downloaded (see ASSET_PREFIX below).
+REPO="xueJLcat/PingWAF"
+# Default for server and all-in-one. Agent and tunnel select their own names.
 BINARY_NAME="pingwaf"
 # Release asset/binary name. Agent mode prefers the agent-only build, which
 # links the data plane without the control plane (PostgreSQL, REST API, the
@@ -254,10 +248,7 @@ Pass options through the pipe with: bash -s -- <options>
 Options:
   --version VERSION        Install a specific version (default: latest release)
   --mode MODE              Operating mode: all-in-one, server, agent, tunnel.
-                           Agent mode downloads the agent-only build
-                           (pingwaf-agent) and installs it as
-                           /usr/local/bin/pingwaf. Agent mode installs the
-                           data-plane build as /usr/local/bin/pingwaf-agent.
+                           Agent mode installs /usr/local/bin/pingwaf-agent.
                            Tunnel mode installs the tunnel connector as
                            /usr/local/bin/pingwaf-tunnel
                            and pairs it with --token.
@@ -309,21 +300,21 @@ Environment Variables:
 
 Examples:
   # Interactive: answer the questions, defaults in brackets
-  curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh -o install.sh
+  curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh -o install.sh
   bash install.sh
 
   # One line, unattended: all-in-one with the defaults
-  curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh | bash
 
   # One line, unattended: a node as an agent pointing at the control plane
   # (the control plane serves gRPC over TLS by default — use https:// and
   # download its CA from Settings -> Control plane HTTPS, then set it in
   # /etc/pingwaf/pingwaf.toml as agent.server_ca_cert)
-  curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh \
+  curl -fsSL https://raw.githubusercontent.com/xueJLcat/PingWAF/dev/install.sh \
     | bash -s -- --mode agent --server-url https://10.0.0.1:9090 --api-key pwk_xxx
 
   # Specific version, custom database and administrator
-  ./install.sh --version 0.25.0 --db-url "postgres://user:pass@db:5432/pingwaf" \
+  ./install.sh --version pwlocal.139.managedban --db-url "postgres://user:pass@db:5432/pingwaf" \
     --admin-email ops@example.com --tls-sans waf.example.com
 
 After installation:
@@ -733,7 +724,7 @@ print_plan_summary() {
     fi
     echo "  binary:      ${INSTALL_DIR}/${BINARY_NAME}"
     if [[ -n "${PLATFORM:-}" ]]; then
-        echo "  asset:       $(asset_prefix "${MODE:-all-in-one}")-${OS}-${ARCH}.tar.xz"
+        echo "  source:      $REPO releases ($PLATFORM, binary $(asset_prefix "${MODE:-all-in-one}"))"
     fi
     if [[ "${OS:-}" == "linux" ]]; then
         local mem_ceiling mem_reserve mem_eager
@@ -1011,53 +1002,96 @@ if ! echo "$SUPPORTED_PLATFORMS" | grep -q "$PLATFORM"; then
 fi
 
 # ─── Version Resolution ───────────────────────────────────────────────────────
-get_latest_version() {
-    local url="https://api.github.com/repos/${REPO}/releases/latest"
+# Resolve the tag once. Fetch both assets from that immutable release even
+# if the fork publishes another Latest while the installer is running.
+download() {
     if has curl; then
-        curl -fsSL "$url" | grep '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/'
+        curl -fsSL --retry 2 --proto '=https' "$1" -o "$2"
     elif has wget; then
-        wget -qO- "$url" | grep '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/'
+        wget --https-only -q "$1" -O "$2"
     else
-        fatal "Neither curl nor wget found. Please install one of them."
+        fatal "Install curl or wget to download the release."
     fi
 }
 
-if [[ -z "$VERSION" ]]; then
-    info "Fetching latest release version..."
-    VERSION="$(get_latest_version)"
-    if [[ -z "$VERSION" ]]; then
-        fatal "Failed to determine latest version. Use --version to specify manually."
-    fi
+has python3 || fatal "Python 3 is required to read GitHub release metadata."
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT
+release_api="https://api.github.com/repos/${REPO}/releases"
+requested_tag=""
+if [[ -n "$VERSION" ]]; then
+    case "$VERSION" in
+        pwlocal.*) requested_tag="$VERSION" ;;
+        *) requested_tag="v${VERSION#v}" ;;
+    esac
+    [[ "$requested_tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fatal "Invalid release tag."
+    release_api+="/tags/$requested_tag"
+else
+    release_api+="/latest"
 fi
+download "$release_api" "$TMPDIR/release.json" || fatal "Cannot read the requested release from $REPO."
+xz_available=false
+if has xz; then xz_available=true; fi
+selection="$(python3 - "$TMPDIR/release.json" "$requested_tag" "$PLATFORM" "$ASSET_PREFIX" "$xz_available" <<'PY'
+import json
+import re
+import sys
 
-# Strip leading 'v' if present
-VERSION="${VERSION#v}"
-info "Installing PingWAF v${VERSION}"
-
-# ─── Download ─────────────────────────────────────────────────────────────────
-# Releases ship both .tar.xz (primary, smaller) and .tar.gz (compatibility
-# fallback). Prefer xz; skip straight to .tar.gz when xz(1) is not installed,
-# and fall back on a failed download (e.g. releases that predate .tar.xz).
-
-# Verifies one downloaded asset against the published sidecar with
-# `sha256sum -c` (or `shasum -a 256 -c` where coreutils is absent).
-verify_checksum() {
-    local file="$1" sidecar="$2" dir base
-    dir="$(dirname "$file")"
-    base="$(basename "$sidecar")"
-    if has sha256sum; then
-        ( cd "$dir" && sha256sum -c "$base" ) >/dev/null 2>&1
-    elif has shasum; then
-        ( cd "$dir" && shasum -a 256 -c "$base" ) >/dev/null 2>&1
-    else
-        fatal "Neither sha256sum nor shasum is available; cannot verify the release asset."
-    fi
-}
+path, requested, platform, program, xz = sys.argv[1:]
+with open(path) as f:
+    release = json.load(f)
+tag = release["tag_name"]
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag) or (requested and tag != requested):
+    sys.exit("Unexpected release tag in GitHub response")
+assets = {item["name"] for item in release["assets"]}
+suffix = platform.replace("/", "-")
+if tag.startswith("pwlocal."):
+    pattern = rf"pingwaf-[0-9]+\.[0-9]+\.[0-9]+-{re.escape(tag)}-[0-9a-f]{{12}}-{re.escape(suffix)}\.tar\.xz"
+    matches = [name for name in assets if re.fullmatch(pattern, name)]
+    if len(matches) != 1:
+        sys.exit(f"Expected one native {platform} package in {tag}, found {len(matches)}")
+    if xz != "true":
+        sys.exit(f"Install xz to unpack the native release {tag}")
+    name = matches[0]
+else:
+    # Older releases with separate role archives can still be pinned.
+    programs = [program, "pingwaf"] if program == "pingwaf-agent" else [program]
+    formats = ["tar.xz", "tar.gz"] if xz == "true" else ["tar.gz"]
+    candidates = [(p, f"{p}-{suffix}.{ext}") for p in programs for ext in formats]
+    found = next(((p, n) for p, n in candidates if n in assets), None)
+    if not found:
+        sys.exit(f"No {program} archive for {platform} in {tag}")
+    program, name = found
+if name + ".sha256" not in assets:
+    sys.exit(f"Missing checksum for {name}")
+print(tag, name, program)
+PY
+)" || fatal "Cannot select a verified $MODE package for $PLATFORM from $REPO."
+read -r VERSION ASSET_NAME ARCHIVE_BINARY <<< "$selection"
+ARCHIVE_DIR="${ASSET_NAME%.tar.*}"
+url="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET_NAME}"
+info "Installing $ARCHIVE_BINARY from $REPO release $VERSION ($ASSET_NAME)"
+download "$url" "$TMPDIR/$ASSET_NAME" || fatal "Package download failed."
+download "$url.sha256" "$TMPDIR/$ASSET_NAME.sha256" || fatal "Checksum download failed."
+read -r expected filename < "$TMPDIR/$ASSET_NAME.sha256"
+[[ "$expected" =~ ^[0-9a-fA-F]{64}$ && "${filename#\*}" == "$ASSET_NAME" ]] || fatal "Invalid checksum for $ASSET_NAME."
+if has sha256sum; then
+    actual=$(sha256sum "$TMPDIR/$ASSET_NAME")
+elif has shasum; then
+    actual=$(shasum -a 256 "$TMPDIR/$ASSET_NAME")
+else
+    fatal "Install sha256sum or shasum to verify the release."
+fi
+[[ "${actual%% *}" == "${expected,,}" ]] || fatal "Checksum mismatch for $ASSET_NAME."
+if [[ "$ARCHIVE_BINARY" == pingwaf-agent ]]; then AGENT_ONLY_BUILD=true; fi
+if [[ "$MODE" == agent && "$ARCHIVE_BINARY" == pingwaf ]]; then
+    warn "This legacy release ships the full binary for agent mode."
+fi
 
 # Rejects an archive that would write outside the temp directory (absolute
 # paths, `..` components) or that is not the expected single release directory.
 verify_archive_members() {
-    local archive="$1" list="${TMPDIR}/members.txt" prefix="${ASSET_PREFIX}-${OS}-${ARCH}/"
+    local archive="$1" list="${TMPDIR}/members.txt" prefix="$ARCHIVE_DIR/"
     case "$archive" in
         *.tar.xz) tar -tJf "$archive" > "$list" ;;
         *.tar.gz) tar -tzf "$archive" > "$list" ;;
@@ -1069,99 +1103,15 @@ verify_archive_members() {
     if grep -Eq '(^/|(^|/)\.\.(/|$))' "$list"; then
         fatal "The archive contains an unsafe path (absolute or '..'); refusing to extract it."
     fi
-    if grep -v "^${prefix}" "$list" | grep -q .; then
+    if ! awk -v prefix="$prefix" 'index($0, prefix) != 1 { exit 1 }' "$list"; then
         fatal "The archive contains entries outside '${prefix}'; refusing to extract it."
     fi
 }
 
-fetch_asset() {
-    local ext url checksum_url expected downloaded prefix
-    # Agent mode prefers the agent-only archive. Releases before it existed
-    # only shipped the full binary, so a pinned old version falls back to that
-    # (and says so): `--mode agent --version <old>` keeps working.
-    local prefixes=("$ASSET_PREFIX")
-    if [[ "$MODE" == "agent" && "$ASSET_PREFIX" != "pingwaf" ]]; then
-        prefixes+=("pingwaf")
-    fi
-    for prefix in "${prefixes[@]}"; do
-        for ext in tar.xz tar.gz; do
-            if [[ "$ext" == "tar.xz" ]] && ! has xz; then
-                info "xz(1) not found — falling back to the .tar.gz asset."
-                continue
-            fi
-            ASSET_NAME="${prefix}-${OS}-${ARCH}.${ext}"
-            url="https://github.com/${REPO}/releases/download/v${VERSION}/${ASSET_NAME}"
-            checksum_url="${url}.sha256"
-            info "Downloading ${ASSET_NAME}..."
-            info "URL: ${url}"
-            downloaded=false
-            if has curl; then
-                if curl -fsSL --proto '=https' "$url" -o "${TMPDIR}/${ASSET_NAME}" \
-                    && curl -fsSL --proto '=https' "$checksum_url" -o "${TMPDIR}/${ASSET_NAME}.sha256"; then
-                    downloaded=true
-                fi
-            elif has wget; then
-                if wget -q "$url" -O "${TMPDIR}/${ASSET_NAME}" \
-                    && wget -q "$checksum_url" -O "${TMPDIR}/${ASSET_NAME}.sha256"; then
-                    downloaded=true
-                fi
-            else
-                fatal "Neither curl nor wget found. Please install one of them."
-            fi
-            if [[ "$downloaded" != "true" ]]; then
-                warn "Download failed for ${ASSET_NAME} (asset or its .sha256) — trying the next format."
-                continue
-            fi
-            # Every release ships a .sha256 sidecar; a missing, malformed or
-            # mismatching one is fatal. Nothing is extracted or executed before
-            # this check passes.
-            expected="$(awk 'NR == 1 { print $1 }' "${TMPDIR}/${ASSET_NAME}.sha256")"
-            if [[ ! "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
-                fatal "The .sha256 sidecar for ${ASSET_NAME} is missing or malformed; refusing to install."
-            fi
-            if ! verify_checksum "${TMPDIR}/${ASSET_NAME}" "${TMPDIR}/${ASSET_NAME}.sha256"; then
-                fatal "Checksum mismatch for ${ASSET_NAME} (published: ${expected}). Refusing to install."
-            fi
-            if [[ "$prefix" != "$ASSET_PREFIX" ]]; then
-                warn "No agent-only build in v${VERSION}; falling back to the full binary (larger footprint)."
-                ASSET_PREFIX="$prefix"
-                ARCHIVE_BINARY="$prefix"
-            fi
-            if [[ "$MODE" == "agent" && "$ASSET_PREFIX" == "pingwaf-agent" ]]; then
-                AGENT_ONLY_BUILD=true
-            fi
-            success "Verified the sha256 of ${ASSET_NAME}."
-            return 0
-        done
-    done
-    fatal "Download failed. Check that version v${VERSION} exists and has a ${ASSET_PREFIX}-${OS}-${ARCH} asset."
-}
-
-TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
-
-ASSET_NAME=""
-fetch_asset
-
-# ─── Extract & Install Binary ─────────────────────────────────────────────────
-# The checksum has already been verified; still refuse archives whose member
-# paths could escape the temp directory before tar touches the filesystem.
-verify_archive_members "${TMPDIR}/${ASSET_NAME}"
-
-info "Extracting..."
-case "$ASSET_NAME" in
-    *.tar.xz) tar -xJf "${TMPDIR}/${ASSET_NAME}" -C "$TMPDIR" ;;
-    *.tar.gz) tar -xzf "${TMPDIR}/${ASSET_NAME}" -C "$TMPDIR" ;;
-    *)        fatal "Unexpected asset name: ${ASSET_NAME}" ;;
-esac
-
-# The release archive contains exactly one binary with this name. There is no
-# "first executable" fallback: an unexpected archive layout is an error, not an
-# invitation to install an arbitrary file.
-BINARY_PATH="$(find "${TMPDIR}/${ASSET_PREFIX}-${OS}-${ARCH}" -name "$ARCHIVE_BINARY" -type f | head -n1)"
-if [[ -z "$BINARY_PATH" ]]; then
-    fatal "Binary '${ARCHIVE_BINARY}' not found in the verified archive."
-fi
+verify_archive_members "$TMPDIR/$ASSET_NAME"
+BINARY_PATH="$TMPDIR/$ARCHIVE_BINARY"
+tar -xOf "$TMPDIR/$ASSET_NAME" "$ARCHIVE_DIR/$ARCHIVE_BINARY" > "$BINARY_PATH" || fatal "Missing $ARCHIVE_BINARY in $ASSET_NAME."
+[[ -s "$BINARY_PATH" ]] || fatal "Empty binary in $ASSET_NAME."
 
 chmod +x "$BINARY_PATH"
 
@@ -1174,7 +1124,7 @@ if ! "$BINARY_PATH" --version >/dev/null 2>&1; then
     fatal "The downloaded binary cannot run on this system: ${smoke_error}
        Release assets are built on Ubuntu 24.04 and need glibc 2.39 or newer.
        On older distributions (CentOS/RHEL, Debian 11, Ubuntu 20.04, Alpine,
-       ...) build from source instead: https://github.com/${REPO}/blob/main/docs/quick-start.md#path-2-build-from-source"
+       ...) build from source instead: https://github.com/${REPO}/blob/dev/docs/quick-start.md#path-2-build-from-source"
 fi
 # The agent archive must actually contain the agent-only build. The version
 # banner marks it with `edge`; a wrongly packaged (or swapped) artifact would
@@ -2027,7 +1977,7 @@ print_firewall_hints
 # ─── Success ──────────────────────────────────────────────────────────────────
 echo ""
 echo "${BOLD}${GREEN}═══════════════════════════════════════════════════════════════${NO_COLOR}"
-echo "${BOLD}${GREEN}  PingWAF v${VERSION} installed successfully!${NO_COLOR}"
+echo "${BOLD}${GREEN}  PingWAF ${VERSION} installed successfully!${NO_COLOR}"
 echo "${BOLD}${GREEN}═══════════════════════════════════════════════════════════════${NO_COLOR}"
 echo ""
 echo "  Binary:    ${INSTALL_DIR}/${BINARY_NAME}"
