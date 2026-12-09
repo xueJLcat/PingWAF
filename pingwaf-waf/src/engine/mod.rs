@@ -26,7 +26,7 @@ use pingwaf_profiler::{record_method, track_memory, Method, Module};
 use serde::{Deserialize, Serialize};
 
 use crate::normalize::ValueSource;
-use crate::normalize::{normalize_request, NormalizedRequest};
+use crate::normalize::{normalize_request_with_host, NormalizedRequest};
 use crate::rules::expression::{evaluate, EvalContext, Expression};
 use crate::rules::managed::{default_managed_rules, managed_rule_category};
 use crate::rules::signatures::{
@@ -292,6 +292,10 @@ pub struct RequestData {
     pub query: String,
     /// Header pairs in wire order; names will be lower-cased internally.
     pub headers: Vec<(String, String)>,
+    /// Effective request host, resolved by the site router (URI authority
+    /// first, then the `Host` header). HTTP/2 keeps the authority in the URI
+    /// rather than in the header list, so the WAF must receive this separately.
+    pub host: String,
     pub body: Option<bytes::Bytes>,
     pub client_ip: String,
     /// Optional GeoIP country code (ISO-3166 alpha-2).
@@ -309,6 +313,7 @@ impl RequestData {
             path: path.into(),
             query: String::new(),
             headers: Vec::new(),
+            host: String::new(),
             body: None,
             client_ip: String::new(),
             country_code: None,
@@ -810,7 +815,7 @@ impl WafEngine {
         }
 
         let normalize_started = Instant::now();
-        let normalized = normalize_request(
+        let normalized = normalize_request_with_host(
             &request.method,
             &request.path,
             &request.query,
@@ -818,6 +823,7 @@ impl WafEngine {
             request.body.as_deref(),
             self.max_decode_layers,
             self.level.is_strict(),
+            (!request.host.is_empty()).then_some(request.host.as_str()),
         );
         record_method(
             Method::WafNormalize,
@@ -1991,7 +1997,7 @@ impl WafEngine {
         &self,
         request: &'a RequestData,
     ) -> NormalizedRequest<'a> {
-        normalize_request(
+        normalize_request_with_host(
             &request.method,
             &request.path,
             &request.query,
@@ -1999,6 +2005,7 @@ impl WafEngine {
             request.body.as_deref(),
             self.max_decode_layers,
             self.level.is_strict(),
+            (!request.host.is_empty()).then_some(request.host.as_str()),
         )
     }
 }
@@ -2006,6 +2013,7 @@ impl WafEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::normalize::normalize_request;
 
     fn engine() -> WafEngine {
         // No wall-clock deadline in unit tests: the production default is a
@@ -2026,6 +2034,7 @@ mod tests {
                 ("User-Agent".into(), "Mozilla/5.0".into()),
                 ("Host".into(), "example.com".into()),
             ],
+            host: "example.com".into(),
             body: None,
             client_ip: "203.0.113.10".into(),
             country_code: Some("US".into()),
@@ -2919,6 +2928,44 @@ mod tests {
         e.update_rules(vec![custom]);
         // Managed rules preserved, plus one custom.
         assert_eq!(e.rule_count(), initial + 1);
+    }
+
+    #[test]
+    fn http2_authority_only_host_reaches_waf_rules() {
+        // HTTP/2 carries the host in the URI authority, not in the ordinary
+        // header list. The site router resolves it; the WAF must use that
+        // effective host instead of only scanning headers.
+        let custom = CompiledRule::compile(
+            "SSRF-EXEMPT",
+            "exempt subscription endpoint",
+            r#"http.host eq "api.example.com" and http.request.method eq "GET" and http.request.uri.path eq "/v1/subscribe""#,
+            RuleAction::Block,
+            1,
+            vec![],
+        )
+        .unwrap();
+        let e = WafEngine::new(&WafEngineConfig {
+            rules: vec![custom],
+            ..Default::default()
+        });
+
+        let mut r = req("GET", "/v1/subscribe", "");
+        r.host = "api.example.com".into();
+        r.headers.clear();
+        r.protocol = "HTTP/2.0".into();
+        let v = e.inspect(&r);
+        assert!(
+            matches!(v.action, WafAction::Block),
+            "authority-only host did not match: {v:?}"
+        );
+
+        let mut wrong_path = r.clone();
+        wrong_path.path = "/v1/other".into();
+        assert_eq!(e.inspect(&wrong_path).action, WafAction::Pass);
+
+        let mut wrong_method = r.clone();
+        wrong_method.method = "POST".into();
+        assert_eq!(e.inspect(&wrong_method).action, WafAction::Pass);
     }
 
     #[test]

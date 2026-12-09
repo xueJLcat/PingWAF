@@ -1,24 +1,63 @@
+import { useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { PageHeader } from '@/components/PageHeader'
+import { Tabs } from '@/components/ui/Tabs'
 import { UsersAdminCard } from '@/components/account/UsersAdminCard'
+import { ConsoleOidcProvidersCard } from '@/components/account/ConsoleOidcProvidersCard'
+import { ConsoleLoginPolicyCard } from '@/components/account/ConsoleLoginPolicyCard'
+import { useCanWrite } from '@/hooks'
 
-/**
- * Console authentication administration.
- *
- * Phase one exposes the existing dashboard accounts here. Console OIDC and
- * the login policy are deliberately not shown until their backend exists.
- */
+type Tab = 'users' | 'providers' | 'policy'
+
+function parseTab(value: string | null): Tab {
+  return value === 'providers' || value === 'policy' ? value : 'users'
+}
+
+/** Console authentication: accounts, console-only OIDC and the login policy. */
 export function AdminAuthPage() {
   const { t } = useTranslation()
+  const canWrite = useCanWrite()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const tab = parseTab(searchParams.get('tab'))
+
+  const setTab = (next: string) => {
+    const params = new URLSearchParams(searchParams)
+    params.set('tab', next)
+    setSearchParams(params, { replace: true })
+  }
+
   return (
     <div className="animate-slide-up">
       <PageHeader
         title={t('pages.adminAuth.title')}
         description={t('pages.adminAuth.description')}
       />
-      <div className="max-w-4xl">
-        <UsersAdminCard />
-      </div>
+      <Tabs
+        variant="pill"
+        className="mb-5"
+        value={tab}
+        onChange={setTab}
+        items={[
+          { value: 'users', label: t('pages.consoleAuth.tabUsers') },
+          { value: 'providers', label: t('pages.consoleAuth.tabProviders') },
+          { value: 'policy', label: t('pages.consoleAuth.tabPolicy') },
+        ]}
+      />
+      {tab === 'users' && (
+        <div className="max-w-4xl">
+          <UsersAdminCard />
+        </div>
+      )}
+      {tab === 'providers' && (
+        <div className="max-w-4xl">
+          <ConsoleOidcProvidersCard canWrite={canWrite} />
+        </div>
+      )}
+      {tab === 'policy' && (
+        <div className="max-w-4xl">
+          <ConsoleLoginPolicyCard />
+        </div>
+      )}
     </div>
   )
 }

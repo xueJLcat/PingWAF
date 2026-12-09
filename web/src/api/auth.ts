@@ -20,6 +20,10 @@ export const authApi = {
   register: (data: RegisterRequest) =>
     apiClient.post<LoginResponse>('/auth/register', data, { skipAuth: true }),
 
+  /** Exchanges the one-time code from the OIDC callback for dashboard tokens. */
+  oidcExchange: (code: string) =>
+    apiClient.post<LoginResponse>('/auth/oidc/exchange', { code }, { skipAuth: true }),
+
   /** Silent session extension using the persisted refresh token. */
   refresh: (refreshToken: string) =>
     apiClient.post<LoginResponse>('/auth/refresh', { refresh_token: refreshToken }, { skipAuth: true }),

@@ -203,25 +203,30 @@ async fn add_admin(opts: AddAdminOpts) -> anyhow::Result<()> {
     let password_hash = hash_password(&password)
         .map_err(|err| anyhow::anyhow!("cannot hash the password: {err}"))?;
     let now = Utc::now();
-    let row = user::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        email: Set(email),
-        password_hash: Set(password_hash),
-        name: Set(Some(
-            opts.name
-                .clone()
-                .unwrap_or_else(|| "Administrator".to_string()),
-        )),
-        role: Set(role::ADMIN.to_string()),
-        disabled: Set(false),
-        must_change_password: Set(true),
-        token_version: Set(0),
-        created_at: Set(now),
-        updated_at: Set(now),
-    }
-    .insert(&db)
-    .await
-    .context("cannot create the administrator")?;
+    let row =
+        user::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            email: Set(email),
+            password_hash: Set(password_hash),
+            auth_source: Set(
+                pingwaf_server::models::auth_source::LOCAL.to_string()
+            ),
+            break_glass: Set(false),
+            name: Set(Some(
+                opts.name
+                    .clone()
+                    .unwrap_or_else(|| "Administrator".to_string()),
+            )),
+            role: Set(role::ADMIN.to_string()),
+            disabled: Set(false),
+            must_change_password: Set(true),
+            token_version: Set(0),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .context("cannot create the administrator")?;
 
     println!("administrator {} created (id {})", row.email, row.id);
     if generated {
@@ -253,9 +258,17 @@ async fn reset_password(opts: ResetPasswordOpts) -> anyhow::Result<()> {
     // left a leaked session working until its own expiry, which defeats the
     // point of resetting a compromised password from the CLI.
     let next_token_version = row.token_version + 1;
+    let break_glass = opts.break_glass;
     let mut active: user::ActiveModel = row.into();
     active.password_hash = Set(password_hash);
     active.token_version = Set(next_token_version);
+    if break_glass {
+        active.auth_source =
+            Set(pingwaf_server::models::auth_source::LOCAL.to_string());
+        active.break_glass = Set(true);
+        active.disabled = Set(false);
+        active.role = Set(role::ADMIN.to_string());
+    }
     active.updated_at = Set(Utc::now());
     let row = active
         .update(&db)

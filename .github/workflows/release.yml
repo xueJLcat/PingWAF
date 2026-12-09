@@ -183,6 +183,12 @@ jobs:
     needs: [release-notes, web-dist]
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 120
+    env:
+      # Keep the C dependencies on the same x86-64 baseline as the Rust code.
+      # `CFLAGS` is read by cc-rs, aws-lc-sys and libmimalloc-sys. The arm64
+      # leg leaves both empty, so it keeps its own target defaults.
+      CFLAGS: ${{ matrix.cflags }}
+      CXXFLAGS: ${{ matrix.cflags }}
     permissions:
       contents: write # upload assets into the release created above
       # Build provenance: sign the release assets with the workflow's OIDC
@@ -198,6 +204,7 @@ jobs:
             runs-on: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             features: "--features tracing,imageoptim"
+            cflags: "-march=x86-64 -mtune=generic"
           - plat: linux
             arch: arm64
             # ubuntu-22.04-arm ships protoc 3.12, which rejects proto3 optional
@@ -205,6 +212,7 @@ jobs:
             runs-on: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             features: "--features tracing,imageoptim"
+            cflags: ""
     steps:
       - name: Checkout
         uses: actions/checkout@v7

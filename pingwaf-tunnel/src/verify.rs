@@ -164,6 +164,7 @@ mod tests {
     use crate::cert::TunnelCertificate;
 
     fn provider() -> Arc<CryptoProvider> {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         default_provider().unwrap()
     }

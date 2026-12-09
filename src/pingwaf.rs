@@ -1744,9 +1744,11 @@ fn convert_proxy_config_with_handler(
 
     // A generated site must not accept an unbounded request body by default.
     // Explicit per-location caps from the control plane still win.
+    let bytes = cached.client_max_body_size.unwrap_or(16_000_000);
+    let body_limit = (bytes > 0).then(|| bytesize::ByteSize::b(bytes));
     for location in locations.values_mut() {
         if location.client_max_body_size.is_none() {
-            location.client_max_body_size = "16MB".parse().ok();
+            location.client_max_body_size = body_limit;
         }
     }
     let basic = BasicConf {
@@ -1813,7 +1815,7 @@ fn convert_proxy_config_with_handler(
                 // Below every route and tied with (behind, by stable sort)
                 // the site `/` fallbacks.
                 weight: Some(0),
-                client_max_body_size: "16MB".parse().ok(),
+                client_max_body_size: body_limit,
                 ..Default::default()
             },
         );
@@ -3341,6 +3343,7 @@ pub fn main() {
     // rustls refuses to pick one implicitly and panics on first TLS use.
     // Install ring explicitly — the same provider the pingora rustls backend
     // uses. `install_default` returns Err when already installed; ignore it.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Allocator retention policy (adaptive by memory ceiling, overridable
@@ -3790,6 +3793,49 @@ mod tests {
         let mut cached = CachedRules::default();
         cached.sites.insert(site.site_id.clone(), Arc::new(site));
         cached
+    }
+
+    #[test]
+    fn generated_body_cap_uses_the_deployment_setting() {
+        let mut site = site_rules("site1", "a.example.com");
+        site.upstreams = vec![pool("", vec![peer("10.0.0.1:8080")])];
+        let mut cached = one_site_cache(site);
+        let dir = tempfile::tempdir().unwrap();
+
+        cached.client_max_body_size = Some(8_000_000);
+        let config =
+            cached_rules_to_pingap_config(&cached, dir.path()).unwrap();
+        assert!(
+            config
+                .locations
+                .values()
+                .all(|location| location.client_max_body_size
+                    == Some(bytesize::ByteSize::b(8_000_000))),
+            "the configured cap must reach every generated location"
+        );
+
+        cached.client_max_body_size = Some(0);
+        let config =
+            cached_rules_to_pingap_config(&cached, dir.path()).unwrap();
+        assert!(
+            config
+                .locations
+                .values()
+                .all(|location| location.client_max_body_size.is_none()),
+            "0 means unlimited and must not write a per-location cap"
+        );
+
+        cached.client_max_body_size = None;
+        let config =
+            cached_rules_to_pingap_config(&cached, dir.path()).unwrap();
+        assert!(
+            config
+                .locations
+                .values()
+                .all(|location| location.client_max_body_size
+                    == Some(bytesize::ByteSize::b(16_000_000))),
+            "an old control plane keeps the historical 16MB cap"
+        );
     }
 
     fn error_page(

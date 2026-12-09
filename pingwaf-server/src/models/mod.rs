@@ -26,6 +26,7 @@ pub mod challenge_settings;
 pub mod config_backup_targets;
 pub mod config_backups;
 pub mod config_versions;
+pub mod console_auth;
 pub mod control_plane_boots;
 pub mod control_plane_stops;
 pub mod control_plane_tls;
@@ -78,6 +79,14 @@ pub use certificates::site_certificates;
 pub use config_backup_targets as config_backup_target;
 pub use config_backups as config_backup;
 pub use config_versions as config_version;
+pub use console_auth::{
+    console_auth_settings as console_auth_setting,
+    console_oidc_codes as console_oidc_code,
+    console_oidc_providers as console_oidc_provider,
+    console_oidc_states as console_oidc_state,
+    console_role_mappings as console_role_mapping,
+    console_user_identities as console_user_identity,
+};
 pub use control_plane_boots::control_plane_boots as control_plane_boot;
 pub use control_plane_stops::control_plane_stops as control_plane_stop;
 pub use control_plane_tls::{
@@ -118,7 +127,9 @@ pub use tunnels::{
     tunnel_connectors as tunnel_connector, tunnel_sessions as tunnel_session,
     tunnel_settings as tunnel_setting, tunnel_status,
 };
-pub use users::{api_keys as api_key, permission, role, users as user};
+pub use users::{
+    api_keys as api_key, auth_source, permission, role, users as user,
+};
 pub use visitor_auth_states::visitor_auth_states as visitor_auth_state;
 pub use visitor_passkeys::{
     visitor_passkey_states as visitor_passkey_state,

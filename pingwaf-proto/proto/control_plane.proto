@@ -630,6 +630,11 @@ message RuleBundle {
   // Keys this site may reference; ranges resolve against
   // `SiteConfig.ip_groups`. Empty on legacy bundles, which carry `ip_groups`.
   repeated string ip_group_keys = 38;
+
+  // Deployment-wide request-body cap for generated proxy locations, in bytes.
+  // 0 = unlimited. Absent = old server: the data plane keeps its 16 MB
+  // default rather than silently removing the cap.
+  optional uint64 client_max_body_size = 39;
 }
 
 // One whitelisted request path and the protection layers it skips.

@@ -1230,6 +1230,7 @@ fn main() {
     // Same rationale as pingwaf::main: the graph pulls in two rustls crypto
     // providers (ring + aws-lc-rs), so install ring explicitly before any
     // TLS listener or client initialises. No-op if already installed.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Allocator retention policy (adaptive by memory ceiling, überridable

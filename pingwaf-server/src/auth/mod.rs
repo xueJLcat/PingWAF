@@ -3,6 +3,7 @@
 
 pub mod jwt;
 pub mod middleware;
+pub mod oidc;
 pub mod password;
 
 use crate::models::user;
@@ -41,6 +42,8 @@ mod tests {
             id: uuid::Uuid::new_v4(),
             email: "ops@example.com".to_string(),
             password_hash: String::new(),
+            auth_source: crate::models::auth_source::LOCAL.into(),
+            break_glass: false,
             name: None,
             role: crate::models::role::ADMIN.to_string(),
             disabled: false,

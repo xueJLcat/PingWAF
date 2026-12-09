@@ -57,6 +57,7 @@ afterEach(() => {
 async function openEvent(overrides: Partial<SecurityEvent> = {}, role = 'admin') {
   useAuthStore.setState({ user: {
     id: 'user-1', email: 'user@example.com', name: null, role,
+    auth_source: 'local', break_glass: false,
     must_change_password: false, disabled: false,
     created_at: event.timestamp, updated_at: event.timestamp,
   } })

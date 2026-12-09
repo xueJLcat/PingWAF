@@ -74,6 +74,15 @@ pub async fn passkey_enabled(
     db: &sea_orm::DatabaseConnection,
     boot_default: bool,
 ) -> Result<bool, sea_orm::DbErr> {
+    // The console login policy is authoritative. The old instance_settings
+    // key remains a fallback for databases restored before migration 000128.
+    if let Some(policy) =
+        crate::models::console_auth_setting::Entity::find_by_id(1)
+            .one(db)
+            .await?
+    {
+        return Ok(policy.passkey_enabled);
+    }
     let row = instance_setting::Entity::find_by_id(PASSKEY_ENABLED_KEY)
         .one(db)
         .await?;
@@ -303,6 +312,7 @@ async fn register_begin(
     // would outlive the disable. The extractor keeps accepting the token (it
     // cannot see the row), so the check lives here.
     ensure_account_active(&account)?;
+    ensure_local_account(&account)?;
     let display_name = account
         .name
         .as_deref()
@@ -350,6 +360,7 @@ async fn register_finish(
             ApiError::Unauthorized("account no longer exists".to_string())
         })?;
     ensure_account_active(&account)?;
+    ensure_local_account(&account)?;
 
     let mut response = payload;
     response.name = Some(validate_name(
@@ -430,6 +441,7 @@ async fn login_finish(
     // passkey bound before the administrator disabled the account (or before a
     // credential change bumped `token_version`) must not mint a fresh session.
     ensure_account_active(&account)?;
+    ensure_local_account(&account)?;
 
     tracing::info!(%user_id, "user logged in with a passkey");
 
@@ -440,13 +452,15 @@ async fn login_finish(
     let login_user_id = account.id;
     let login_email = account.email.clone();
     tokio::spawn(async move {
-        crate::notify::login_anomaly::record_login(
+        crate::notify::login_anomaly::record_login_with_method(
             &db,
             login_user_id,
             &login_email,
             &headers,
             connect_info.map(|info| info.0.peer_addr.ip()),
             false,
+            Some("passkey"),
+            None,
         )
         .await;
     });
@@ -461,6 +475,18 @@ async fn login_finish(
 /// that the account may still sign in: the disabled flag and the unknown-role
 /// guard apply to every factor. The wording matches the password login
 /// (`crate::api::auth`) so a caller cannot tell the two flows apart.
+/// OIDC-provisioned accounts have no local password; a passkey would be a
+/// second local credential that bypasses the identity provider. Keep local
+/// factors on local accounts (the break-glass account is local).
+fn ensure_local_account(account: &user::Model) -> Result<(), ApiError> {
+    if account.auth_source == crate::models::auth_source::OIDC {
+        return Err(ApiError::Forbidden(
+            "OIDC accounts cannot use local passkeys".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_account_active(account: &user::Model) -> Result<(), ApiError> {
     if account.disabled {
         tracing::debug!(user_id = %account.id, "passkey login failed: account disabled");
@@ -1229,6 +1255,8 @@ mod tests {
             id: Uuid::new_v4(),
             email: "ops@example.com".into(),
             password_hash: "$2b$10$secret".into(),
+            auth_source: crate::models::auth_source::LOCAL.into(),
+            break_glass: false,
             name: Some("Ops".into()),
             role: role_name.into(),
             disabled,

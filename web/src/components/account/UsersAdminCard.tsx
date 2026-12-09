@@ -7,6 +7,7 @@ import { Card, CardBody, CardHeader } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
+import { Switch } from '@/components/ui/Switch'
 import { Badge } from '@/components/ui/Badge'
 import { Dialog } from '@/components/ui/Dialog'
 import { Table, type Column } from '@/components/ui/Table'
@@ -16,6 +17,7 @@ import { SkeletonRows } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
 import { usersApi, usersKeys } from '@/api/users'
+import { consoleAuthApi } from '@/api/consoleAuth'
 import { useAuthStore } from '@/stores/authStore'
 import { formatDateTime } from '@/lib/format'
 import type { CreateUserRequest, UpdateUserRequest, User } from '@/api/types'
@@ -62,12 +64,27 @@ export function UsersAdminCard() {
   const [editName, setEditName] = useState('')
   const [editEmail, setEditEmail] = useState('')
   const [editRole, setEditRole] = useState<string>('viewer')
+  const [editBreakGlass, setEditBreakGlass] = useState(false)
+  const [linkProvider, setLinkProvider] = useState('')
   const [pendingDisable, setPendingDisable] = useState<User | null>(null)
 
   const usersQuery = useQuery({
     queryKey: usersKeys.list(),
     queryFn: () => usersApi.list(),
     select: (page) => page.items,
+  })
+
+  const providersQuery = useQuery({
+    queryKey: ['console-auth', 'providers'],
+    queryFn: consoleAuthApi.providers,
+    retry: false,
+  })
+
+  const identitiesQuery = useQuery({
+    queryKey: ['console-auth', 'identities', editing?.id],
+    queryFn: () => consoleAuthApi.identities(editing!.id),
+    enabled: Boolean(editing),
+    retry: false,
   })
 
   const users = usersQuery.data ?? []
@@ -107,11 +124,34 @@ export function UsersAdminCard() {
     },
   })
 
+  const startLink = useMutation({
+    mutationFn: () => consoleAuthApi.startLink(editing!.id, linkProvider),
+    onSuccess: (data) => {
+      window.location.assign(data.url)
+    },
+    onError: (error: unknown) =>
+      toast.error(error instanceof Error ? error.message : String(error)),
+  })
+
+  const unlink = useMutation({
+    mutationFn: (identityId: string) =>
+      consoleAuthApi.unlinkIdentity(editing!.id, identityId),
+    onSuccess: () => {
+      toast.success(t('pages.consoleAuth.unlinked'))
+      void identitiesQuery.refetch()
+      void queryClient.invalidateQueries({ queryKey: usersKeys.all })
+    },
+    onError: (error: unknown) =>
+      toast.error(error instanceof Error ? error.message : String(error)),
+  })
+
   const openEdit = (user: User) => {
     setEditing(user)
+    setLinkProvider('')
     setEditName(user.name ?? '')
     setEditEmail(user.email)
     setEditRole(USER_ROLES.includes(user.role as (typeof USER_ROLES)[number]) ? user.role : 'viewer')
+    setEditBreakGlass(user.break_glass)
   }
 
   const columns: Column<User>[] = useMemo(
@@ -131,6 +171,23 @@ export function UsersAdminCard() {
               )}
             </p>
             {u.name && <p className="truncate text-xs text-fg-subtle">{u.name}</p>}
+          </div>
+        ),
+      },
+      {
+        key: 'auth_source',
+        header: t('pages.consoleAuth.tabUsers'),
+        width: '1%',
+        cell: (u) => (
+          <div className="flex flex-wrap items-center gap-1">
+            <Badge tone={u.auth_source === 'oidc' ? 'info' : 'neutral'}>
+              {u.auth_source === 'oidc'
+                ? t('pages.consoleAuth.oidcBadge')
+                : t('pages.consoleAuth.localBadge')}
+            </Badge>
+            {u.break_glass && (
+              <Badge tone="warning">{t('pages.consoleAuth.breakGlassBadge')}</Badge>
+            )}
           </div>
         ),
       },
@@ -351,6 +408,9 @@ export function UsersAdminCard() {
                   data.email = editEmail.trim()
                 }
                 if (!isSelf) data.role = editRole
+                if (editing.auth_source === 'local' && editBreakGlass !== editing.break_glass) {
+                  data.break_glass = editBreakGlass
+                }
                 // Changing your own login name revokes every token we hold.
                 // Without a loaded profile we cannot prove the target is
                 // somebody else, so assume it is ours: closing the session on
@@ -383,15 +443,78 @@ export function UsersAdminCard() {
             <Select
               label={t('pages.account.users.role')}
               value={editRole}
-              disabled={editing.id === me?.id}
+              disabled={editing.id === me?.id || editing.auth_source === 'oidc'}
               hint={
                 editing.id === me?.id
                   ? t('pages.account.users.selfRoleHint')
-                  : undefined
+                  : editing.auth_source === 'oidc'
+                    ? t('pages.consoleAuth.autoProvisionHint')
+                    : undefined
               }
               options={USER_ROLES.map((r) => ({ value: r, label: t(`user.role.${r}`, r) }))}
               onChange={(e) => setEditRole(e.target.value)}
             />
+            {editing.auth_source === 'local' && (
+              <Switch
+                checked={editBreakGlass}
+                onCheckedChange={setEditBreakGlass}
+                label={t('pages.consoleAuth.breakGlass')}
+                description={t('pages.consoleAuth.breakGlassHint')}
+              />
+            )}
+            <div className="border-t border-line pt-4">
+              <h3 className="text-sm font-semibold text-fg-strong">
+                {t('pages.consoleAuth.identities')}
+              </h3>
+              {identitiesQuery.isLoading ? (
+                <SkeletonRows rows={2} columns={2} />
+              ) : (identitiesQuery.data?.length ?? 0) === 0 ? (
+                <p className="mt-2 text-xs text-fg-subtle">
+                  {t('pages.consoleAuth.noIdentities')}
+                </p>
+              ) : (
+                <ul className="mt-2 flex flex-col gap-1">
+                  {identitiesQuery.data!.map((identity) => (
+                    <li
+                      key={identity.id}
+                      className="flex items-center justify-between gap-2 rounded-md border border-line px-2 py-1.5 text-xs"
+                    >
+                      <span className="min-w-0 truncate">
+                        {identity.provider_name} · {identity.subject}
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => unlink.mutate(identity.id)}
+                      >
+                        {t('pages.consoleAuth.unlink')}
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {editing.auth_source === 'local' && (
+                <div className="mt-3 flex items-end gap-2">
+                  <Select
+                    label={t('pages.consoleAuth.linkProvider')}
+                    value={linkProvider}
+                    options={(providersQuery.data ?? [])
+                      .filter((provider) => provider.enabled)
+                      .map((provider) => ({ value: provider.id, label: provider.name }))}
+                    onChange={(event) => setLinkProvider(event.target.value)}
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={!linkProvider}
+                    loading={startLink.isPending}
+                    onClick={() => startLink.mutate()}
+                  >
+                    {t('pages.consoleAuth.linkIdentity')}
+                  </Button>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </Dialog>

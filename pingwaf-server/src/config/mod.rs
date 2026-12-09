@@ -278,6 +278,13 @@ pub struct ServerConfig {
     /// front of the control plane should be trusted to forward accurately.
     #[serde(default)]
     pub public_host: Option<String>,
+    /// Canonical browser origin of the console, e.g. `https://waf.example.com`.
+    ///
+    /// Console OIDC needs an exact callback URL registered at the IdP; deriving
+    /// it from a request Host header would let a proxy or a direct caller change
+    /// the redirect target. When unset, `passkey_origin` is used as a fallback.
+    #[serde(default)]
+    pub public_url: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -313,6 +320,7 @@ impl Default for ServerConfig {
             tls_enabled: true,
             tls_sans: default_tls_sans(),
             public_host: None,
+            public_url: None,
         }
     }
 }
@@ -372,6 +380,9 @@ impl ServerConfig {
         }
         if let Ok(value) = std::env::var("PINGWAF_PUBLIC_HOST") {
             config.public_host = non_empty_env(&value);
+        }
+        if let Ok(value) = std::env::var("PINGWAF_PUBLIC_URL") {
+            config.public_url = non_empty_env(&value);
         }
         if let Ok(value) = std::env::var("PINGWAF_JWT_SECRET") {
             config.jwt_secret = value;

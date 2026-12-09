@@ -91,6 +91,10 @@ pub struct NormalizedRequest<'a> {
     /// The request's own header list, borrowed verbatim. Header lookups are
     /// ASCII case-insensitive.
     pub headers: &'a [(String, String)],
+    /// Effective host resolved by the site router, or the header fallback when
+    /// the caller did not supply one. HTTP/2 authority lives in the URI and is
+    /// not part of the header list.
+    pub host: &'a str,
     pub body: Option<&'a [u8]>,
     /// The body as text for the detectors: `Content-Encoding` undone and
     /// non-UTF-8 bytes mapped through Latin-1 instead of dropping the whole
@@ -192,9 +196,7 @@ impl NormalizedRequest<'_> {
 
     /// Host header (falls back to `:authority` for HTTP/2 captures).
     pub fn host(&self) -> &str {
-        self.header("host")
-            .or_else(|| self.header(":authority"))
-            .unwrap_or("")
+        self.host
     }
 
     /// User-Agent header (empty when absent).
@@ -242,6 +244,33 @@ pub fn normalize_request<'a>(
     body: Option<&'a [u8]>,
     max_decode_layers: usize,
     decode_escapes: bool,
+) -> NormalizedRequest<'a> {
+    normalize_request_with_host(
+        method,
+        raw_path,
+        raw_query,
+        headers,
+        body,
+        max_decode_layers,
+        decode_escapes,
+        None,
+    )
+}
+
+/// Like [`normalize_request`], but uses the host already resolved by the site
+/// router. HTTP/2 requests carry their authority in the URI, not in the
+/// ordinary header list, so deriving `http.host` from headers alone makes a
+/// rule written against the visible site name miss.
+#[allow(clippy::too_many_arguments)]
+pub fn normalize_request_with_host<'a>(
+    method: &'a str,
+    raw_path: &'a str,
+    raw_query: &'a str,
+    headers: &'a [(String, String)],
+    body: Option<&'a [u8]>,
+    max_decode_layers: usize,
+    decode_escapes: bool,
+    effective_host: Option<&'a str>,
 ) -> NormalizedRequest<'a> {
     let decoded_path_raw = multi_decode(raw_path, max_decode_layers);
     // Path normalization is a no-op for the overwhelming majority of paths
@@ -575,11 +604,25 @@ pub fn normalize_request<'a>(
         }
     }
 
+    let host = effective_host
+        .filter(|host| !host.is_empty())
+        .or_else(|| {
+            headers
+                .iter()
+                .find(|(name, _)| {
+                    name.eq_ignore_ascii_case("host")
+                        || name.eq_ignore_ascii_case(":authority")
+                })
+                .map(|(_, value)| value.as_str())
+        })
+        .unwrap_or("");
+
     NormalizedRequest {
         method,
         path: normalized_path,
         full_uri,
         headers,
+        host,
         body,
         body_text,
         body_inspection,

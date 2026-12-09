@@ -646,6 +646,7 @@ mod tests {
     }
 
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         crate::verify::default_provider().unwrap()
     }

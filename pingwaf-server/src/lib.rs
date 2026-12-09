@@ -676,6 +676,10 @@ async fn seed_admin(
         id: sea_orm::Set(uuid::Uuid::new_v4()),
         email: sea_orm::Set(config.default_admin_email.clone()),
         password_hash: sea_orm::Set(password_hash),
+        auth_source: sea_orm::Set(
+            crate::models::auth_source::LOCAL.to_string(),
+        ),
+        break_glass: sea_orm::Set(false),
         name: sea_orm::Set(Some("Administrator".to_string())),
         role: sea_orm::Set(role::ADMIN.to_string()),
         disabled: sea_orm::Set(false),

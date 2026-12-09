@@ -580,6 +580,21 @@ MCP 的 `read` key 只能看到**其属主拥有的站点**；只有「key 带 `
 并审阅 provider 的保留与数据处理条款；`allow_write_tools` 默认关闭，非必要不要打开。
 详见英文 [AI Assistant](../user-guide.md#ai-assistant)。
 
+### 控制台 OIDC（管理员）
+
+**平台 → 管理认证 → OIDC 接入** 添加仅控制台使用的身份源，与“站点认证”的身份源完全隔离；控制台
+Client Secret 不会进入站点配置或 Agent 规则包。在 IdP 注册弹窗显示的回调地址，可先通过
+**控制台用户 → 编辑 → 绑定 OIDC 身份** 做显式绑定。
+
+开启“自动创建用户”前必须至少有一条启用的角色映射；仅当映射命中、邮箱已验证且本地无同邮箱账号时
+才创建用户，不会按邮箱自动关联。角色映射把 claim（如 `groups`）映射到
+`admin`/`auditor`/`viewer`，按优先级取第一条启用规则。ID Token 缺少某个 claim 时该条规则会被跳过；
+如果身份源不返回 `groups`，可用 `email` + `eq` 匹配指定邮箱并分配角色。已有同邮箱控制台账号必须显式绑定。
+
+**登录策略** 可分别开关密码、Passkey、OIDC。“仅 OIDC”要求存在本地紧急管理员和已启用的 OIDC
+管理员身份；紧急管理员仍可通过登录页的“紧急本地登录”入口使用本地密码；完全锁死时可用 `pingwaf user reset-password --break-glass` 恢复。控制台 OIDC 配置不进入
+config snapshot/restore，请使用数据库备份；反向代理后请设置 `PINGWAF_PUBLIC_URL`。
+
 ### Passkey（WebAuthn）
 
 Passkey 需要安全上下文：HTTPS 主机名或 `localhost`；`http://` 或裸 IP 不可用，反代后需设

@@ -193,6 +193,7 @@ impl TunnelFile {
 async fn main() -> Result<()> {
     // The host binary installs ring for the whole process; the connector is its
     // own process, so it does the same before any TLS client is built.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     tracing_subscriber::fmt()

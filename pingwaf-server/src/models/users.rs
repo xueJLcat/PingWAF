@@ -5,6 +5,16 @@ use serde::{Deserialize, Serialize};
 
 /// Role of a dashboard user: `admin` may mutate everything, `viewer` is
 /// read-only.
+pub mod auth_source {
+    pub const LOCAL: &str = "local";
+    pub const OIDC: &str = "oidc";
+    pub const ALL: [&str; 2] = [LOCAL, OIDC];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value)
+    }
+}
+
 pub mod role {
     pub const ADMIN: &str = "admin";
     /// Read-only auditor: may inspect every resource but never mutate.
@@ -28,6 +38,12 @@ pub mod users {
         #[sea_orm(unique)]
         pub email: String,
         pub password_hash: String,
+        /// `local` for password/passkey accounts, `oidc` for users created by
+        /// console OIDC auto-provisioning.
+        pub auth_source: String,
+        /// Exactly one local administrator may be the emergency account that
+        /// bypasses an OIDC-only login policy.
+        pub break_glass: bool,
         pub name: Option<String>,
         pub role: String,
         /// Disabled accounts are refused at login and on every token check.

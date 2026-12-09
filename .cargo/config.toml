@@ -21,3 +21,15 @@
 # more often than it is stepped through.
 [build]
 incremental = false
+# ── Release CPU baseline ──────────────────────────────────────────────────
+# `pingwaf` must run on the oldest supported x86-64 hosts (Synology NAS,
+# Celeron N5105 class CPUs, virtual machines with masked CPU flags). Rust's
+# x86_64-unknown-linux-gnu target already defaults to the x86-64 baseline, but
+# an injected RUSTFLAGS/CFLAGS or a native-built C dependency can silently
+# raise it. Pin the target explicitly so a release binary can never inherit
+# AVX/AVX2/AVX-512 from the build machine.
+#
+# `target-cpu=x86-64` covers the Rust side; the release workflow also pins the
+# C/C++ flags for aws-lc/mimalloc and friends.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64"]

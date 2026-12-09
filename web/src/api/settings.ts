@@ -13,6 +13,8 @@ import type {
   UpdateOriginSettingsRequest,
   ServerHeaderSettings,
   UpdateServerHeaderSettingsRequest,
+  ProxySettings,
+  UpdateProxySettingsRequest,
 } from './types'
 
 /** The placeholder the server substitutes for `password` / `api_key`. */
@@ -93,6 +95,11 @@ export const settingsApi = {
   getServerHeader: () => apiClient.get<ServerHeaderSettings>('/settings/server-header'),
   saveServerHeader: (payload: UpdateServerHeaderSettingsRequest) =>
     apiClient.put<ServerHeaderSettings>('/settings/server-header', payload),
+
+  /** Deployment-wide request-body cap for generated proxy locations. */
+  getProxy: () => apiClient.get<ProxySettings>('/settings/proxy'),
+  saveProxy: (payload: UpdateProxySettingsRequest) =>
+    apiClient.put<ProxySettings>('/settings/proxy', payload),
 }
 
 /** Drops `***` placeholders so a save never overwrites a real secret with a mask. */
@@ -131,6 +138,7 @@ export const settingsKeys = {
   origin: () => [...settingsKeys.all, 'origin'] as const,
   tls: () => [...settingsKeys.all, 'tls'] as const,
   serverHeader: () => [...settingsKeys.all, 'server-header'] as const,
+  proxy: () => [...settingsKeys.all, 'proxy'] as const,
 }
 
 export default settingsApi

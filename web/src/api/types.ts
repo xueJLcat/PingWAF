@@ -34,6 +34,10 @@ export interface User {
   email: string
   name: string | null
   role: UserRole | string
+  /** `local` or `oidc`; OIDC-managed accounts cannot use the password form. */
+  auth_source: 'local' | 'oidc' | string
+  /** The local emergency administrator that bypasses an OIDC-only policy. */
+  break_glass: boolean
   /** First sign-in gate: the account must replace its password. */
   must_change_password: boolean
   /** Disabled accounts cannot sign in (admin user list only). */
@@ -71,6 +75,21 @@ export interface AuthStatus {
   registration_open: boolean
   /** Whether the login form should offer a passkey. */
   passkey_enabled: boolean
+  /** Whether the local password form is available. */
+  password_enabled: boolean
+  /** Whether console OIDC is enabled. */
+  oidc_enabled: boolean
+  /** All local methods are off; only OIDC (plus break-glass) can sign in. */
+  oidc_only: boolean
+  /** A local emergency administrator exists. */
+  break_glass_available: boolean
+  /** Enabled console-only providers; names and ids only. */
+  oidc_providers: PublicOidcProvider[]
+}
+
+export interface PublicOidcProvider {
+  id: string
+  name: string
 }
 
 /** `api::passkeys::PasskeySummary` */
@@ -100,6 +119,7 @@ export interface UpdateUserRequest {
   email?: string
   role?: string
   disabled?: boolean
+  break_glass?: boolean
 }
 
 export interface UpdateProfileRequest {
@@ -2440,6 +2460,10 @@ export type ServerHeaderMode = 'default' | 'custom' | 'hidden'
 export interface ServerHeaderSettings { mode: ServerHeaderMode; value: string }
 export interface UpdateServerHeaderSettingsRequest { mode: ServerHeaderMode; value?: string }
 
+/** Deployment-wide request-body cap for generated proxy locations. */
+export interface ProxySettings { client_max_body_size: string }
+export interface UpdateProxySettingsRequest { client_max_body_size: string }
+
 /**
  * `api::cache::CacheStatusView`. The `configured_*` figures come from the
  * database; the rest comes from agent heartbeats and stays zero until one
@@ -3387,4 +3411,83 @@ export interface TagSummary {
 /** `api::tags::TagList` */
 export interface TagList {
   items: TagSummary[]
+}
+
+
+/* ── Console authentication ──────────────────────────────────────── */
+
+export interface ConsoleOidcProvider {
+  id: string
+  name: string
+  enabled: boolean
+  issuer: string
+  client_id: string
+  /** `***` when a secret is stored; empty for a public client. */
+  client_secret: string
+  scopes: string[]
+  auto_provision: boolean
+  allow_private_network: boolean
+  allow_insecure_http: boolean
+  callback_url: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ConsoleOidcProviderInput {
+  name: string
+  enabled?: boolean
+  issuer: string
+  client_id: string
+  client_secret?: string
+  scopes?: string[]
+  auto_provision?: boolean
+  allow_private_network?: boolean
+  allow_insecure_http?: boolean
+}
+
+export interface ConsoleRoleMapping {
+  id: string
+  provider_id: string
+  claim: string
+  operator: 'eq' | 'contains' | 'in' | 'exists'
+  value: string
+  role: UserRole
+  priority: number
+  enabled: boolean
+}
+
+export interface ConsoleRoleMappingInput {
+  claim: string
+  operator: ConsoleRoleMapping['operator']
+  value: string
+  role: UserRole
+  priority: number
+  enabled: boolean
+}
+
+export interface ConsoleIdentity {
+  id: string
+  provider_id: string
+  provider_name: string
+  issuer: string
+  subject: string
+  email_at_link: string | null
+  created_at: string
+  last_login_at: string | null
+}
+
+export interface ConsoleAuthPolicy {
+  password_enabled: boolean
+  passkey_enabled: boolean
+  oidc_enabled: boolean
+  oidc_only: boolean
+  break_glass_admin: { id: string; email: string } | null
+  oidc_admin_count: number
+  enabled_provider_count: number
+  can_enable_oidc_only: boolean
+  blockers: string[]
+}
+
+export interface ConsoleLinkStart {
+  url: string
 }

@@ -142,6 +142,11 @@ pub struct CachedRules {
     /// rather than switching every HTTPS origin to strict validation.
     #[serde(default)]
     pub origin_verify_cert: Option<bool>,
+    /// Deployment-wide request-body cap in bytes; 0 = unlimited. `None`
+    /// when the server never sent it, so the generator keeps the historical
+    /// 16 MB cap.
+    #[serde(default)]
+    pub client_max_body_size: Option<u64>,
     /// Deployment-wide upstream PQ policy (`prefer`/`require`/`off`) that
     /// `inherit` pools follow. Empty when the server never sent it.
     #[serde(default)]
@@ -188,6 +193,7 @@ impl Default for CachedRules {
             global_fail_open: None,
             global_cache: None,
             origin_verify_cert: None,
+            client_max_body_size: None,
             upstream_pq_mode: String::new(),
             server_header: None,
             tunnels: Arc::new(Vec::new()),
@@ -2030,6 +2036,9 @@ impl RuleCache {
             if let Some(origin_verify_cert) = bundle.origin_verify_cert {
                 updated.origin_verify_cert = Some(origin_verify_cert);
             }
+            if let Some(limit) = bundle.client_max_body_size {
+                updated.client_max_body_size = Some(limit);
+            }
             // New control planes send an explicit mode, including default.
             updated.server_header = server_header.clone();
             // Log settings are sticky: a bundle without `log_settings` (an
@@ -2138,6 +2147,7 @@ impl RuleCache {
         let mut global_fail_open = None;
         let mut global_cache = None;
         let mut origin_verify_cert = None;
+        let mut client_max_body_size = None;
         let mut server_header = config
             .server_header
             .as_ref()
@@ -2175,6 +2185,7 @@ impl RuleCache {
                     .as_ref()
                     .map(|gc| Arc::new(Self::convert_global_cache(gc)));
                 origin_verify_cert = bundle.origin_verify_cert;
+                client_max_body_size = bundle.client_max_body_size;
                 if config.server_header.is_none() {
                     server_header =
                         server_header_policy(bundle.server_header.as_ref());
@@ -2220,6 +2231,9 @@ impl RuleCache {
             }
             if let Some(verify_cert) = origin_verify_cert {
                 updated.origin_verify_cert = Some(verify_cert);
+            }
+            if let Some(limit) = client_max_body_size {
+                updated.client_max_body_size = Some(limit);
             }
             updated.upstream_pq_mode = config.upstream_pq_mode.clone();
             if let Some(ls) = &log_settings {
@@ -4322,6 +4336,7 @@ mod tests {
                 ..Default::default()
             })),
             origin_verify_cert: None,
+            client_max_body_size: None,
             log_settings: None,
             updated_at: Utc::now(),
             config_hash: Arc::from("abc"),
@@ -5090,6 +5105,52 @@ mod tests {
     }
 
     #[test]
+    fn body_limit_rides_the_bundle_and_is_sticky() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache =
+            RuleCache::new(dir.path().to_path_buf(), "test".to_string())
+                .unwrap();
+        cache
+            .update_from_site_config(&proto::SiteConfig {
+                sites: vec![proto::Site {
+                    id: "site-1".to_string(),
+                    domain: "example.com".to_string(),
+                    rules: Some(proto::RuleBundle {
+                        site_id: "site-1".to_string(),
+                        config_hash: "hash-1".to_string(),
+                        client_max_body_size: Some(8_000_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cache.all_sites().client_max_body_size, Some(8_000_000));
+
+        // An incremental bundle replaces the value, including 0 = unlimited.
+        cache
+            .update_from_bundle(&proto::RuleBundle {
+                site_id: "site-1".to_string(),
+                config_hash: "hash-2".to_string(),
+                client_max_body_size: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cache.all_sites().client_max_body_size, Some(0));
+
+        // A bundle without the field keeps the last value (old server).
+        cache
+            .update_from_bundle(&proto::RuleBundle {
+                site_id: "site-1".to_string(),
+                config_hash: "hash-3".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cache.all_sites().client_max_body_size, Some(0));
+    }
+
+    #[test]
     fn rule_snapshot_flush_covers_debounced_updates() {
         // A full sync pushes one bundle per site. Persisting each bundle
         // rewrites the whole snapshot, so the update path is debounced; the
@@ -5321,6 +5382,7 @@ mod tests {
             global_fail_open: Some(true),
             global_cache: None,
             origin_verify_cert: Some(false),
+            client_max_body_size: None,
             log_settings: None,
             updated_at: Utc::now(),
             config_hash: "abc".into(),
@@ -5476,6 +5538,7 @@ mod tests {
                     })
                 }),
                 origin_verify_cert: None,
+                client_max_body_size: None,
                 log_settings: None,
                 updated_at: Utc::now(),
                 config_hash: Arc::from(""),

@@ -52,6 +52,26 @@ const PASSWORD: Rate = Rate {
     window: Duration::from_secs(60),
     limit: 10,
 };
+/// Console OIDC authorization starts per minute.
+const OIDC_START: Rate = Rate {
+    window: Duration::from_secs(60),
+    limit: 30,
+};
+/// IdP callbacks per minute (one browser login produces one callback).
+const OIDC_CALLBACK: Rate = Rate {
+    window: Duration::from_secs(60),
+    limit: 60,
+};
+/// One-time code exchanges per minute.
+const OIDC_EXCHANGE: Rate = Rate {
+    window: Duration::from_secs(60),
+    limit: 30,
+};
+/// Admin-started identity-link flows per minute.
+const OIDC_LINK: Rate = Rate {
+    window: Duration::from_secs(60),
+    limit: 10,
+};
 /// `/mcp` calls per minute. API-key callers still cost a bcrypt verify, and
 /// the endpoint sits outside `/api/v1`, so it needs its own bucket.
 const MCP: Rate = Rate {
@@ -118,6 +138,26 @@ fn bucket_for(
         | ("POST", "/auth/passkey/login/finish") => Some(("login", LOGIN)),
         ("POST", "/auth/register") => Some(("register", REGISTER)),
         ("POST", "/auth/refresh") => Some(("refresh", REFRESH)),
+        ("GET", path)
+            if path.starts_with("/auth/oidc/") && path.ends_with("/start") =>
+        {
+            Some(("oidc_start", OIDC_START))
+        },
+        ("GET", path)
+            if path.starts_with("/auth/oidc/")
+                && path.ends_with("/callback") =>
+        {
+            Some(("oidc_callback", OIDC_CALLBACK))
+        },
+        ("POST", "/auth/oidc/exchange") => {
+            Some(("oidc_exchange", OIDC_EXCHANGE))
+        },
+        ("POST", path)
+            if path.starts_with("/console-auth/users/")
+                && path.contains("/link/") =>
+        {
+            Some(("oidc_link", OIDC_LINK))
+        },
         ("PUT", "/auth/password") => Some(("password", PASSWORD)),
         // A profile edit can carry `current_password` and costs one bcrypt
         // verification, so it belongs in the same bucket as the other

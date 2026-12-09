@@ -1839,17 +1839,23 @@ pub async fn build_rule_bundle_with_groups(
     visible_sites: &[Uuid],
     compact: bool,
 ) -> Result<(RuleBundle, Vec<IpGroupSnapshot>), DbErr> {
-    let settings = BundleSettings {
+    let settings = load_bundle_settings(db, visible_sites).await?;
+    build_rule_bundle_with_settings(db, site_row, &settings, None, compact).await
+}
+
+async fn load_bundle_settings(db: &DatabaseConnection, visible_sites: &[Uuid]) -> Result<BundleSettings, DbErr> {
+    Ok(BundleSettings {
+        client_max_body_size: crate::api::proxy_settings::load_bytes(db).await?,
         server_header: crate::api::server_header_settings::read_policy(db).await?,
         cache: crate::api::cache_settings::load(db).await.ok(),
         origin: crate::api::origin_settings::load(db).await.ok(),
         log: crate::api::log_retention::read_or_default(db).await.ok(),
         tunnels: crate::tunnel_policy::bundle_tunnels(db, visible_sites).await?,
-    };
-    build_rule_bundle_with_settings(db, site_row, &settings, None, compact).await
+    })
 }
 
 struct BundleSettings {
+    client_max_body_size: u64,
     server_header: ServerHeaderConfig,
     tunnels: (Vec<pingwaf_proto::TunnelConfig>, pingwaf_proto::TunnelSettings),
     cache: Option<crate::models::cache_settings::Model>,
@@ -2093,6 +2099,7 @@ async fn build_rule_bundle_with_settings(
         tunnels,
         tunnel_settings: Some(tunnel_settings),
         server_header,
+        client_max_body_size: Some(settings.client_max_body_size),
     };
 
     bundle.config_hash = fingerprint(&bundle);
@@ -2342,9 +2349,10 @@ pub async fn build_site_config(
     // Compact bundles send every group's ranges once at the top level; the
     // per-site bundles carry only the keys they may reference.
     let mut top_level_groups = std::collections::BTreeMap::new();
+    let settings = load_bundle_settings(db, &visible_sites).await?;
     for row in &rows {
         let (bundle, groups) =
-            build_rule_bundle_with_groups(db, row, &visible_sites, compact).await?;
+            build_rule_bundle_with_settings(db, row, &settings, None, compact).await?;
         if compact {
             for group in groups {
                 top_level_groups.insert(group.group_key.clone(), group);
@@ -2360,7 +2368,7 @@ pub async fn build_site_config(
         sites,
         updated_at: to_timestamp(updated_at),
         config_hash: String::new(),
-        server_header: Some(crate::api::server_header_settings::read_policy(db).await?),
+        server_header: Some(settings.server_header),
         ip_groups: if compact {
             top_level_groups.into_values().collect()
         } else {
@@ -2440,6 +2448,7 @@ pub(super) async fn assemble_managed_config_for(
         return Ok(ManagedSiteConfig { server_header: Some(server_header), upstream_pq_mode, ..Default::default() });
     }
     let settings = BundleSettings {
+        client_max_body_size: crate::api::proxy_settings::load_bytes(db).await?,
         server_header: server_header.clone(),
         cache: Some(crate::api::cache_settings::read_or_default(db).await?),
         origin: Some(crate::api::origin_settings::read_or_default(db).await?),

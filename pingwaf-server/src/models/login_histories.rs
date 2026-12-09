@@ -32,6 +32,11 @@ pub mod login_history {
         /// (web API), `private` (RFC1918/loopback, no lookup) or `unknown`
         /// (lookup attempted and failed).
         pub geo_source: String,
+        /// `password`, `passkey` or `oidc`; NULL on rows written before the
+        /// method column existed.
+        pub method: Option<String>,
+        /// Console OIDC provider that authenticated this login, when any.
+        pub provider_id: Option<Uuid>,
         pub created_at: DateTimeUtc,
     }
 

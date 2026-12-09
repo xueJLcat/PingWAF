@@ -88,6 +88,13 @@ export function LoginPage() {
   // With no accounts yet the only possible flow is registration, so pin the
   // form instead of racing an effect against the user's clicks.
   const mode = needsSetup ? 'register' : modeState
+  const emergency =
+    new URLSearchParams(location.search).get('emergency') === '1' &&
+    (status?.break_glass_available ?? false)
+  const localFormVisible =
+    needsSetup || emergency || (status?.password_enabled ?? true)
+  const oidcOnly = status?.oidc_only ?? false
+  const oidcProviders = status?.oidc_enabled ? (status.oidc_providers ?? []) : []
 
   // Already signed in (e.g. back button from a protected route) → skip ahead.
   useEffect(() => {
@@ -135,7 +142,17 @@ export function LoginPage() {
   })
 
   const showPasskeys =
-    mode === 'login' && !needsSetup && (status?.passkey_enabled ?? false) && passkeysSupported()
+    mode === 'login' &&
+    !needsSetup &&
+    !oidcOnly &&
+    (status?.passkey_enabled ?? false) &&
+    passkeysSupported()
+
+  const startOidc = (providerId: string) => {
+    window.location.assign(
+      `/api/v1/auth/oidc/${providerId}/start?next=${encodeURIComponent(redirectTo)}`,
+    )
+  }
 
   const pending = signIn.isPending || signUp.isPending || signInWithPasskey.isPending
 
@@ -168,7 +185,9 @@ export function LoginPage() {
     }
   }
 
-  const canRegister = mode === 'register' || registrationOpen || needsSetup
+  const canRegister =
+    (mode === 'register' || registrationOpen || needsSetup) &&
+    (needsSetup || (status?.password_enabled ?? true))
 
   return (
     <div className="grid min-h-full w-full grid-cols-1 lg:grid-cols-2">
@@ -243,6 +262,7 @@ export function LoginPage() {
             </div>
           )}
 
+          {localFormVisible ? (
           <form onSubmit={onSubmit} className="mt-8 flex flex-col gap-4" noValidate>
             {mode === 'register' && (
               <Input
@@ -307,6 +327,48 @@ export function LoginPage() {
               {mode === 'register' ? t('auth.createAccount') : t('auth.signIn')}
             </Button>
           </form>
+          ) : null}
+
+          {!localFormVisible && oidcProviders.length === 0 && (
+            <div className="mt-8 rounded-lg border border-line bg-recessed px-3 py-2.5 text-[13px] leading-relaxed text-fg-subtle">
+              {t('auth.noLoginMethods')}
+            </div>
+          )}
+
+          {oidcProviders.length > 0 && (
+            <div className="mt-6 flex flex-col gap-3">
+              {localFormVisible && (
+                <div className="flex items-center gap-3">
+                  <span className="h-px flex-1 bg-line" />
+                  <span className="text-xs uppercase tracking-wide text-fg-subtle">
+                    {t('auth.oidcDivider')}
+                  </span>
+                  <span className="h-px flex-1 bg-line" />
+                </div>
+              )}
+              {oidcProviders.map((provider) => (
+                <Button
+                  key={provider.id}
+                  type="button"
+                  variant="secondary"
+                  size="lg"
+                  fullWidth
+                  icon={<ShieldCheck weight="duotone" className="h-4 w-4" />}
+                  onClick={() => startOidc(provider.id)}
+                >
+                  {t('auth.continueWith', { provider: provider.name })}
+                </Button>
+              ))}
+            </div>
+          )}
+
+          {!localFormVisible && (status?.break_glass_available ?? false) && (
+            <div className="mt-5 text-center text-[13px] text-fg-subtle">
+              <a href="/login?emergency=1" className="font-medium text-link hover:underline">
+                {t('auth.emergencyLogin')}
+              </a>
+            </div>
+          )}
 
           {showPasskeys && (
             <div className="mt-4 flex flex-col gap-4">

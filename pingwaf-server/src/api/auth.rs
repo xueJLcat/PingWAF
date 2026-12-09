@@ -10,8 +10,8 @@ use axum::Router;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, PaginatorTrait, QueryFilter, Set, TransactionError,
-    TransactionTrait,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+    TransactionError, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -26,7 +26,7 @@ use crate::auth::password::{
 };
 use crate::auth::token_version_valid;
 use crate::auth::{create_refresh_token, create_token, verify_refresh_token};
-use crate::models::{refresh_token, role, user};
+use crate::models::{console_oidc_provider, refresh_token, role, user};
 
 /// Claims `jti` for this refresh exchange.
 ///
@@ -90,6 +90,10 @@ pub struct UserResponse {
     pub email: String,
     pub name: Option<String>,
     pub role: String,
+    /// `local` or `oidc`; OIDC-managed accounts cannot use the password form.
+    pub auth_source: String,
+    /// The local emergency administrator that bypasses an OIDC-only policy.
+    pub break_glass: bool,
     /// The console walks first-login accounts through a password change.
     pub must_change_password: bool,
     /// Disabled accounts cannot sign in; shown in the admin user list.
@@ -111,6 +115,8 @@ impl From<user::Model> for UserResponse {
             email: model.email,
             name: model.name,
             role: model.role,
+            auth_source: model.auth_source,
+            break_glass: model.break_glass,
             must_change_password: model.must_change_password,
             disabled: model.disabled,
             created_at: model.created_at,
@@ -180,6 +186,22 @@ pub struct AuthStatus {
     pub registration_open: bool,
     /// Whether the login form should offer a passkey.
     pub passkey_enabled: bool,
+    /// Whether the local password form is available.
+    pub password_enabled: bool,
+    /// Whether console OIDC is enabled.
+    pub oidc_enabled: bool,
+    /// All local methods are off; only OIDC (plus break-glass) can sign in.
+    pub oidc_only: bool,
+    /// A local emergency administrator exists.
+    pub break_glass_available: bool,
+    /// Enabled console-only providers; names and ids only, never secrets.
+    pub oidc_providers: Vec<PublicOidcProvider>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublicOidcProvider {
+    pub id: Uuid,
+    pub name: String,
 }
 
 /// Routes contributed to `/api/v1`.
@@ -198,17 +220,36 @@ async fn status(
     State(state): State<AppState>,
 ) -> Result<Json<AuthStatus>, ApiError> {
     let count = user::Entity::find().count(&state.db).await?;
+    let settings = crate::api::console_auth::load_settings(&state).await?;
+    let oidc_providers = console_oidc_provider::Entity::find()
+        .filter(console_oidc_provider::Column::Enabled.eq(true))
+        .order_by_asc(console_oidc_provider::Column::Name)
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|provider| PublicOidcProvider {
+            id: provider.id,
+            name: provider.name,
+        })
+        .collect();
     Ok(Json(AuthStatus {
         needs_setup: count == 0,
-        registration_open: state.config.allow_registration || count == 0,
-        // The runtime master switch (instance_settings KV) overrides the
-        // static boot config, so the login form hides the passkey option as
-        // soon as an operator turns it off - no restart needed.
-        passkey_enabled: crate::api::passkeys::passkey_enabled(
-            &state.db,
-            state.config.passkey_enabled,
+        registration_open: count == 0
+            || (state.config.allow_registration && settings.password_enabled),
+        // The runtime policy is authoritative; the old instance_settings
+        // passkey switch is only a migration fallback.
+        password_enabled: settings.password_enabled,
+        passkey_enabled: settings.passkey_enabled,
+        oidc_enabled: settings.oidc_enabled,
+        oidc_only: !settings.password_enabled
+            && !settings.passkey_enabled
+            && settings.oidc_enabled,
+        break_glass_available: crate::api::console_auth::break_glass_admin(
+            &state,
         )
-        .await?,
+        .await?
+        .is_some(),
+        oidc_providers,
     }))
 }
 
@@ -245,6 +286,19 @@ async fn login(
             .with_code("auth.invalid_credentials"));
     };
 
+    // OIDC-provisioned accounts never authenticate with a password. Spend the
+    // same bcrypt cost as a wrong password so this path is not an oracle.
+    if account.auth_source == crate::models::auth_source::OIDC {
+        let _ = verify_password_offloaded(
+            payload.password.clone(),
+            DUMMY_HASH.as_str().to_string(),
+        )
+        .await;
+        tracing::debug!(%email, "login failed: OIDC-only account");
+        return Err(ApiError::Unauthorized(INVALID_CREDENTIALS.to_string())
+            .with_code("auth.invalid_credentials"));
+    }
+
     let valid = verify_password_offloaded(
         payload.password.clone(),
         account.password_hash.clone(),
@@ -260,6 +314,15 @@ async fn login(
         tracing::debug!(%email, "login failed: account disabled");
         return Err(ApiError::Unauthorized("account is disabled".to_string()));
     }
+    if !crate::api::console_auth::password_login_allowed(&state, &account)
+        .await?
+    {
+        tracing::debug!(%email, "password login disabled by policy");
+        return Err(ApiError::Forbidden(
+            "password login is disabled on this deployment".to_string(),
+        )
+        .with_code("auth.local_disabled"));
+    }
 
     tracing::info!(%email, user_id = %account.id, role = %account.role, "user logged in");
 
@@ -270,13 +333,15 @@ async fn login(
     let user_id = account.id;
     let login_email = account.email.clone();
     tokio::spawn(async move {
-        crate::notify::login_anomaly::record_login(
+        crate::notify::login_anomaly::record_login_with_method(
             &db,
             user_id,
             &login_email,
             &headers,
             connect_info.map(|info| info.0.peer_addr.ip()),
             true,
+            Some("password"),
+            None,
         )
         .await;
     });
@@ -298,6 +363,18 @@ async fn register(
     let email = normalise_email(&payload.email)?;
     validate_password(&payload.password)
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+
+    let existing_users = user::Entity::find().count(&state.db).await?;
+    if existing_users > 0
+        && !crate::api::console_auth::load_settings(&state)
+            .await?
+            .password_enabled
+    {
+        return Err(ApiError::Forbidden(
+            "local registration is disabled on this deployment".to_string(),
+        )
+        .with_code("auth.local_disabled"));
+    }
 
     // The "is this the first account" decision, the duplicate check and the
     // insert run inside one transaction guarded by an advisory lock: two
@@ -543,6 +620,12 @@ async fn change_password(
         .one(&state.db)
         .await?
         .ok_or_else(|| ApiError::NotFound("account not found".to_string()))?;
+    if account.auth_source == crate::models::auth_source::OIDC {
+        return Err(ApiError::BadRequest(
+            "this account signs in through OIDC and has no local password"
+                .to_string(),
+        ));
+    }
 
     require_current_password(&payload.current_password, &account.password_hash)
         .await?;
@@ -628,6 +711,8 @@ pub async fn create_user(
         id: Set(Uuid::new_v4()),
         email: Set(email.to_string()),
         password_hash: Set(password_hash),
+        auth_source: Set(crate::models::auth_source::LOCAL.to_string()),
+        break_glass: Set(false),
         name: Set(name),
         role: Set(assigned_role.to_string()),
         disabled: Set(false),
@@ -702,6 +787,8 @@ mod tests {
             id: Uuid::new_v4(),
             email: "ops@example.com".into(),
             password_hash: "$2b$10$secret".into(),
+            auth_source: crate::models::auth_source::LOCAL.into(),
+            break_glass: false,
             name: Some("Ops".into()),
             role: role::ADMIN.into(),
             disabled: false,

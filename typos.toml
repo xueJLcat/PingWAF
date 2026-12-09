@@ -35,4 +35,5 @@ extend-exclude = [
   "site/src/content/fr/**",
   "site/src/content/ja/**",
   "site/src/content/zh/**",
+  "pingwaf-server/tests/fixtures/**",
 ]

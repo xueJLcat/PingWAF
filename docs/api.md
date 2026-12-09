@@ -429,6 +429,7 @@ it answers `429`.
 | `PINGWAF_PASSKEY_RP_NAME` | `PingWAF` | Relying party name shown by the browser |
 | `PINGWAF_PASSKEY_RP_ID` | derived from `Host` | Relying party id (registrable domain) |
 | `PINGWAF_PASSKEY_ORIGIN` | derived from `Host` | Exact origin the browser must report |
+| `PINGWAF_PUBLIC_URL` | falls back to `PINGWAF_PASSKEY_ORIGIN` | Canonical console origin for OIDC callback URLs |
 | `PINGWAF_PASSKEY_TRUST_FORWARDED_PROTO` | `false` | Honour `X-Forwarded-Proto` when deriving the origin |
 
 Deriving from `Host` assumes the console is reached directly. Behind a reverse
@@ -5977,6 +5978,131 @@ successful write pushes the new configuration to every agent immediately
 (each site's rule-bundle fingerprint changes).
 
 **Response (200):** the updated row (same shape as `GET`).
+
+## Console OIDC
+
+Console authentication has its own provider and policy surface, separate from
+site OIDC. All administration routes require the `admin` role.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET/PUT | `/console-auth/policy` | Read/update password, Passkey and OIDC switches |
+| GET/POST | `/console-auth/providers` | List/create console-only providers |
+| GET/PUT/DELETE | `/console-auth/providers/{id}` | Provider detail/update/delete |
+| GET/POST | `/console-auth/providers/{id}/role-mappings` | List/create claim-to-role rules |
+| PUT/DELETE | `/console-auth/providers/{id}/role-mappings/{mapping_id}` | Update/delete a rule |
+| GET | `/console-auth/users/{user_id}/identities` | Linked external identities |
+| DELETE | `/console-auth/users/{user_id}/identities/{identity_id}` | Unlink an identity |
+| POST | `/console-auth/users/{user_id}/link/{provider_id}` | Start an explicit link flow; returns `{url}` and sets the state cookie |
+
+Public login flow:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/auth/oidc/{provider_id}/start?next=/path` | Redirect to the IdP |
+| GET | `/auth/oidc/{provider_id}/callback` | IdP callback; redirects to the SPA with a one-time code |
+| POST | `/auth/oidc/exchange` | `{ "code": "..." }` → the normal token pair |
+
+`GET /auth/status` adds `password_enabled`, `oidc_enabled`, `oidc_only`,
+`break_glass_available` and `oidc_providers[]`. `client_secret` is always
+masked as `***` in provider responses. Console OIDC state is security state,
+not config-snapshot data: it is excluded from config versions/restore and must
+be covered by database backups.
+
+### GET /console-auth/policy
+
+Return the console login policy, break-glass administrator, enabled provider
+count and OIDC-only blockers. Administrators only.
+
+### PUT /console-auth/policy
+
+Update `password_enabled`, `passkey_enabled` and `oidc_enabled`. OIDC-only is
+refused unless an enabled break-glass administrator and an enabled OIDC
+administrator identity exist.
+
+### GET /console-auth/providers
+
+List console-only OIDC providers. `client_secret` is always masked as `***`.
+
+### POST /console-auth/providers
+
+Create a console-only provider. Auto-provisioning must be enabled after at least
+one role mapping exists.
+
+### GET /console-auth/providers/{}
+
+Return one provider, its callback URL and masked secret.
+
+### PUT /console-auth/providers/{}
+
+Update a provider. Send `"***"` to keep the stored secret, or an empty string to
+clear it.
+
+### DELETE /console-auth/providers/{}
+
+Delete a provider. Answers `409` while identities still reference it.
+
+### GET /console-auth/providers/{}/role-mappings
+
+List claim-to-role mappings in priority order.
+
+### POST /console-auth/providers/{}/role-mappings
+
+Create a role mapping (`eq`, `contains`, `in` or `exists`).
+
+### PUT /console-auth/providers/{}/role-mappings/{}
+
+Update a role mapping. Disabling the last enabled mapping of an
+auto-provisioning provider is refused.
+
+### DELETE /console-auth/providers/{}/role-mappings/{}
+
+Delete a role mapping. The same last-mapping guard applies.
+
+### GET /console-auth/users/{}/identities
+
+List the external identities linked to a console user.
+
+### DELETE /console-auth/users/{}/identities/{}
+
+Unlink an identity and revoke the user's existing sessions.
+
+### POST /console-auth/users/{}/link/{}
+
+Start an explicit OIDC link flow for a local user. Returns `{ "url": "..." }` and
+sets the short-lived state cookie.
+
+### GET /auth/oidc/{}/start
+
+Start console OIDC login. Redirects to the provider with state, nonce and PKCE.
+
+### GET /auth/oidc/{}/callback
+
+Provider callback. Validates the ID token and redirects to the SPA with a
+single-use exchange code.
+
+### POST /auth/oidc/exchange
+
+Exchange `{ "code": "..." }` for the normal dashboard token pair. Codes expire
+after 60 seconds and are single-use.
+
+`PINGWAF_PUBLIC_URL` (or the legacy `PINGWAF_PASSKEY_ORIGIN`) must name the
+canonical console origin; the callback URL is
+`{origin}/api/v1/auth/oidc/{provider_id}/callback`. Console OIDC provider
+issuers default to HTTPS and reject private/link-local hosts unless
+`allow_private_network` is explicitly enabled; `allow_insecure_http` is a
+development-only switch.
+
+### GET /settings/proxy
+
+Return the deployment-wide request-body cap for generated proxy locations
+(`client_max_body_size`, a size string such as `16MB`; `0` = unlimited).
+Administrators only.
+
+### PUT /settings/proxy
+
+Update `client_max_body_size`. The value is pushed to connected agents in the
+next rule bundle and applies to locations without their own cap.
 
 ### GET /settings/passkeys
 

@@ -266,6 +266,8 @@ mod tests {
             id: Uuid::new_v4(),
             email: "ops@example.com".into(),
             password_hash: String::new(),
+            auth_source: crate::models::auth_source::LOCAL.into(),
+            break_glass: false,
             name: None,
             role: role.to_string(),
             disabled: false,

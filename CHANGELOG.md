@@ -65,6 +65,62 @@ key exchange is required, including for sites with a saved TLS 1.2 ceiling.
 
 ## [Unreleased]
 
+## [PingWAF 0.33.33] — 2026-12-08
+
+### Added
+
+- **Configurable proxy request-body limit.** Settings → Request body limit
+  controls the deployment-wide cap for generated proxy locations (default
+  `16MB`, `0` = unlimited). The value is stored in `instance_settings`, rides
+  in every rule bundle, and is applied only where a location has no cap of its
+  own.
+
+### Changed
+
+- Generated proxy locations no longer hard-code a `16MB` body cap; they use
+  the configured value and fall back to `16MB` only when an old control plane
+  did not send one.
+- Console OIDC role-mapping guidance now explains that `groups` is optional:
+  an identity provider that omits it can map `email` with `eq`, while
+  auto-provisioning still requires a verified email and an explicit link when
+  the address already exists.
+
+### Fixed
+
+- **WAF `http.host` on HTTP/2.** The WAF now evaluates `http.host` against the
+  effective host resolved by site routing (URI `:authority` first), instead of
+  only the ordinary header list. A rule that exempts a site by host no longer
+  misses HTTP/2 requests whose authority is not duplicated as a `Host` header.
+
+## [PingWAF 0.33.32] — 2026-12-08
+
+### Added
+
+- **Console-only OIDC.** Configure OpenID Connect providers that are available
+  only to the dashboard, with explicit identity linking, optional
+  auto-provisioning, claim-based role mappings, one-time callback codes and a
+  separate break-glass path. Console provider credentials never enter a site
+  bundle or the data plane.
+- **Console login policy.** Password, Passkey and OIDC can be enabled
+  independently; OIDC-only requires an enabled local break-glass administrator
+  and an enabled OIDC administrator identity.
+
+### Changed
+
+- Console login history records the method (`password`/`passkey`/`oidc`) and
+  the console OIDC provider.
+- `PINGWAF_PUBLIC_URL` names the canonical console origin used for OIDC
+  callbacks.
+
+### Fixed
+
+- **Release binaries no longer require AVX/AVX-512.** The amd64 release build
+  pins Rust to `target-cpu=x86-64` and C dependencies to
+  `-march=x86-64 -mtune=generic`, so Synology NAS boxes, Celeron N5105 systems
+  and VMs with masked CPU flags no longer trap with `invalid opcode`.
+- **Rustls 0.23.48 compatibility.** The intentional ring provider is kept and
+  the deprecation is documented at every install site.
+
 ## [PingWAF 0.33.31] — 2026-12-08
 
 ### Changed

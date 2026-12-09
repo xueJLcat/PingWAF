@@ -11,10 +11,12 @@ use sea_orm::{ConnectionTrait, DbErr, Statement, Value as DbValue};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-pub const SNAPSHOT_SCHEMA: i64 = 7;
+pub const SNAPSHOT_SCHEMA: i64 = 8;
 const LEGACY_KEYS: &[&str] = &["notification_settings", "login_security", "passkey_enabled"];
+const BODY_KEY: &str = crate::api::proxy_settings::SETTINGS_KEY;
 const HEADER_KEY: &str = crate::api::server_header_settings::SETTINGS_KEY;
-const DEPLOYMENT_KEYS: &[&str] = &["notification_settings", "login_security", "passkey_enabled", HEADER_KEY];
+const V7_KEYS: &[&str] = &["notification_settings", "login_security", "passkey_enabled", HEADER_KEY];
+const DEPLOYMENT_KEYS: &[&str] = &["notification_settings", "login_security", "passkey_enabled", HEADER_KEY, BODY_KEY];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VersionScope {
@@ -274,7 +276,9 @@ const fn instance_settings(keys: &'static [&'static str], scopes: &'static [Scop
     }
 }
 
-static GLOBAL_INSTANCE_SETTINGS: TableSpec = instance_settings(&[HEADER_KEY], GD);
+static GLOBAL_INSTANCE_SETTINGS: TableSpec = instance_settings(&[HEADER_KEY, BODY_KEY], GD);
+static V7_GLOBAL: TableSpec = instance_settings(&[HEADER_KEY], GD);
+static V7_DEPLOYMENT: TableSpec = instance_settings(V7_KEYS, D);
 static LEGACY_INSTANCE_SETTINGS: TableSpec = instance_settings(LEGACY_KEYS, D);
 
 pub static DEPLOYMENT_ONLY_TABLES: &[TableSpec] = &[
@@ -345,10 +349,10 @@ pub(crate) fn tables_for_schema(scope: VersionScope, schema: i64) -> Vec<&'stati
             .collect(),
     };
     if scope == VersionScope::Global && schema >= 5 {
-        tables.push(&GLOBAL_INSTANCE_SETTINGS);
-    } else if scope == VersionScope::Deployment && schema < 5 {
+        tables.push(if schema >= 8 { &GLOBAL_INSTANCE_SETTINGS } else { &V7_GLOBAL });
+    } else if scope == VersionScope::Deployment && schema < 8 {
         if let Some(spec) = tables.iter_mut().find(|spec| spec.name == "instance_settings") {
-            *spec = &LEGACY_INSTANCE_SETTINGS;
+            *spec = if schema < 5 { &LEGACY_INSTANCE_SETTINGS } else { &V7_DEPLOYMENT };
         }
     }
     if schema < 7 {
@@ -643,6 +647,29 @@ mod tests {
     }
 
     #[test]
+    fn console_auth_is_security_state_not_config_snapshot_data() {
+        let names: BTreeSet<_> = tables_for(VersionScope::Deployment)
+            .into_iter()
+            .map(|table| table.name)
+            .collect();
+        for forbidden in [
+            "console_auth_settings",
+            "console_oidc_providers",
+            "console_user_identities",
+            "console_role_mappings",
+            "console_oidc_states",
+            "console_oidc_codes",
+            "users",
+            "login_history",
+        ] {
+            assert!(
+                !names.contains(forbidden),
+                "{forbidden} must not enter config snapshots/restore"
+            );
+        }
+    }
+
+    #[test]
     fn v1_singleton_objects_and_nulls_are_readable() {
         let tables = BTreeMap::from([
             ("defense_settings".into(), json!({"id": 1})),
@@ -687,6 +714,6 @@ mod tests {
     fn jwt_secret_is_not_an_instance_configuration_key() {
         assert!(!DEPLOYMENT_KEYS.contains(&"jwt_secret"));
         assert!(!LEGACY_KEYS.contains(&HEADER_KEY));
-        assert_eq!(GLOBAL_INSTANCE_SETTINGS.filter, Filter::InstanceKeys(&[HEADER_KEY]));
+        assert_eq!(GLOBAL_INSTANCE_SETTINGS.filter, Filter::InstanceKeys(&[HEADER_KEY, BODY_KEY]));
     }
 }

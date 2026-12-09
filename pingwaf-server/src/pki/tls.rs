@@ -141,6 +141,12 @@ pub fn certified_key(
 /// control plane on the same backend and sidesteps the process-wide
 /// default-provider conflict between `ring` and `aws-lc-rs`, which otherwise
 /// panics the first handshake.
+// The ring provider is deliberately kept: the pingora data plane links ring,
+// and naming it explicitly avoids the process-wide ring/aws-lc default-provider
+// conflict. Rustls 0.23.37 marks this constructor deprecated because ring has
+// no post-quantum support; that is a known limitation, not a reason to switch
+// the control plane to a different provider behind pingora's back.
+#[allow(deprecated)]
 pub fn crypto_provider() -> &'static Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))

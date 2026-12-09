@@ -8,7 +8,7 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72518a72324e6fefaa2d456e4ac4ff950c02f12e885e1ff5aab32c8549fc518d"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "crossbeam-queue",
  "crossbeam-skiplist",
  "flurry",
@@ -66,12 +66,24 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.8.15"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
+checksum = "ae442e79f0396cdfccee3e4380cc8d4a9fabbd23dc4a25e1bcc7f960693104ed"
+dependencies = [
+ "getrandom 0.2.17",
+ "once_cell",
+ "version_check",
+]
+
+[[package]]
+name = "ahash"
+version = "0.8.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -319,7 +331,7 @@ version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a7a75080e8066219ed2d1e3b8fd2eb0b1a4b35d03b6fa87fb1035e93bd8dac95"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "arrow-buffer",
  "arrow-data",
  "arrow-schema",
@@ -427,7 +439,7 @@ version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d6a571e56e54b485b9f2d1dac4c3c34edcaffaa2668a23a7204108b66ef163d"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "arrow-array",
  "arrow-buffer",
  "arrow-cmp",
@@ -813,7 +825,7 @@ dependencies = [
  "hmac 0.13.0",
  "http",
  "percent-encoding",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "time",
  "tracing",
 ]
@@ -1268,11 +1280,11 @@ dependencies = [
 
 [[package]]
 name = "bollard"
-version = "0.21.1"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbe8358268799ebb3e4df23cb9d47f4c72bbc4f5247e2fa6a1bf7b6c0baea220"
+checksum = "15e55379e4474f36e3dae9b8521923f1ccdb14c54c473d373d8232bff36b4e55"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bollard-stubs",
  "bytes",
  "futures-core",
@@ -1285,6 +1297,7 @@ dependencies = [
  "hyper-util",
  "hyperlocal",
  "log",
+ "percent-encoding",
  "pin-project-lite",
  "serde",
  "serde_derive",
@@ -1295,14 +1308,13 @@ dependencies = [
  "tokio-util",
  "tower-service",
  "url",
- "winapi",
 ]
 
 [[package]]
 name = "bollard-stubs"
-version = "1.53.1-rc.29.3.1"
+version = "1.57.0-rc.29.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce412eb6f7096743011dc3cb5c674caeb24ced61d8c498fe07cf7998a4fea889"
+checksum = "4edd6528266409ad65492caf727ef923b58159296bbae0d95907a978d418b102"
 dependencies = [
  "serde",
  "serde_json",
@@ -1369,9 +1381,9 @@ dependencies = [
 
 [[package]]
 name = "brotli"
-version = "9.1.3"
+version = "9.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9071f285ed78f04f37d675abaaef5de7689e2f30a216c8dc6795465d81910a13"
+checksum = "8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86"
 dependencies = [
  "alloc-no-stdlib 3.0.0",
  "alloc-stdlib 0.3.0",
@@ -1469,6 +1481,15 @@ name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
+
+[[package]]
+name = "castaway"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dec551ab6e7578819132c713a93c022a05d60159dc86e7a7050223577484c55a"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "cc"
@@ -1624,6 +1645,20 @@ checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "memchr",
+]
+
+[[package]]
+name = "compact_str"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79fcda08c33bb58b97008b2cdada6622500e949e060f5913361763121abd2416"
+dependencies = [
+ "castaway",
+ "cfg-if",
+ "itoa",
+ "serde",
+ "static_assertions",
+ "zmij",
 ]
 
 [[package]]
@@ -2537,9 +2572,9 @@ checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
 
 [[package]]
 name = "fancy-regex"
-version = "0.20.2"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
+checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
 dependencies = [
  "bit-set",
  "regex-automata",
@@ -2634,7 +2669,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf5efcf77a4da27927d3ab0509dec5b0954bb3bc59da5a1de9e52642ebd4cdf9"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "num_cpus",
  "parking_lot 0.12.5",
  "seize",
@@ -2942,6 +2977,9 @@ name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888"
+dependencies = [
+ "ahash 0.7.9",
+]
 
 [[package]]
 name = "hashbrown"
@@ -2991,9 +3029,9 @@ dependencies = [
 
 [[package]]
 name = "hcl-edit"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b1b3e90b173143b26dbb7495ac79e25c0206389d012881cea7cda9f0f1fce8a"
+checksum = "b90ff70648711bc9c1da61147a59f95f6b4649aadf188a30e7589d208b6cdbe9"
 dependencies = [
  "fnv",
  "hcl-primitives",
@@ -3004,12 +3042,12 @@ dependencies = [
 
 [[package]]
 name = "hcl-primitives"
-version = "0.1.13"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c35ea757c1bdfa0bdfe8f65771be944d199a7f379b739c8f6fe2ad2f92d18ecb"
+checksum = "7f6ff0a128fa0f155637a61857a37bdaea12be65389a69026863528d0ca1371d"
 dependencies = [
+ "compact_str",
  "itoa",
- "kstring",
  "ryu",
  "serde",
  "unicode-ident",
@@ -3017,9 +3055,9 @@ dependencies = [
 
 [[package]]
 name = "hcl-rs"
-version = "0.20.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9736cfea6e2ed86d991394a6a5106cf768ee97dcb3db9cbea49859a9ecbfd1fb"
+checksum = "588dcac3ecbca236fc38922da1ea630dcb21b1c4d7ce5529621d65c94396480a"
 dependencies = [
  "hcl-edit",
  "hcl-primitives",
@@ -3175,9 +3213,9 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -3572,9 +3610,9 @@ dependencies = [
 
 [[package]]
 name = "instant-acme"
-version = "0.8.5"
+version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f05ad37c421b962354c358d347d4a6130151df9407978372d3ad7f0c8f71a64"
+checksum = "b6960de33c1f8e1e4915a6fdf070c5c31d3befda6524a8f518b6e9a478e2f76e"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -3622,9 +3660,9 @@ dependencies = [
 
 [[package]]
 name = "ipnet"
-version = "2.12.2"
+version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 dependencies = [
  "serde",
 ]
@@ -3766,16 +3804,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kstring"
-version = "2.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a09b82a7f771ed02dc0dd9b27130a0fa5499fa15ed3027116c1e5e4e591bd9e"
-dependencies = [
- "serde",
- "static_assertions",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3789,9 +3817,9 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
 name = "lettre"
-version = "0.11.24"
+version = "0.11.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f294f3d7cdb313e578acef7d7727d4e8d897e0fcd0d6d58c19959cec95073f19"
+checksum = "15000d8223b52e56d577590183331413c0ef732ebdd9c9b6aebce15824aba899"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5123,7 +5151,7 @@ dependencies = [
  "rand_core 0.10.1",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "uuid",
 ]
 
@@ -5324,7 +5352,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pingap-acme"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -5349,7 +5377,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "snafu",
  "tempfile",
  "tokio",
@@ -5361,9 +5389,9 @@ dependencies = [
 
 [[package]]
 name = "pingap-cache"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "async-trait",
  "bytes",
  "bytesize",
@@ -5394,9 +5422,9 @@ dependencies = [
 
 [[package]]
 name = "pingap-certificate"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "arc-swap",
  "async-trait",
  "foreign-types",
@@ -5422,7 +5450,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-config"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5457,10 +5485,10 @@ dependencies = [
 
 [[package]]
 name = "pingap-core"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "TinyUFO",
- "ahash",
+ "ahash 0.8.16",
  "arc-swap",
  "async-trait",
  "bytes",
@@ -5486,7 +5514,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-discovery"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "async-trait",
  "bollard",
@@ -5505,7 +5533,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-health"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5527,7 +5555,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-imageoptim"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "async-trait",
  "bytemuck",
@@ -5556,9 +5584,9 @@ dependencies = [
 
 [[package]]
 name = "pingap-location"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "arc-swap",
  "bytesize",
  "criterion",
@@ -5577,7 +5605,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-logger"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5610,9 +5638,9 @@ dependencies = [
 
 [[package]]
 name = "pingap-otel"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "arc-swap",
  "async-trait",
  "humantime",
@@ -5627,7 +5655,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-performance"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5657,14 +5685,14 @@ dependencies = [
 
 [[package]]
 name = "pingap-plugin"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "TinyUFO",
- "ahash",
+ "ahash 0.8.16",
  "arc-swap",
  "async-trait",
  "base64 0.23.1",
- "brotli 9.1.3",
+ "brotli 9.1.5",
  "bstr",
  "bytes",
  "bytesize",
@@ -5703,7 +5731,7 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "snafu",
  "substring",
@@ -5722,9 +5750,9 @@ dependencies = [
 
 [[package]]
 name = "pingap-proxy"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "async-trait",
  "bstr",
  "bytes",
@@ -5759,7 +5787,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-pyroscope"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "async-trait",
  "pingora",
@@ -5772,16 +5800,16 @@ dependencies = [
 
 [[package]]
 name = "pingap-sentry"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "sentry-core",
 ]
 
 [[package]]
 name = "pingap-upstream"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "arc-swap",
  "async-trait",
  "bytesize",
@@ -5810,10 +5838,10 @@ dependencies = [
 
 [[package]]
 name = "pingap-util"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "aes-gcm-siv",
- "ahash",
+ "ahash 0.8.16",
  "base64 0.23.1",
  "bytes",
  "criterion",
@@ -5832,7 +5860,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-webhook"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "async-trait",
  "local-ip-address",
@@ -5864,7 +5892,7 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1d28a5c622b0a2fba57117f0b313c62eb1e0b8c73ea5ebe75d4cc0fc83c9c08"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "arrayvec",
  "async-trait",
  "blake2 0.10.6",
@@ -5900,7 +5928,7 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a535f47f65fdcb003f9e1df04cd18e614c128dfe9388acce3f211ae38ac14d68"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "async-trait",
  "brotli 3.5.0",
  "bstr",
@@ -5998,7 +6026,7 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f30fea64fcf042a9e9048627403d895494dae261463b8286b78cf3704dfcc28"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
 ]
 
 [[package]]
@@ -6029,11 +6057,11 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f20e42e8c8822a2518ccbd6e2dce90a27132d87a29815ca601ce9eafd9f7425"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "arrayvec",
  "async-channel",
  "flurry",
- "hashbrown 0.17.1",
+ "hashbrown 0.12.3",
  "log",
  "parking_lot 0.13.0",
  "rand 0.8.8",
@@ -6138,13 +6166,14 @@ dependencies = [
 
 [[package]]
 name = "pingwaf"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "anyhow",
  "arc-swap",
  "async-trait",
  "bytes",
+ "bytesize",
  "cfg-if",
  "chrono",
  "clap",
@@ -6197,7 +6226,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_qs",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "snafu",
  "socket2",
  "substring",
@@ -6219,7 +6248,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-agent"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6243,7 +6272,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -6256,7 +6285,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-challenge"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6267,29 +6296,29 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tera",
  "tracing",
 ]
 
 [[package]]
 name = "pingwaf-content"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
- "brotli 9.1.3",
+ "brotli 9.1.5",
  "flate2",
  "hex",
  "http",
  "lol_html",
  "rand 0.10.4",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "zip",
 ]
 
 [[package]]
 name = "pingwaf-profiler"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -6298,7 +6327,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-proto"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "prost",
  "prost-types",
@@ -6310,7 +6339,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-server"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6319,6 +6348,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bcrypt",
+ "bytesize",
  "chrono",
  "futures-util",
  "hex",
@@ -6353,7 +6383,7 @@ dependencies = [
  "sea-orm-migration",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
@@ -6366,6 +6396,7 @@ dependencies = [
  "tower",
  "tower-http 0.7.1",
  "tracing",
+ "url",
  "urlencoding",
  "uuid",
  "x509-parser 0.18.1",
@@ -6375,7 +6406,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-system"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "bytesize",
  "memory-stats",
@@ -6387,7 +6418,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-tunnel"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6403,7 +6434,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "time",
  "tokio",
@@ -6420,9 +6451,9 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-waf"
-version = "0.33.31"
+version = "0.33.33"
 dependencies = [
- "ahash",
+ "ahash 0.8.16",
  "aho-corasick",
  "anyhow",
  "base64 0.23.1",
@@ -6790,9 +6821,9 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.268"
+version = "2.1.274"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41c5590d81b765c004bd1e082464d2b3a226b6d3777f345e57d9ef62c80d666c"
+checksum = "e5c716a1e53bba6809c13c74b69c5961e56cdb7ae0213f6c079e16e2bf6ea9cc"
 dependencies = [
  "psl-types",
 ]
@@ -7138,9 +7169,9 @@ dependencies = [
 
 [[package]]
 name = "rcgen"
-version = "0.14.10"
+version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "aws-lc-rs",
  "pem",
@@ -7392,7 +7423,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b"
 dependencies = [
  "mime_guess",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "walkdir",
 ]
 
@@ -7474,9 +7505,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -8136,9 +8167,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -8353,7 +8384,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "thiserror 2.0.21",
  "time",
@@ -8393,7 +8424,7 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sqlx-core",
  "sqlx-mysql",
  "sqlx-postgres",
@@ -8425,7 +8456,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sqlx-core",
  "thiserror 2.0.21",
  "time",
@@ -8461,7 +8492,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "sqlx-core",
  "stringprep",
@@ -8749,7 +8780,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -9133,9 +9164,9 @@ dependencies = [
 
 [[package]]
 name = "tor-geoip"
-version = "0.48.0"
+version = "0.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47730256944e36d5043c9c53df46c8dbf1061805e10d2b7140999b1e84a3779e"
+checksum = "e5b807cc64569d3b739aa71490a06f69cd257370ef2b459b48155ff49730c84c"
 dependencies = [
  "derive_more",
  "thiserror 2.0.21",
@@ -9518,9 +9549,9 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vecmap-rs"
-version = "0.2.5"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58c1dc449b873236909c7f325adf395071c209047737d831183e95c692413adf"
+checksum = "a65231726fc2f0da522df4b4f3373793a7c6d96a2903728531bdf38aec1b9f56"
 dependencies = [
  "serde",
 ]

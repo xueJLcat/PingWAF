@@ -23,7 +23,7 @@
 # ─── Stage 1: Frontend ───────────────────────────────────────────────────────
 # Node version is pinned in lockstep with ci.yml / release.yml; bump this
 # patch version when a Node security release ships.
-FROM mirror.gcr.io/library/node:26.13.1-alpine AS frontend-builder
+FROM mirror.gcr.io/library/node:26.14.0-alpine AS frontend-builder
 
 WORKDIR /app/web
 
@@ -36,7 +36,7 @@ COPY web/ ./
 RUN npm run build
 
 # ─── Stage 2: Rust Builder (release-perf profile) ────────────────────────────
-FROM mirror.gcr.io/library/rust:1.100.0-bookworm AS builder
+FROM mirror.gcr.io/library/rust:1.100.1-bookworm AS builder
 
 # SYNC: keep this list in lockstep with Dockerfile / ci.yml / release.yml
 RUN apt-get update && apt-get install -y --no-install-recommends \

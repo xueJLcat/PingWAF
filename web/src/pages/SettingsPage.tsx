@@ -131,6 +131,7 @@ const SETTINGS_NAV = [
   { id: 'origin-tls', labelKey: 'pages.settings.originTls' },
   { id: 'tls-pq', labelKey: 'pages.settings.tlsPq' },
   { id: 'server-header', labelKey: 'pages.settings.serverHeader' },
+  { id: 'proxy-body', labelKey: 'pages.settings.proxyBody' },
   { id: 'ai-assistant', labelKey: 'pages.settings.aiAssistant' },
   { id: 'mcp', labelKey: 'pages.settings.mcp' },
   { id: 'asn-data', labelKey: 'nav.asnData' },
@@ -148,6 +149,7 @@ const ADMIN_ONLY_NAV_IDS = new Set([
   'cache',
   'origin-tls',
   'server-header',
+  'proxy-body',
   'ai-assistant',
   'asn-data',
   'elasticsearch',
@@ -211,6 +213,9 @@ export function SettingsPage() {
           </section>
           <section id="server-header" className="scroll-mt-6">
             {isAdmin && <ServerHeaderCard canWrite={canWrite} />}
+          </section>
+          <section id="proxy-body" className="scroll-mt-6">
+            {isAdmin && <ProxyBodyLimitCard canWrite={canWrite} />}
           </section>
           <section id="ai-assistant" className="scroll-mt-6">
             {isAdmin && <AiAssistantCard canWrite={canWrite} />}
@@ -2401,6 +2406,71 @@ interface ApiProtectionDraft {
   trustedHeader: string
   trustLastHop: boolean
   trustedProxyRangesText: string
+}
+
+
+function ProxyBodyLimitCard({ canWrite }: { canWrite: boolean }) {
+  const { t } = useTranslation()
+  const toast = useToast()
+  const queryClient = useQueryClient()
+  const settings = useQuery({ queryKey: settingsKeys.proxy(), queryFn: () => settingsApi.getProxy() })
+  const [value, setValue] = useState('16MB')
+  const [dirty, setDirty] = useState(false)
+  const [loaded, setLoaded] = useState<typeof settings.data | null>(null)
+  useRegisterUnsaved(dirty)
+  if (settings.data && settings.data !== loaded) {
+    setLoaded(settings.data)
+    setValue(settings.data.client_max_body_size)
+    setDirty(false)
+  }
+  const save = useMutation({
+    mutationFn: () => settingsApi.saveProxy({ client_max_body_size: value.trim() }),
+    onSuccess: (data) => {
+      setValue(data.client_max_body_size)
+      setDirty(false)
+      void queryClient.invalidateQueries({ queryKey: settingsKeys.proxy() })
+      toast.success(t('pages.settings.proxyBodySaved'))
+    },
+    onError: (error) => handleApiError(error),
+  })
+  return (
+    <Card>
+      <CardHeader
+        title={t('pages.settings.proxyBody')}
+        description={t('pages.settings.proxyBodyDescription')}
+      />
+      <CardBody className="flex flex-col gap-4">
+        {settings.isLoading ? (
+          <SkeletonRows rows={1} />
+        ) : settings.isError ? (
+          <ErrorState error={settings.error} onRetry={() => void settings.refetch()} />
+        ) : (
+          <>
+            <Input
+              label={t('pages.settings.proxyBodySize')}
+              value={value}
+              disabled={!canWrite}
+              hint={t('pages.settings.proxyBodyHint')}
+              onChange={(e) => {
+                setValue(e.target.value)
+                setDirty(true)
+              }}
+            />
+            <p className="text-xs text-fg-subtle">{t('pages.settings.proxyBodyScopeHint')}</p>
+            <div className="flex justify-end">
+              <Button
+                loading={save.isPending}
+                disabled={!canWrite || !dirty || !value.trim()}
+                onClick={() => save.mutate()}
+              >
+                {t('common.save')}
+              </Button>
+            </div>
+          </>
+        )}
+      </CardBody>
+    </Card>
+  )
 }
 
 function apiProtectionDraft(view: ApiProtectionView): ApiProtectionDraft {

@@ -535,6 +535,25 @@ pub async fn record_login(
     peer: Option<IpAddr>,
     judge: bool,
 ) {
+    record_login_with_method(
+        db, user_id, email, headers, peer, judge, None, None,
+    )
+    .await;
+}
+
+/// Records a login with the method/provider attribution used by the audit
+/// view. Existing callers keep using [`record_login`].
+#[allow(clippy::too_many_arguments)]
+pub async fn record_login_with_method(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    email: &str,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+    judge: bool,
+    method: Option<&str>,
+    provider_id: Option<Uuid>,
+) {
     let settings = LoginSecuritySettings::load(db).await;
     let Some(ip) = resolve_client_ip(headers, peer, &settings) else {
         tracing::debug!(%email, "login recorded without an IP");
@@ -565,6 +584,8 @@ pub async fn record_login(
         region: Set(geo.region),
         city: Set(geo.city),
         geo_source: Set(geo.source.to_string()),
+        method: Set(method.map(str::to_string)),
+        provider_id: Set(provider_id),
         created_at: Set(Utc::now()),
     };
     if let Err(err) = row.insert(db).await {

@@ -36,6 +36,7 @@ async fn spawn_origin() -> std::net::SocketAddr {
 }
 
 fn provider() {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 

@@ -56,6 +56,9 @@ pub struct UpdateUserRequest {
     pub role: Option<String>,
     #[serde(default)]
     pub disabled: Option<bool>,
+    /// Designate or clear the single local emergency administrator.
+    #[serde(default)]
+    pub break_glass: Option<bool>,
 }
 
 /// Routes contributed to `/api/v1`.
@@ -196,6 +199,16 @@ async fn update(
         ));
     }
 
+    if account.auth_source == crate::models::auth_source::OIDC
+        && payload
+            .role
+            .as_deref()
+            .is_some_and(|raw| raw != account.role)
+    {
+        return Err(ApiError::BadRequest(
+            "this account's role is managed by its OIDC mapping".into(),
+        ));
+    }
     let new_role = match payload.role.as_deref() {
         Some(raw) if raw != account.role => {
             if !role::is_valid(raw) {
@@ -227,8 +240,48 @@ async fn update(
         }
     }
     let disabling = payload.disabled.unwrap_or(false);
-    // A role change, a disable or a login-name change revokes the account's
-    // outstanding tokens; renames and re-enables do not.
+    let clearing_break_glass =
+        payload.break_glass == Some(false) && account.break_glass;
+    let setting_break_glass =
+        payload.break_glass == Some(true) && !account.break_glass;
+    if setting_break_glass {
+        if account.auth_source != crate::models::auth_source::LOCAL {
+            return Err(ApiError::BadRequest(
+                "a break-glass administrator must be a local account".into(),
+            ));
+        }
+        if account.role != role::ADMIN || account.disabled {
+            return Err(ApiError::BadRequest(
+                "a break-glass administrator must be an enabled administrator"
+                    .into(),
+            ));
+        }
+        if crate::api::console_auth::break_glass_exists(&state, Some(id))
+            .await?
+        {
+            return Err(ApiError::Conflict(
+                "another break-glass administrator already exists".into(),
+            ));
+        }
+    }
+    if clearing_break_glass || (disabling && account.break_glass) {
+        let settings = crate::api::console_auth::load_settings(&state).await?;
+        let oidc_only = !settings.password_enabled
+            && !settings.passkey_enabled
+            && settings.oidc_enabled;
+        if oidc_only {
+            let other =
+                crate::api::console_auth::break_glass_exists(&state, Some(id))
+                    .await?;
+            if !other {
+                return Err(ApiError::BadRequest(
+                    "OIDC-only login needs a break-glass administrator".into(),
+                ));
+            }
+        }
+    }
+    // A role change, a disable, a break-glass change or a login-name change
+    // revokes the account's outstanding tokens; renames and re-enables do not.
     let revoking = new_role.is_some()
         || (disabling && !account.disabled)
         || new_email.is_some();
@@ -238,6 +291,20 @@ async fn update(
             || disabling);
     if loses_admin {
         ensure_other_enabled_admin(&state, id).await?;
+    }
+    if account.break_glass && (disabling || new_role.is_some()) {
+        let settings = crate::api::console_auth::load_settings(&state).await?;
+        let oidc_only = !settings.password_enabled
+            && !settings.passkey_enabled
+            && settings.oidc_enabled;
+        if oidc_only
+            && !crate::api::console_auth::break_glass_exists(&state, Some(id))
+                .await?
+        {
+            return Err(ApiError::BadRequest(
+                "OIDC-only login needs a break-glass administrator".into(),
+            ));
+        }
     }
 
     let mut active: user::ActiveModel = account.into();
@@ -260,6 +327,9 @@ async fn update(
     if let Some(email) = new_email {
         active.email = Set(email);
         tracing::info!(user_id = %id, "login name changed by administrator");
+    }
+    if let Some(break_glass) = payload.break_glass {
+        active.break_glass = Set(break_glass);
     }
     if let Some(disabled) = payload.disabled {
         active.disabled = Set(disabled);

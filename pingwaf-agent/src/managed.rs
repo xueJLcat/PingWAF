@@ -188,6 +188,7 @@ impl Candidate {
                     failover: cache::FailoverMode::from(envelope.failover_mode),
                     bundle_settings: CachedRules {
                         global_fail_open: bundle.default_fail_open,
+                        client_max_body_size: bundle.client_max_body_size,
                         global_cache: bundle.global_cache.as_ref().map(
                             |config| {
                                 Arc::new(RuleCache::convert_global_cache(
@@ -569,6 +570,21 @@ mod tests {
         };
         seal(&mut snapshot);
         snapshot
+    }
+
+    #[test]
+    fn managed_listener_preserves_body_limit_including_unlimited() {
+        let session = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let mut receiver = Receiver::default();
+        receiver.set_session(Some(session));
+        for (index, limit) in [Some(8_000_000), Some(0), None].into_iter().enumerate() {
+            let (id, mut site) = managed("upload.example", Some((81, IngressProtocol::Http)));
+            site.site.as_mut().unwrap().rules.as_mut().unwrap().client_max_body_size = limit;
+            let wire = snapshot(session, epoch, index as i64 + 1, vec![site]);
+            let compiled = receiver.receive(wire).unwrap().unwrap().compile().unwrap();
+            assert_eq!(compiled.site(id).unwrap().translation_input().client_max_body_size, limit);
+        }
     }
 
     #[test]

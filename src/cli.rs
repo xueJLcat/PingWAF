@@ -481,6 +481,10 @@ pub struct ResetPasswordOpts {
     /// New password; when omitted a random one is generated and printed
     #[arg(long)]
     pub password: Option<String>,
+    /// Also make this account the local break-glass administrator. Use this
+    /// when an OIDC-only policy has locked every console account out.
+    #[arg(long)]
+    pub break_glass: bool,
 }
 
 /// `mode` — the observation mode switch.
