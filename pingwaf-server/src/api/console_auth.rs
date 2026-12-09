@@ -10,9 +10,9 @@ use axum::http::StatusCode;
 use axum::routing::{get, put};
 use axum::{Json, Router};
 use chrono::Utc;
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait,
+    ActiveModelTrait, ColumnTrait, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, Set,
 };
 use serde::{Deserialize, Serialize};
@@ -95,7 +95,7 @@ pub async fn oidc_admin_count(state: &AppState) -> Result<i64, ApiError> {
                JOIN console_oidc_providers p ON p.id = i.provider_id \
                WHERE u.role = $1 AND u.disabled = false \
                  AND p.enabled = true";
-    let row = sea_orm::ConnectionTrait::query_one(
+    let row = sea_orm::ConnectionTrait::query_one_raw(
         &state.db,
         sea_orm::Statement::from_sql_and_values(
             state.db.get_database_backend(),

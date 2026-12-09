@@ -370,7 +370,7 @@ async fn exchange(
     let code_hash = hash_token(payload.code.trim());
     // Consume atomically: two tabs racing the same code must not both mint a
     // session. The UPDATE is the single serialisation point.
-    let row = sea_orm::ConnectionTrait::query_one(
+    let row = sea_orm::ConnectionTrait::query_one_raw(
         &state.db,
         sea_orm::Statement::from_sql_and_values(
             sea_orm::DbBackend::Postgres,
