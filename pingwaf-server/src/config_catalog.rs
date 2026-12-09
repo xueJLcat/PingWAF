@@ -711,6 +711,19 @@ mod tests {
     }
 
     #[test]
+    fn restoring_older_versions_preserves_the_new_body_limit() {
+        for scope in [VersionScope::Global, VersionScope::Deployment] {
+            for schema in [7, 8] {
+                let spec = tables_for_schema(scope, schema).into_iter()
+                    .find(|spec| spec.name == "instance_settings").unwrap();
+                let Filter::InstanceKeys(keys) = spec.filter else { panic!("missing key filter") };
+                assert!(keys.contains(&HEADER_KEY));
+                assert_eq!(keys.contains(&BODY_KEY), schema >= 8);
+            }
+        }
+    }
+
+    #[test]
     fn jwt_secret_is_not_an_instance_configuration_key() {
         assert!(!DEPLOYMENT_KEYS.contains(&"jwt_secret"));
         assert!(!LEGACY_KEYS.contains(&HEADER_KEY));

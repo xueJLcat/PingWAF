@@ -2124,6 +2124,8 @@ fn reusable_acme_pair<'a>(
     if now < leaf.not_before || now >= leaf.not_after || normalize(&leaf.domains.join(",")) != expected { return None; }
     let chain = CertificateDer::pem_slice_iter(pem.as_bytes()).collect::<Result<Vec<_>, _>>().ok()?;
     let private = PrivateKeyDer::from_pem_slice(key.as_bytes()).ok()?;
+    // This provider checks a cached certificate/key pair without negotiating TLS.
+    #[allow(deprecated)]
     let certified = rustls::sign::CertifiedKey::from_der(chain, private, &rustls::crypto::ring::default_provider()).ok()?;
     certified.keys_match().ok()?;
     Some((pem, key))
