@@ -77,17 +77,18 @@ ask for either):
 ```bash
 pingwaf-agent version            # version, build commit, TLS backend, target
 pingwaf-agent version --check    # …and the newest published release
-pingwaf-agent upgrade --check    # is there a newer release?
-pingwaf-agent upgrade            # install it and restart pingwaf-agent.service
-pingwaf upgrade --version 0.33.4 --no-restart   # the full binary, pinned version
+pingwaf-agent update --check     # is there a newer release?
+pingwaf-agent update             # install it and restart pingwaf-agent.service
+pingwaf-agent upgrade            # the same command, under its long-standing name
+pingwaf upgrade --version pwlocal.142.up333 --no-restart   # the full binary, example tag (add --force to downgrade)
 ```
 
-`upgrade` downloads `pingwaf-agent-linux-{amd64,arm64}.tar.gz` (or
-`pingwaf-linux-…` for the full binary) from the GitHub release, verifies the
-`.sha256` sidecar **before** extracting, asks the extracted binary for its
-version before replacing anything, keeps the current file as `<binary>.prev`,
-and stages the replacement next to the target so an interrupted upgrade leaves
-the old binary in place. It needs `curl` (the installer already requires it) and
+`update` and `upgrade` default to `xueJLcat/PingWAF`. For `pwlocal.*`
+tags they compare iteration numbers, select the native Linux `.tar.xz`
+archive (requires tar and xz), verify its SHA-256 sidecar and check the
+extracted program’s build commit and edge mode. The updater publishes a
+complete backup as `<binary>.prev` before replacing the executable, leaving
+the original executable in place if the backup fails. It needs `curl` (the installer already requires it) and
 write access to the target directory — run it with `sudo` on a normal install.
 `--repo owner/name` points it at a fork or mirror; `--binary PATH` replaces a
 file other than the running one; `--no-restart` skips the systemd restart.

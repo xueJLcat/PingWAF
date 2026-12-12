@@ -8,6 +8,11 @@ PingWAF entries are listed first. The `pingap` history below the divider is
 inherited from the upstream proxy that provides PingWAF's data plane; it is kept
 verbatim for reference and attribution, and is not maintained here.
 
+## Local changes based on PingWAF 0.33.36
+
+Keep the fork's native release feed for both update commands. Publish the
+rollback copy atomically and reuse the verified executable for replacement.
+
 ## Local changes based on PingWAF 0.33.29
 
 Managed HTTPS listeners now apply TLS 1.3 as both bounds when post-quantum
@@ -64,6 +69,44 @@ key exchange is required, including for sites with a saved TLS 1.2 ceiling.
 - Give site types their own aligned table column and show the same labels beneath the site name on mobile. Page protection is accessible through the sidebar and site settings.
 
 ## [Unreleased]
+
+## [PingWAF 0.33.36] — 2026-12-11
+
+### Security
+
+- Upgrade `lettre` to `0.11.26`, fixing RUSTSEC-2026-0667 and
+  RUSTSEC-2026-0669 (SMTP command injection via line breaks in command
+  arguments). The notification SMTP client is the only consumer.
+
+## [PingWAF 0.33.35] — 2026-12-11
+
+### Added
+
+- **`pingwaf-agent update`.** A manual agent-binary upgrade command; it is the
+  release-feed `upgrade` command under the name operators expect. It verifies
+  the `.sha256` sidecar, probes the downloaded binary's version, stages the
+  replacement atomically, and restarts `pingwaf-agent.service` unless
+  `--no-restart` is passed.
+
+### Changed
+
+- Agent detail dialog is 20% wider and its footer actions wrap instead of
+  overflowing on narrow screens.
+- Dashboard status-code card lists only the seven busiest codes beside the
+  pie, matching the Client Types card height.
+- Site SSL/TLS page places Origin certificate check and TLS posture side by
+  side at 50% width on desktop.
+
+## [PingWAF 0.33.34] — 2026-12-10
+
+### Added
+
+- **NemesIIS (CVE-2026-142748) detection.** The WAF now recognizes the
+  WinSxS/ASP.NET VBCodeGenerator exploit path and the injected VB.NET markers
+  (`HttpContext.Current.Response`, `Shared Sub New`, `#If P=0`). These are
+  critical RCE signatures, so the default engine blocks the published exploit
+  request at Stage 1. Patching .NET Framework remains the primary fix; the
+  signature is a compensating control.
 
 ## [PingWAF 0.33.33] — 2026-12-08
 

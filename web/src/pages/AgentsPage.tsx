@@ -1030,13 +1030,13 @@ export function AgentsPage() {
       <Dialog
         open={detail !== null}
         onClose={() => setDetail(null)}
-        size="lg"
+        size="wide"
         title={detail ? displayName(detail) : undefined}
         description={detail ? `${detail.hostname} · ${detail.ip_address}` : undefined}
         footer={
           <>
             {canWrite && detail && (
-              <div className="mr-auto flex flex-wrap items-center gap-2">
+              <div className="mr-auto flex min-w-0 flex-1 flex-wrap items-center gap-2">
                 <Button
                   size="sm"
                   variant="secondary"

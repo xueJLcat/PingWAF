@@ -75,6 +75,7 @@ pub enum PingWafCommand {
         check: bool,
     },
     /// Replace this binary with a release from GitHub
+    #[command(visible_alias = "update")]
     Upgrade(UpgradeOpts),
 }
 
@@ -867,14 +868,17 @@ fn parse_agent_args(args: Vec<String>) -> AgentOpts {
     // build had no way to ask for its version or to update itself). They are
     // handled before the injected `agent`, which would otherwise turn them
     // into `agent version` and fail to parse.
-    if matches!(args.get(1).map(String::as_str), Some("version" | "upgrade")) {
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("version" | "upgrade" | "update")
+    ) {
         let cli = PingWafCli::parse_from(&args);
         let result = match cli.command {
             PingWafCommand::Version { check } => {
                 crate::upgrade::print_version(check)
             },
             PingWafCommand::Upgrade(opts) => crate::upgrade::upgrade(&opts),
-            _ => unreachable!("the guard above only admits version/upgrade"),
+            _ => unreachable!("the guard above only admits version/update"),
         };
         if let Err(err) = result {
             eprintln!("pingwaf-agent: {err:#}");
@@ -1134,6 +1138,17 @@ mod tests {
         }
         assert!(!is_mode("reset-password"));
         assert!(!is_mode(""));
+    }
+
+    #[test]
+    fn agent_update_is_an_upgrade_alias() {
+        let cli =
+            PingWafCli::try_parse_from(["pingwaf-agent", "update", "--check"])
+                .expect("update must parse as an alias of upgrade");
+        match cli.command {
+            PingWafCommand::Upgrade(opts) => assert!(opts.check),
+            other => panic!("update parsed as {other:?}"),
+        }
     }
 
     #[test]

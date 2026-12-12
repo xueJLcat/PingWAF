@@ -12,7 +12,7 @@ export interface DialogProps {
   description?: ReactNode
   children?: ReactNode
   footer?: ReactNode
-  size?: 'sm' | 'md' | 'lg' | 'xl'
+  size?: 'sm' | 'md' | 'lg' | 'xl' | 'wide'
   className?: string
   /**
    * When false, the dialog can only be closed through its own controls: the
@@ -27,6 +27,8 @@ const sizeClasses = {
   md: 'max-w-lg',
   lg: 'max-w-2xl',
   xl: 'max-w-5xl',
+  // 20% wider than lg (2xl = 42rem → 50.4rem), for the agent detail panel.
+  wide: 'max-w-[50.4rem]',
 } as const
 
 const FOCUSABLE_SELECTOR =

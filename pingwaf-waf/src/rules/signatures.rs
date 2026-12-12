@@ -1022,6 +1022,46 @@ fn builtin_patterns() -> Vec<SignaturePattern> {
             "alert(1)",
         );
 
+        // NemesIIS / CVE-2026-142748: the exploit drives ASP.NET's
+        // VBCodeGenerator through a WinSxS path. The payload after the
+        // decoded `#` is not visible in the normalized URI path, so these
+        // needles run over the decoded raw path like every other signature.
+        push(
+            "CI-080",
+            AttackCategory::CommandInjection,
+            5,
+            "NemesIIS WinSxS ASP.NET path",
+            "winsxs",
+        );
+        push(
+            "CI-081",
+            AttackCategory::CommandInjection,
+            5,
+            "NemesIIS ASP.NET webadmin path",
+            "aspnet_webadmin",
+        );
+        push(
+            "CI-082",
+            AttackCategory::CommandInjection,
+            5,
+            "NemesIIS VB.NET response injection",
+            "HttpContext.Current.Response",
+        );
+        push(
+            "CI-083",
+            AttackCategory::CommandInjection,
+            5,
+            "NemesIIS VB.NET constructor injection",
+            "Shared Sub New",
+        );
+        push(
+            "CI-084",
+            AttackCategory::CommandInjection,
+            5,
+            "NemesIIS VB.NET conditional directive",
+            "#If P=0",
+        );
+
         // ---- SSRF ----
         push(
             "SSRF-001",

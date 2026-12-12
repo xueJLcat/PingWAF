@@ -4857,3 +4857,23 @@ mod tests {
         assert!(v.matched_rules.contains(&"JAVA-ONLY".to_string()));
     }
 }
+
+#[cfg(test)]
+mod cve_tests {
+    use super::*;
+
+    #[test]
+    fn nemesiis_request_is_blocked_by_default() {
+        let path = r#"/(X(A))/:%E2%80%9D,1)%E2%80%A8%23If%20P=0%E2%80%A8End%20Sub%E2%80%A8Shared%20Sub%20New%E2%80%A8Dim%20r=HttpContext.Current.Response%E2%80%A8r.Headers(%E2%80%9CX-Marker%E2%80%9D)=%E2%80%9Cmarker%E2%80%9D%E2%80%A8r.End%E2%80%A8End%20Sub%E2%80%A8Sub%20R(__ctrl)%E2%80%A8%23Const%20P=1%E2%80%A8%23EndIf%E2%80%A8'/.../.../.../.../.../.../.../.../Windows/WinSxS/x86_netfx4-aspnet_webadmin_b03f5f7f11d50a3a_4.0.15920.100_none_e62aa92153a1f37b/default.aspx/ssssssssssssssssssssssssssssssssssssssssss/..?\..\..\..\..\..\..\..\..\..\..\..\..\..\..?x"#;
+        let e = WafEngine::new(&WafEngineConfig::default());
+        let mut r = RequestData::new("GET", path);
+        r.query = "x".into();
+        r.headers.push(("Host".into(), "iis.example.com".into()));
+        let v = e.inspect(&r);
+        assert_eq!(
+            v.action,
+            WafAction::Block,
+            "NemesIIS request was not blocked: {v:?}"
+        );
+    }
+}

@@ -2339,7 +2339,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2435,9 +2435,9 @@ dependencies = [
 
 [[package]]
 name = "email-encoding"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f690ae2169f2ceb3f45b28b6fcd8fa16839f2f5c8818546774b9425f5f71004"
+checksum = "3a39e1f97267413d1585683852a5abb1dd99046e53ad175512f193565a1edc2b"
 dependencies = [
  "base64 0.23.1",
  "memchr",
@@ -2496,7 +2496,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3817,9 +3817,9 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
 name = "lettre"
-version = "0.11.25"
+version = "0.11.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15000d8223b52e56d577590183331413c0ef732ebdd9c9b6aebce15824aba899"
+checksum = "35263186e88019728d6587ceb8f70b0ce8fd1b9eb53de5b0707fbf9aecff237e"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4533,7 +4533,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5352,7 +5352,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pingap-acme"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -5389,7 +5389,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-cache"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "ahash 0.8.16",
  "async-trait",
@@ -5422,7 +5422,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-certificate"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "ahash 0.8.16",
  "arc-swap",
@@ -5450,7 +5450,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-config"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5485,7 +5485,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-core"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "TinyUFO",
  "ahash 0.8.16",
@@ -5514,7 +5514,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-discovery"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "async-trait",
  "bollard",
@@ -5533,7 +5533,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-health"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5555,7 +5555,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-imageoptim"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "async-trait",
  "bytemuck",
@@ -5584,7 +5584,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-location"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "ahash 0.8.16",
  "arc-swap",
@@ -5605,7 +5605,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-logger"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5638,7 +5638,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-otel"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "ahash 0.8.16",
  "arc-swap",
@@ -5655,7 +5655,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-performance"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5685,7 +5685,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-plugin"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "TinyUFO",
  "ahash 0.8.16",
@@ -5750,7 +5750,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-proxy"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "ahash 0.8.16",
  "async-trait",
@@ -5787,7 +5787,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-pyroscope"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "async-trait",
  "pingora",
@@ -5800,14 +5800,14 @@ dependencies = [
 
 [[package]]
 name = "pingap-sentry"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "sentry-core",
 ]
 
 [[package]]
 name = "pingap-upstream"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "ahash 0.8.16",
  "arc-swap",
@@ -5838,7 +5838,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-util"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "aes-gcm-siv",
  "ahash 0.8.16",
@@ -5860,7 +5860,7 @@ dependencies = [
 
 [[package]]
 name = "pingap-webhook"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "async-trait",
  "local-ip-address",
@@ -6166,7 +6166,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "ahash 0.8.16",
  "anyhow",
@@ -6248,7 +6248,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-agent"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6285,7 +6285,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-challenge"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6303,7 +6303,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-content"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "brotli 9.1.5",
  "flate2",
@@ -6318,7 +6318,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-profiler"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -6327,7 +6327,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-proto"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "prost",
  "prost-types",
@@ -6339,7 +6339,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-server"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6406,7 +6406,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-system"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "bytesize",
  "memory-stats",
@@ -6418,7 +6418,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-tunnel"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6451,7 +6451,7 @@ dependencies = [
 
 [[package]]
 name = "pingwaf-waf"
-version = "0.33.33"
+version = "0.33.36"
 dependencies = [
  "ahash 0.8.16",
  "aho-corasick",
@@ -6973,7 +6973,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7500,7 +7500,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7581,7 +7581,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8783,7 +8783,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9814,7 +9814,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

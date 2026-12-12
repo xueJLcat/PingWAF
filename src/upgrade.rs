@@ -517,17 +517,23 @@ fn install_into(
         );
     }
 
-    let staged = binary.with_file_name(format!(
-        ".{}.new",
-        binary
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("binary")
-    ));
-    std::fs::copy(&extracted, &staged)
-        .with_context(|| format!("cannot write {}", staged.display()))?;
-    make_executable(&staged)?;
-    std::fs::rename(&staged, binary).with_context(|| {
+    replace_binary(work, &extracted, binary)
+}
+
+fn replace_binary(work: &Path, extracted: &Path, binary: &Path) -> Result<()> {
+    let mut name = binary
+        .file_name()
+        .context("missing binary name")?
+        .to_owned();
+    name.push(".prev");
+    let previous = binary.with_file_name(name);
+    // Publish only a complete backup. Both renames stay on the target filesystem.
+    let backup = work.join("previous");
+    std::fs::copy(binary, &backup)
+        .with_context(|| format!("cannot back up {}", binary.display()))?;
+    std::fs::rename(&backup, &previous)
+        .with_context(|| format!("cannot publish {}", previous.display()))?;
+    std::fs::rename(extracted, binary).with_context(|| {
         format!("cannot replace {}: run with sudo", binary.display())
     })?;
     Ok(())
@@ -536,6 +542,25 @@ fn install_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_preserves_current_on_backup_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        let binary = work.join("agent");
+        let previous = work.join("agent.prev");
+        let candidate = work.join("candidate");
+        std::fs::write(&binary, b"old").unwrap();
+        std::fs::write(&candidate, b"new").unwrap();
+        std::fs::create_dir(&previous).unwrap();
+        assert!(replace_binary(work, &candidate, &binary).is_err());
+        assert_eq!(std::fs::read(&binary).unwrap(), b"old");
+        std::fs::remove_dir(&previous).unwrap();
+        std::fs::write(&previous, b"older").unwrap();
+        replace_binary(work, &candidate, &binary).unwrap();
+        assert_eq!(std::fs::read(previous).unwrap(), b"old");
+        assert_eq!(std::fs::read(binary).unwrap(), b"new");
+    }
 
     #[test]
     fn versions_compare_numerically() {

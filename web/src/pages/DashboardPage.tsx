@@ -311,6 +311,12 @@ export function DashboardPage() {
 
   const statusRows = statusCodes.data ?? []
   const statusTotal = statusRows.reduce((sum, row) => sum + row.requests, 0)
+  // The card keeps the pie for the family split and only the seven busiest
+  // exact codes beside it; the full list lives on the traffic page.
+  const topStatusRows = useMemo(
+    () => [...statusRows].sort((a, b) => b.requests - a.requests).slice(0, 7),
+    [statusRows],
+  )
 
   // The pie groups the codes into response families (2xx/3xx/4xx/5xx) exactly
   // as the traffic page does — individual codes stay listed underneath, so the
@@ -695,60 +701,60 @@ export function DashboardPage() {
               />
             ) : (
               <>
-                <div className="h-56 w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <PieChart>
-                      <Pie
-                        data={statusFamilies}
-                        dataKey="requests"
-                        nameKey="family"
-                        cx="50%"
-                        cy="50%"
-                        innerRadius={55}
-                        outerRadius={90}
-                        paddingAngle={2}
+                <div className="flex h-[168px] items-center gap-4">
+                  <div className="h-full w-1/2 min-w-0">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        <Pie
+                          data={statusFamilies}
+                          dataKey="requests"
+                          nameKey="family"
+                          cx="50%"
+                          cy="50%"
+                          innerRadius={42}
+                          outerRadius={70}
+                          paddingAngle={2}
+                        >
+                          {statusFamilies.map((entry, i) => (
+                            <Cell
+                              key={entry.family}
+                              fill={STATUS_PIE_COLORS[i % STATUS_PIE_COLORS.length]}
+                            />
+                          ))}
+                        </Pie>
+                        <Tooltip
+                          contentStyle={CHART_TOOLTIP_STYLE}
+                          formatter={(value) => formatNumber(Number(value ?? 0))}
+                        />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  </div>
+                  {/* Only the seven busiest codes sit beside the pie. The
+                      list's height matches the Client Types donut card. */}
+                  <div className="flex min-w-0 flex-1 flex-col justify-center gap-1.5">
+                    {topStatusRows.map((row) => (
+                      <div
+                        key={row.status_code}
+                        className="flex items-center gap-2 text-xs"
                       >
-                        {statusFamilies.map((entry, i) => (
-                          <Cell
-                            key={entry.family}
-                            fill={STATUS_PIE_COLORS[i % STATUS_PIE_COLORS.length]}
-                          />
-                        ))}
-                      </Pie>
-                      <Tooltip
-                        contentStyle={CHART_TOOLTIP_STYLE}
-                        formatter={(value) => formatNumber(Number(value ?? 0))}
-                      />
-                      <Legend wrapperStyle={{ fontSize: 12 }} iconType="circle" />
-                    </PieChart>
-                  </ResponsiveContainer>
-                </div>
-                {/* Per-code detail: the pie answers "how much failed", this
-                    list keeps the exact status numbers the card always
-                    showed. */}
-                <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1">
-                  {statusRows.map((row) => (
-                    <div
-                      key={row.status_code}
-                      className="flex items-center gap-2 text-xs"
-                    >
-                      <Badge
-                        size="sm"
-                        tone={statusCodeTone(row.status_code)}
-                        className="w-12 justify-center"
-                      >
-                        {row.status_code}
-                      </Badge>
-                      <span className="tabular-nums text-fg">
-                        {formatCompactNumber(row.requests)}
-                      </span>
-                      <span className="ml-auto tabular-nums text-fg-subtle">
-                        {statusTotal > 0
-                          ? formatPercent(row.requests / statusTotal)
-                          : '—'}
-                      </span>
-                    </div>
-                  ))}
+                        <Badge
+                          size="sm"
+                          tone={statusCodeTone(row.status_code)}
+                          className="w-12 justify-center"
+                        >
+                          {row.status_code}
+                        </Badge>
+                        <span className="tabular-nums text-fg">
+                          {formatCompactNumber(row.requests)}
+                        </span>
+                        <span className="ml-auto tabular-nums text-fg-subtle">
+                          {statusTotal > 0
+                            ? formatPercent(row.requests / statusTotal)
+                            : '—'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </>
             )}

@@ -167,7 +167,7 @@ function OriginVerifyCard({ siteId, canWrite }: { siteId: string; canWrite: bool
   useRegisterUnsaved(dirty)
 
   return (
-    <Card className="mb-6">
+    <Card className="min-w-0">
       <CardHeader
         title={t('pages.ssl.originVerify.title')}
         description={t('pages.ssl.originVerify.description')}
@@ -795,9 +795,10 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
 
       {/* Site-wide origin certificate check: the middle tier between the
           deployment default and each pool's own pin. */}
-      <OriginVerifyCard siteId={siteId} canWrite={canWrite} />
-
-      <TlsPostureCard siteId={siteId} />
+      <div className="mb-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <OriginVerifyCard siteId={siteId} canWrite={canWrite} />
+        <TlsPostureCard siteId={siteId} />
+      </div>
 
       {/* HTTPS + certificate source — the posture that matters most */}
       <Card className="mb-6">
@@ -1799,7 +1800,7 @@ function TlsPostureCard({ siteId }: { siteId: string }) {
   ]
 
   return (
-    <Card className="mb-6">
+    <Card className="min-w-0">
       <CardHeader
         title={t('pages.ssl.postureTitle')}
         description={t('pages.ssl.postureDescription')}
