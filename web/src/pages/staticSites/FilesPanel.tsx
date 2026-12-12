@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { staticApi, type Contents, type Entry, type Workspace } from '@/api/staticSites'
@@ -10,21 +10,36 @@ import { ErrorState } from '@/components/ErrorState'
 import { decodeText, encodeText, download, type TextFile } from './fileText'
 
 type Task = 'file' | 'directory' | 'move' | 'upload' | 'replace' | 'delete'
+const unavailable: Contents = { entries: [], changes: [], revision: -1 }
 interface Edit {
   value: string
   original: TextFile
   revision: number
 }
+// ZIPs can omit directory entries. Index implicit parents once per listing so typing
+// doesn't rebuild and sort the tree, or count every descendant of the open folder.
+function fileTree(entries: Entry[]) {
+  const byPath = new Map(entries.map((entry) => [entry.path, entry]))
+  for (const entry of entries) {
+    for (let i = entry.path.indexOf('/'); i !== -1; i = entry.path.indexOf('/', i + 1)) {
+      const path = entry.path.slice(0, i)
+      if (!byPath.has(path)) byPath.set(path, { path, kind: 'directory', size: 0 })
+    }
+  }
+  const rows = [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path))
+  return { byPath, rows }
+}
+
 export function FilesPanel({
   base,
-  contents,
+  contents = unavailable,
   workspace,
   onSaved,
   busy = false,
   onDirty,
 }: {
   base: string
-  contents: Contents
+  contents?: Contents
   workspace?: Workspace
   onSaved?: (next: Workspace) => void
   busy?: boolean
@@ -34,20 +49,17 @@ export function FilesPanel({
   const msg = (key: string) => t('staticSites.' + key)
   const [path, setPath] = useState('')
   const [edit, setEdit] = useState<Edit>()
-  const [task, setTask] = useState<Task>()
+  const [operation, setOperation] = useState<{ task: Task; revision: number }>()
+  const task = operation?.task
   const [name, setName] = useState('')
   const [file, setFile] = useState<File>()
   const [nested, setNested] = useState(false)
   const [discard, setDiscard] = useState<() => void>()
   const [message, setMessage] = useState('')
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const client = useQueryClient()
   const dirty = !!edit && edit.value !== edit.original.value
   const pendingInput = dirty || (!!task && (!!name || !!file || nested))
-  useEffect(() => {
-    onDirty?.(pendingInput)
-  }, [pendingInput, onDirty])
-  const byPath = new Map(contents.entries.map((entry) => [entry.path, entry]))
+  const { byPath, rows } = useMemo(() => fileTree(contents.entries), [contents.entries])
   const row = byPath.get(path)
   const source = useQuery({
     queryKey: ['static-file', base, contents.revision, path],
@@ -55,60 +67,57 @@ export function FilesPanel({
     enabled: row?.kind === 'file' && row.size <= 512 * 1024,
     retry: false,
   })
-  const parents = new Set<string>()
-  for (const entry of contents.entries) {
-    const parts = entry.path.split('/')
-    for (let i = 1; i < parts.length; i++) parents.add(parts.slice(0, i).join('/'))
-  }
-  const rows: Entry[] = [
-    ...contents.entries,
-    ...[...parents]
-      .filter((dir) => !byPath.has(dir))
-      .map((dir) => ({ path: dir, kind: 'directory' as const, size: 0 })),
-  ]
-  rows.sort((a, b) => a.path.localeCompare(b.path))
-  const childCount = rows.filter((e) => e.path.startsWith(path + '/')).length
+  const childCount = task === 'delete' ? rows.filter((e) => e.path.startsWith(path + '/')).length : 0
   const write = useMutation({
     mutationFn: (job: () => Promise<Workspace>) => job(),
     onSuccess: (next) => {
       setEdit(undefined)
       onDirty?.(false)
-      setTask(undefined)
+      setOperation(undefined)
       setFile(undefined)
       setMessage(msg('draftSaved'))
       onSaved?.(next)
     },
   })
+  useEffect(() => {
+    onDirty?.(pendingInput || write.isPending)
+  }, [pendingInput, write.isPending, onDirty])
   const getFile = useMutation({ mutationFn: async () => download(await staticApi.read(base, path), path) })
-  function leave(fn: () => void) {
+  const leave = useCallback((fn: () => void) => {
     if (pendingInput) setDiscard(() => fn)
     else fn()
-  }
-  function reset() {
+  }, [pendingInput])
+  const { reset: resetDownload } = getFile
+  const { reset: resetWrite } = write
+  const reset = useCallback(() => {
     setEdit(undefined)
     onDirty?.(false)
     setMessage('')
-    setTask(undefined)
-    write.reset()
-  }
-  function select(next: string) {
+    setOperation(undefined)
+    setFile(undefined)
+    resetDownload()
+    resetWrite()
+  }, [onDirty, resetDownload, resetWrite])
+  const select = useCallback((next: string) => {
     leave(() => {
       reset()
       setPath(next)
     })
-  }
+  }, [leave, reset])
   function start(action: Task) {
     leave(() => {
       reset()
-      setTask(action)
-      setName(action === 'move' ? path : row?.kind === 'directory' ? path + '/' : '')
-      setFile(undefined)
+      setOperation({ task: action, revision: contents.revision })
+      const directory = row?.kind === 'directory'
+      setName(action === 'move' || action === 'replace' ? path : directory ? path + '/' : '')
       setNested(false)
     })
   }
-  const locked = busy || write.isPending
+  const locked = busy || write.isPending || (!!workspace && workspace.revision !== contents.revision)
+  const staleTask = operation && operation.revision !== contents.revision
+  const staleEdit = edit && edit.revision !== contents.revision
   function perform() {
-    if (!workspace || locked) return
+    if (!workspace || locked || staleTask) return
     const target = name.trim()
     switch (task) {
       case 'directory':
@@ -132,8 +141,10 @@ export function FilesPanel({
       case 'upload':
       case 'replace': {
         const mode = task === 'replace' ? 'replace' : 'create'
+        const data = task === 'file' ? new Blob([]) : file
+        if (!data) return
         write.mutate(async () => {
-          const next = await staticApi.write(workspace, target, mode, file ?? new Blob([]))
+          const next = await staticApi.write(workspace, target, mode, data)
           setPath(target)
           return next
         })
@@ -142,6 +153,7 @@ export function FilesPanel({
     }
   }
   const original = edit?.original ?? source.data
+  if (contents === unavailable && !edit && !task) return null
   return (
     <section aria-label={msg('files')} className="space-y-3">
       <ConfirmDialog
@@ -156,9 +168,9 @@ export function FilesPanel({
           setDiscard(undefined)
         }}
       />
-      {workspace && (
+      {workspace && contents !== unavailable && (
         <div className="flex flex-wrap gap-2">
-          {!contents.entries.some((e) => e.path === 'index.html') && (
+          {!byPath.has('index.html') && (
             <Button
               disabled={locked}
               onClick={() =>
@@ -194,50 +206,11 @@ export function FilesPanel({
           className="max-h-96 overflow-auto rounded-md border border-line p-2"
           aria-label={msg('fileList')}
         >
-          {rows.length === 0 && <p>{msg('emptyFiles')}</p>}
-          <ul>
-            {rows
-              .filter((entry) => ![...collapsed].some((dir) => entry.path.startsWith(dir + '/')))
-              .map((entry) => (
-                <li
-                  key={entry.path}
-                  className="flex items-center"
-                  style={{ paddingInlineStart: Math.min(entry.path.split('/').length - 1, 6) * 12 }}
-                >
-                  {entry.kind === 'directory' && (
-                    <button
-                      type="button"
-                      aria-label={entry.path}
-                      aria-expanded={!collapsed.has(entry.path)}
-                      onClick={() =>
-                        setCollapsed((prev) => {
-                          const next = new Set(prev)
-                          if (next.has(entry.path)) next.delete(entry.path)
-                          else next.add(entry.path)
-                          return next
-                        })
-                      }
-                      className="p-1"
-                    >
-                      {collapsed.has(entry.path) ? '▸' : '▾'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={locked}
-                    aria-pressed={path === entry.path}
-                    className="block w-full break-all rounded px-2 py-1.5 text-left text-sm aria-pressed:bg-brand-soft"
-                    onClick={() => select(entry.path)}
-                  >
-                    {entry.path}
-                    {entry.kind === 'directory' ? '/' : ' · ' + entry.size + ' B'}
-                  </button>
-                </li>
-              ))}
-          </ul>
+          {contents !== unavailable && rows.length === 0 && <p>{msg('emptyFiles')}</p>}
+          <FileList rows={rows} path={path} select={select} locked={locked} />
         </div>
         <div className="min-w-0 space-y-3">
-          {row || parents.has(path) ? (
+          {row || edit ? (
             <>
               <h3 className="break-all font-mono">{path}</h3>
               {row?.kind === 'file' && <p className="text-xs">{source.data ? 'UTF-8' : msg('file')} · {row.size} B</p>}
@@ -246,25 +219,34 @@ export function FilesPanel({
               {source.error && (
                 <ErrorState error={source.error} variant="inline" onRetry={() => void source.refetch()} />
               )}
-              {edit && workspace && contents.revision !== edit.revision && (
+              {staleEdit && workspace && (
                 <section className="space-y-2 rounded border border-line p-2">
                   <h4>{msg('useLatest')}</h4>
-                  {source.data && (
+                  {row?.kind === 'file' && source.data && (
                     <>
                       <Textarea mono rows={6} readOnly label={msg('remoteText')} value={source.data.value} />
                       <Button
+                        disabled={locked || source.isFetching || source.isError}
                         onClick={() => {
-                          if (source.data)
+                          if (source.data) {
+                            write.reset()
                             setEdit({ ...edit, original: source.data, revision: contents.revision })
+                          }
                         }}
                       >
                         {msg('confirmLatest')}
                       </Button>
                     </>
                   )}
+                  {contents !== unavailable && (!row || row.kind !== 'file') && (
+                    <p role="alert">{msg('fileGone')}</p>
+                  )}
+                  <Button onClick={() => download(encodeText(edit.value, edit.original), path)}>
+                    {msg('downloadChanges')}
+                  </Button>
                 </section>
               )}
-              {row?.kind === 'file' && original && (
+              {(row?.kind === 'file' || edit) && original && (
                 <Textarea
                   mono
                   rows={12}
@@ -273,11 +255,11 @@ export function FilesPanel({
                   readOnly={!workspace || locked || !!task}
                   onChange={(e) => {
                     const value = e.target.value
-                    setEdit((prev) => ({
+                    setEdit(value === original.value && !staleEdit ? undefined : {
                       value,
-                      original: prev?.original ?? original,
-                      revision: prev?.revision ?? contents.revision,
-                    }))
+                      original,
+                      revision: edit?.revision ?? contents.revision,
+                    })
                     onDirty?.(value !== original.value)
                   }}
                 />
@@ -289,7 +271,7 @@ export function FilesPanel({
                 {workspace && dirty && edit && (
                   <Button
                     variant="primary"
-                    disabled={locked}
+                    disabled={locked || staleEdit}
                     onClick={() =>
                       write.mutate(() =>
                         staticApi.write(
@@ -309,23 +291,13 @@ export function FilesPanel({
                     {t('staticSites.downloadFile')}
                   </Button>
                 )}
-                {workspace && (
+                {workspace && row && (
                   <>
                     <Button disabled={locked} onClick={() => start('move')}>
                       {msg('move')}
                     </Button>
                     {row?.kind === 'file' && (
-                      <Button
-                        disabled={locked}
-                        onClick={() =>
-                          leave(() => {
-                            reset()
-                            setTask('replace')
-                            setName(path)
-                            setFile(undefined)
-                          })
-                        }
-                      >
+                      <Button disabled={locked} onClick={() => start('replace')}>
                         {msg('replaceFile')}
                       </Button>
                     )}
@@ -339,15 +311,18 @@ export function FilesPanel({
           ) : null}
           {task && (
             <form
+              key={task}
               className="space-y-2 rounded border border-line p-3"
               onSubmit={(e) => {
                 e.preventDefault()
                 perform()
               }}
             >
+              {staleTask && contents !== unavailable && <p role="alert">{msg('revisionChanged')}</p>}
               {task !== 'delete' && (
                 <Input
                   autoFocus
+                  disabled={locked || staleTask}
                   readOnly={task === 'replace'}
                   label={msg('path')}
                   required
@@ -358,35 +333,40 @@ export function FilesPanel({
               {(task === 'upload' || task === 'replace') && (
                 <Input
                   type="file"
+                  disabled={locked || staleTask}
                   required
                   label={msg('chooseFile')}
                   onChange={(e) => {
                     const f = e.target.files?.[0]
                     setFile(f)
-                    if (f && (!name || name.endsWith('/'))) setName(name + f.name)
+                    if (task !== 'upload') return
+                    // Only replace an automatically suggested basename. Keep a custom target.
+                    const prefix = name.slice(0, name.lastIndexOf('/') + 1)
+                    if (name === prefix || (file && name === prefix + file.name)) setName(prefix + (f?.name ?? ''))
                   }}
                 />
               )}
               {task === 'delete' && <p>{t('staticSites.deletePath', { path, count: childCount })}</p>}
               {task === 'delete' && childCount > 0 && (
-                <label>
-                  <input type="checkbox" checked={nested} onChange={(e) => setNested(e.target.checked)} />{' '}
+                <label className="pw-touch-check flex items-center gap-2">
+                  <input type="checkbox" disabled={locked || staleTask} checked={nested} onChange={(e) => setNested(e.target.checked)} />{' '}
                   {msg('recursive')}
                 </label>
               )}
               <div className="flex gap-2">
                 <Button
                   type="submit"
+                  loading={write.isPending}
                   variant={task === 'delete' ? 'danger' : 'primary'}
                   disabled={
-                    locked ||
+                    locked || staleTask ||
                     (task === 'delete' ? childCount > 0 && !nested : !name.trim()) ||
                     ((task === 'upload' || task === 'replace') && !file)
                   }
                 >
                   {t('common.confirm')}
                 </Button>
-                <Button type="button" disabled={locked} onClick={() => setTask(undefined)}>
+                <Button type="button" disabled={write.isPending} onClick={reset}>
                   {t('common.cancel')}
                 </Button>
               </div>
@@ -409,3 +389,60 @@ export function FilesPanel({
     </section>
   )
 }
+
+const FileList = memo(function FileList({ rows, path, select, locked }: {
+  rows: Entry[]
+  path: string
+  select: (path: string) => void
+  locked: boolean
+}) {
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
+  function hidden(name: string) {
+    for (let i = name.indexOf('/'); i !== -1; i = name.indexOf('/', i + 1)) {
+      if (collapsed.has(name.slice(0, i))) return true
+    }
+    return false
+  }
+  return (
+    <ul>
+      {rows
+        .filter((entry) => !hidden(entry.path))
+        .map((entry) => (
+          <li
+            key={entry.path}
+            className="flex items-center"
+            style={{ paddingInlineStart: Math.min(entry.path.split('/').length - 1, 6) * 12 }}
+          >
+            {entry.kind === 'directory' && (
+              <button
+                type="button"
+                aria-label={entry.path}
+                aria-expanded={!collapsed.has(entry.path)}
+                onClick={() =>
+                  setCollapsed((prev) => {
+                    const next = new Set(prev)
+                    if (next.has(entry.path)) next.delete(entry.path)
+                    else next.add(entry.path)
+                    return next
+                  })
+                }
+                className="flex size-11 shrink-0 items-center justify-center rounded hover:bg-recessed md:size-8"
+              >
+                {collapsed.has(entry.path) ? '▸' : '▾'}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={locked}
+              aria-pressed={path === entry.path}
+              className="block min-h-11 min-w-0 flex-1 break-all rounded px-2 py-1.5 text-left text-sm hover:bg-recessed aria-pressed:bg-brand-soft md:min-h-8"
+              onClick={() => select(entry.path)}
+            >
+              {entry.path}
+              {entry.kind === 'directory' ? '/' : ' · ' + entry.size + ' B'}
+            </button>
+          </li>
+        ))}
+    </ul>
+  )
+})

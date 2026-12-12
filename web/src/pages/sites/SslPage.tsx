@@ -37,7 +37,7 @@ import { readInventory } from '@/api/pagination'
 import { CertWarningsBadge } from '@/components/ssl/CertWarnings'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { sslApi, sslKeys, daysUntilExpiry, expiryTone, groupCertsByRelation } from '@/api/ssl'
-import { agentKeys, agentsApi } from '@/api/agents'
+import { agentKeys, agentsApi, assignmentSnapshot } from '@/api/agents'
 import { ApiError } from '@/api/client'
 import { MtlsMaterial } from '@/pages/sites/MtlsMaterial'
 import { useCanWrite, useNow, useSiteDetail } from '@/hooks'
@@ -316,6 +316,7 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
       return agentsApi.updateSites(agent.id, {
         scope: 'selected',
         site_ids: next,
+        expected: assignmentSnapshot(agent),
       })
     },
     onSuccess: (_data, vars) => {
@@ -326,11 +327,10 @@ function SiteSslSettings({ siteId }: { siteId: string }) {
       void queryClient.invalidateQueries({ queryKey: agentKeys.all })
       void queryClient.invalidateQueries({ queryKey: sslKeys.settings(siteId) })
     },
-    onError: (e) =>
-      toast.error(
-        t('pages.ssl.agentBindFailed'),
-        e instanceof Error ? e.message : undefined,
-      ),
+    onError: (e) => {
+      void queryClient.invalidateQueries({ queryKey: agentKeys.all })
+      toast.error(t('pages.ssl.agentBindFailed'), e instanceof Error ? e.message : undefined)
+    },
   })
 
   const setIssuer = useMutation({

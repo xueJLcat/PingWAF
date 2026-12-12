@@ -33,7 +33,7 @@ import { sitesApi, siteKeys } from '@/api/sites'
 import { sslApi } from '@/api/ssl'
 import { useAuthStore } from '@/stores/authStore'
 import { Select } from '@/components/ui/Select'
-import { allowsCertificateIssuance, hasHttpsIngress, ingressPortError } from './sites/ingressForm'
+import { allowsCertificateIssuance, changeIngressRows, hasHttpsIngress, ingressPortError, ingressRows, siteEditRequest } from './sites/ingressForm'
 import { SiteArchiveField } from './sites/SiteArchiveField'
 import { SiteIngressFields } from './sites/SiteIngressFields'
 import { defaultIngress, ingressRequest, siteListener, type IngressDraft } from './sites/ingressForm'
@@ -125,6 +125,14 @@ function redirectPreview(handler: RedirectHandler) {
   } catch {
     return ''
   }
+}
+
+function AdditionalListeners({ site }: { site: Site }) {
+  if (!site.additional_ingresses?.length) return null
+  const ports = site.additional_ingresses.map(row => row.replace(':', ' ').toUpperCase())
+  return <span className="block max-w-64 text-xs text-fg-subtle [text-wrap:balance]">
+    {ports.map(port => <span key={port} className="mr-2 inline-block whitespace-nowrap">+ {port}</span>)}
+  </span>
 }
 
 export function SitesListPage() {
@@ -428,8 +436,7 @@ export function SitesListPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [urlCreateOpen, setUrlCreateOpen] = useState(false)
   const inventorySite = cloneOpen ? undefined : editing?.id
-  const showCertificate = !editing && (!form.ingress.listener ||
-    [form.ingress.listener, ...(form.ingress.additional ?? [])].some(row => row.startsWith('https:')))
+  const showCertificate = !editing && ingressRows(form.ingress).some(row => row.startsWith('https:'))
   const certificates = useQuery({
     queryKey: ['certificates', 'site-creation'],
     queryFn: () => sslApi.inventory(),
@@ -441,8 +448,9 @@ export function SitesListPage() {
     enabled: canWrite && (dialogOpen || urlCreateOpen || cloneOpen),
     refetchInterval: dialogOpen || urlCreateOpen || cloneOpen ? 20_000 : false,
   })
-  const draftPortError = (ingress: typeof form.ingress) =>
-    ingressPortError(ingress, ingressInventory.data?.admin_port, ingressInventory.data?.port_protocols, ingressInventory.data?.reserved_ports)
+  const draftPortError = (ingress: IngressDraft, terminal: boolean) =>
+    ingressPortError(ingress, ingressInventory.data?.admin_port, ingressInventory.data?.port_protocols, ingressInventory.data?.reserved_ports, terminal)
+  const clonePortError = draftPortError(cloneForm.ingress, !!cloneSource?.site_handler)
   const wantsNewSite = canWrite && searchParams.get('new') === '1'
   if (wantsNewSite && !urlCreateOpen) setUrlCreateOpen(true)
   useEffect(() => {
@@ -534,10 +542,8 @@ export function SitesListPage() {
       alternateDomains.push(value)
     }
 
-    const portError = draftPortError(cloneForm.ingress)
-    if (portError) errors.top = t(portError)
     setCloneErrors(errors)
-    if (Object.values(errors).some(Boolean)) return
+    if (clonePortError || Object.values(errors).some(Boolean)) return
 
     cloneSite.mutate({
       id: cloneSource.id,
@@ -545,7 +551,7 @@ export function SitesListPage() {
         domain,
         alternate_domains: alternateDomains,
         ...(name ? { name } : {}),
-        ...ingressRequest(cloneForm.ingress, siteListener(cloneSource), true),
+        ...ingressRequest(cloneForm.ingress, cloneSource, true),
       },
     })
   }
@@ -616,16 +622,11 @@ export function SitesListPage() {
     queryFn: () => sitesApi.archiveVersions(editing!.id),
   })
   const activeHandler = form.directory ?? form.handler ?? form.zip
+  const portError = draftPortError(form.ingress, !!activeHandler)
   const siteMode = activeHandler?.kind === 'zip' ? 'static' : activeHandler?.kind ?? 'proxy'
   function changeHandler(kind: 'proxy' | 'static' | 'zip' | 'redirect') {
     setForm(previous => {
-      let ingress = previous.ingress
-      if (kind !== 'proxy' && !ingress.listener) {
-        ingress = { ...ingress, listener: 'http:80', additional: ['https:443'] }
-      } else if (kind === 'proxy' && ingress.listener === 'http:80' && ingress.additional?.length === 1 &&
-        ingress.additional[0] === 'https:443' && !ingress.agents?.length && !ingress.paused) {
-        ingress = defaultIngress
-      }
+      const ingress = changeIngressRows(previous.ingress, ingressRows(previous.ingress), kind !== 'proxy')
       return {
         ...previous,
         draftId: undefined,
@@ -670,8 +671,7 @@ export function SitesListPage() {
       errors.upstream = t('pages.sites.upstreamRequired')
     }
 
-    const ingress = ingressRequest(form.ingress, siteListener(editing))
-    if (form.directory && !form.directory.rollback && !directories.some(([id, digest]) => id === form.directory?.directory_id && digest === form.directory.digest))
+    if (form.directory && form.directory !== editing?.site_handler && !form.directory.rollback && !directories.some(([id, digest]) => id === form.directory?.directory_id && digest === form.directory.digest))
       errors.top = t('pages.sites.selectDirectory')
     if (form.zip && !form.zip.digest) errors.top = t('pages.sites.uploadZip')
     if (form.handler && !redirectPreview(form.handler)) errors.upstream = t('pages.sites.redirectInvalid')
@@ -680,16 +680,15 @@ export function SitesListPage() {
       errors.top = t('pages.sites.ingressRequireAgent')
     }
 
-    const portError = draftPortError(form.ingress)
-    if (portError) errors.top = t(portError)
     setFormErrors(errors)
-    if (Object.values(errors).some(Boolean)) return
+    if (portError || Object.values(errors).some(Boolean)) return
 
     if (editing) {
-      updateSite.mutate({
-        id: editing.id,
-        data: { name, domain, alternate_domains: alternateDomains, ...ingress, static_draft_id: form.draftId, site_handler: activeHandler ?? undefined },
+      const data = siteEditRequest(editing, form.ingress, {
+        name, domain, alternate_domains: alternateDomains, static_draft_id: form.draftId, site_handler: activeHandler ?? undefined,
       })
+      if (!Object.keys(data).length) return closeDialog()
+      updateSite.mutate({ id: editing.id, data })
       return
     }
 
@@ -701,7 +700,7 @@ export function SitesListPage() {
       alternate_domains: alternateDomains,
       static_draft_id: form.draftId,
       ...(activeHandler ? { site_handler: activeHandler } : { upstream_address: upstreamAddress }),
-      ...ingress,
+      ...ingressRequest(form.ingress, ''),
     }
     if (!activeHandler && form.upstreamTls) payload.upstream_tls = true
     if (showCertificate && form.certificateId) payload.certificate_id = form.certificateId
@@ -820,6 +819,7 @@ export function SitesListPage() {
               )}
             </p>
             <p className="truncate text-xs text-fg-subtle">{r.name}</p>
+            <AdditionalListeners site={r} />
             {(r.target_tags?.length ?? 0) > 0 && (
               <p
                 className="truncate text-xs text-fg-subtle"
@@ -962,7 +962,8 @@ export function SitesListPage() {
             </span>
             {statusCell(r)}
           </span>
-          <span className="truncate text-xs text-fg-subtle">{r.name}</span>
+          <span className="max-w-full truncate text-xs text-fg-subtle">{r.name}</span>
+          <AdditionalListeners site={r} />
           <span className="text-xs text-fg-subtle">{siteType(r)}</span>
           <span className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-fg-subtle">
             <span>
@@ -1150,7 +1151,7 @@ export function SitesListPage() {
             <Button variant="ghost" onClick={closeDialog} disabled={pending}>
               {t('common.cancel')}
             </Button>
-            <Button variant="primary" onClick={submit} loading={pending} disabled={archiveBusy || (!!form.zip && !form.zip.digest) || draftPortError(form.ingress) === 'pages.sites.protocolConflict'}>
+            <Button variant="primary" onClick={submit} loading={pending} disabled={archiveBusy || (!!form.zip && !form.zip.digest) || !!portError}>
               {editing ? t('common.save') : t('common.create')}
             </Button>
           </>
@@ -1247,7 +1248,10 @@ export function SitesListPage() {
               <option value="static">{t('pages.sites.modeDirectory')}</option>
             </Select>}
           </fieldset>
-          <SiteIngressFields archive={!!form.zip} terminal={!!activeHandler} value={form.ingress} onChange={ingress => setForm(f => ({ ...f, ingress }))}
+          <SiteIngressFields archive={!!form.zip} terminal={!!activeHandler} autoAssign={!editing} value={form.ingress} onChange={ingress => {
+            setForm(f => ({ ...f, ingress }))
+            setFormErrors(e => ({ ...e, top: undefined }))
+          }}
             inventory={ingressInventory.data}
             loadError={ingressInventory.isError} canPause={!editing || editing.status === 'active'} />
           {showCertificate && <Select label={t('pages.sites.ingressCertificate')} value={form.certificateId}
@@ -1356,7 +1360,7 @@ export function SitesListPage() {
               variant="primary"
               onClick={submitClone}
               loading={clonePending}
-              disabled={!cloneSensitiveAck || draftPortError(cloneForm.ingress) === 'pages.sites.protocolConflict'}
+              disabled={!cloneSensitiveAck || !!clonePortError}
             >
               {t('pages.sites.clone')}
             </Button>
@@ -1396,7 +1400,10 @@ export function SitesListPage() {
               {cloneErrors.top}
             </p>
           )}
-          <SiteIngressFields terminal={!!cloneSource?.site_handler} value={cloneForm.ingress} onChange={ingress => setCloneForm(f => ({ ...f, ingress }))}
+          <SiteIngressFields terminal={!!cloneSource?.site_handler} value={cloneForm.ingress} onChange={ingress => {
+            setCloneForm(f => ({ ...f, ingress }))
+            setCloneErrors(e => ({ ...e, top: undefined }))
+          }}
             inventory={ingressInventory.data} loadError={ingressInventory.isError} clone canPause={false} />
           <Input
             label={t('common.name')}

@@ -17,15 +17,17 @@ export function WorkspacePage() {
   const { id = '' } = useParams()
   const { t } = useTranslation()
   const w = useQuery({ queryKey: ['workspace', id], queryFn: () => staticApi.workspace(id), retry: false })
-  if (w.error) return <ErrorState error={w.error} onRetry={() => void w.refetch()} />
-  return w.data ? <Editor key={id} w={w.data} /> : <p>{t('common.loading')}</p>
+  if (!w.data) {
+    return w.error ? <ErrorState error={w.error} onRetry={() => void w.refetch()} /> : <p>{t('common.loading')}</p>
+  }
+  return <Editor key={id} w={w.data} readError={w.error} />
 }
-function Editor({ w }: { w: Workspace }) {
+function Editor({ w, readError }: { w: Workspace; readError: Error | null }) {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const client = useQueryClient()
   const [dirty, setDirty] = useState(false)
-  const [settings, setSettings] = useState<ReturnType<typeof initialForm>>()
+  const [settings, setSettings] = useState<{ form: ReturnType<typeof initialForm>; revision: number }>()
   const [approval, setApproval] = useState<Preview & { requestId: string }>()
   const [conflicts, setConflicts] = useState<Awaited<ReturnType<typeof staticApi.rebasePlan>>>()
   const [resolutions, resolve] = useState<Record<string, 'ours' | 'theirs'>>({})
@@ -49,14 +51,26 @@ function Editor({ w }: { w: Workspace }) {
     queryFn: () => staticApi.entries(w.id),
     placeholderData: keepPreviousData,
   })
+  function refresh() {
+    void client.invalidateQueries({ queryKey: ['workspace', w.id] })
+    void client.invalidateQueries({ queryKey: ['entries', base] })
+  }
+  const readFailure = readError ?? listing.error
+  const loading = listing.isPending || listing.isPlaceholderData
+  const mismatch = !loading && listing.data && listing.data.revision !== w.revision
+  const settingsChanged = settings && settings.revision !== w.revision
   function updated(next: Workspace) {
-    client.setQueryData(['workspace', w.id], next)
+    // A focus refetch that began before this write must not roll the revision back.
+    void client.cancelQueries({ queryKey: ['workspace', w.id] })
+    client.setQueryData<Workspace>(['workspace', w.id], (old) =>
+      old && old.revision > next.revision ? old : next,
+    )
     setApproval(undefined)
     setConflicts(undefined)
     void client.invalidateQueries({ queryKey: ['static-drafts-list'] })
   }
   const meta = useMutation({
-    mutationFn: () => staticApi.metadata(w, formRequest(settings!)),
+    mutationFn: () => staticApi.metadata({ ...w, revision: settings!.revision }, formRequest(settings!.form)),
     onSuccess: (next) => {
       setSettings(undefined)
       updated(next)
@@ -68,10 +82,10 @@ function Editor({ w }: { w: Workspace }) {
     onSuccess: (p) => setApproval({ ...p, requestId: crypto.randomUUID() }),
   })
   const plan = useMutation({
-    mutationFn: () => staticApi.rebasePlan(w),
-    onSuccess: (p) => {
+    mutationFn: staticApi.rebasePlan,
+    onSuccess: (p, original) => {
       setConflicts(p)
-      setRebaseRevision(w.revision)
+      setRebaseRevision(original.revision)
       resolve({})
       setApproval(undefined)
     },
@@ -95,7 +109,7 @@ function Editor({ w }: { w: Workspace }) {
       navigate('/static-sites/operations/' + result.operation_id, { replace: true })
     },
   })
-  const locked =
+  const locked = !!readFailure || loading || !!mismatch ||
     meta.isPending || preview.isPending || publish.isPending || rebase.isPending || plan.isPending
   const token = approval?.revision === w.revision && !dirty && !settings ? approval : undefined
   const shown = site.data?.site ?? w.site
@@ -110,11 +124,21 @@ function Editor({ w }: { w: Workspace }) {
         {t('staticSites.revision')} {w.revision} · {t('staticSites.expires')}{' '}
         {new Date(w.expires_at).toLocaleString()}
       </p>
+      {readFailure && (
+        <ErrorState variant="inline" error={readFailure} onRetry={refresh} retrying={listing.isFetching} />
+      )}
+      {loading && <p role="status">{t('common.loading')}</p>}
+      {mismatch && !readFailure && (
+        <div role="alert" className="flex flex-wrap items-center gap-2">
+          {t('staticSites.refreshRevision')}
+          <Button onClick={refresh}>{t('common.refresh')}</Button>
+        </div>
+      )}
       {!w.site_id && !settings && (
         <Button
           disabled={locked || dirty}
           onClick={() => {
-            setSettings(initialForm(w.site))
+            setSettings({ form: initialForm(w.site), revision: w.revision })
             setApproval(undefined)
           }}
         >
@@ -123,15 +147,21 @@ function Editor({ w }: { w: Workspace }) {
       )}
       {settings && (
         <div className="space-y-3 rounded border border-line p-3">
-          <SiteFields form={settings} change={setSettings} />
+          <fieldset disabled={meta.isPending} className="min-w-0">
+            <SiteFields form={settings.form} change={(form) => setSettings({ ...settings, form })} />
+          </fieldset>
+          {settingsChanged && <p role="alert">{t('staticSites.revisionChanged')}</p>}
+          {meta.error && <ErrorState variant="inline" error={meta.error} onRetry={refresh} />}
           <Button
             loading={meta.isPending}
-            disabled={invalidForm(settings, targets.data)}
+            disabled={locked || settingsChanged || invalidForm(settings.form, targets.data)}
             onClick={() => meta.mutate()}
           >
             {t('common.save')}
           </Button>
-          <Button onClick={() => setSettings(undefined)}>{t('common.cancel')}</Button>
+          <Button disabled={meta.isPending} onClick={() => { meta.reset(); setSettings(undefined) }}>
+            {t('common.cancel')}
+          </Button>
         </div>
       )}
       {w.site_id && (
@@ -145,18 +175,20 @@ function Editor({ w }: { w: Workspace }) {
         </Link>
       )}
       {w.site_id && (
-        <Button disabled={locked || dirty} onClick={() => plan.mutate()}>
+        <Button disabled={locked || dirty} onClick={() => plan.mutate(w)}>
           {t('staticSites.rebase')}
         </Button>
       )}
       {conflicts && (
         <section className="space-y-2 rounded border border-line p-3">
           <p>{t('staticSites.rebaseHelp')}</p>
+          {rebaseRevision !== w.revision && <p role="alert">{t('staticSites.revisionChanged')}</p>}
           {conflicts.conflicts.map((path) => (
             <Select
               key={path}
+              disabled={locked || rebaseRevision !== w.revision}
               label={path}
-              value={resolutions[path] ?? ''}
+              value={Object.hasOwn(resolutions, path) ? resolutions[path] : ''}
               onChange={(e) => {
                 const value = e.target.value
                 if (value === 'ours' || value === 'theirs') resolve((old) => ({ ...old, [path]: value }))
@@ -169,24 +201,23 @@ function Editor({ w }: { w: Workspace }) {
           ))}
           <Button
             loading={rebase.isPending}
-            disabled={dirty || conflicts.conflicts.some((path) => !resolutions[path])}
+            disabled={locked || dirty || rebaseRevision !== w.revision || conflicts.conflicts.some((path) => !Object.hasOwn(resolutions, path))}
             onClick={() => rebase.mutate()}
           >
             {t('common.confirm')}
           </Button>
-          <Button onClick={() => setConflicts(undefined)}>{t('common.cancel')}</Button>
+          <Button disabled={rebase.isPending} onClick={() => setConflicts(undefined)}>{t('common.cancel')}</Button>
         </section>
       )}
-      {listing.data && (
-        <FilesPanel
-          base={base}
-          contents={listing.data}
-          workspace={w}
-          busy={locked || !!settings || listing.isPlaceholderData}
-          onDirty={setDirty}
-          onSaved={updated}
-        />
-      )}
+      {/* A failed listing for a new revision must not unmount the editor or drop local text. */}
+      <FilesPanel
+        base={base}
+        contents={listing.data}
+        workspace={w}
+        busy={locked || !!settings}
+        onDirty={setDirty}
+        onSaved={updated}
+      />
       {listing.data && (
         <div>
           <h2 className="font-semibold">{t('staticSites.changes')}</h2>
@@ -205,7 +236,7 @@ function Editor({ w }: { w: Workspace }) {
         </div>
       )}
       <Button
-        disabled={dirty || !!settings || publish.isPending || (!w.site_id && !w.site)}
+        disabled={locked || dirty || !!settings || (!w.site_id && !w.site)}
         loading={preview.isPending}
         onClick={() => preview.mutate()}
       >
@@ -228,21 +259,19 @@ function Editor({ w }: { w: Workspace }) {
           <h3>{t('staticSites.targets')}</h3>
           <ul>
             {token.targets.map((n) => (
-              <li key={n.node_id}>
+              <li key={n.node_id} className="break-all">
                 {n.name} · {n.node_id} ·{' '}
                 {n.entries.map((e) => e.protocol.toUpperCase() + ' ' + e.port).join(', ')}
               </li>
             ))}
           </ul>
           {token.targets.length === 0 && <p>{t('staticSites.unassigned')}</p>}
-          <Button variant="primary" loading={publish.isPending} onClick={() => publish.mutate()}>
+          <Button variant="primary" disabled={locked} loading={publish.isPending} onClick={() => publish.mutate()}>
             {t('staticSites.publish')}
           </Button>
         </section>
       )}
       {[
-        listing.error,
-        meta.error,
         preview.error,
         publish.error,
         targets.error,

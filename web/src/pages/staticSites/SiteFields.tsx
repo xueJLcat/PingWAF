@@ -5,7 +5,6 @@ import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
 import { ErrorState } from '@/components/ErrorState'
 import { SiteIngressFields } from '@/pages/sites/SiteIngressFields'
-import { ingressPortError } from '@/pages/sites/ingressForm'
 import { useIngress, type SiteForm } from './siteForm'
 import { sslApi } from '@/api/ssl'
 
@@ -30,12 +29,6 @@ export function SiteFields({
     queryFn: () => sslApi.inventory(),
     enabled: !siteId && tls,
   })
-  const error = ingressPortError(
-    form.ingress,
-    options.data?.admin_port,
-    options.data?.port_protocols,
-    options.data?.reserved_ports,
-  )
   return (
     <div className="space-y-3">
       <Input
@@ -58,6 +51,7 @@ export function SiteFields({
       />
       <SiteIngressFields
         terminal
+        autoAssign={!siteId}
         archive={archive}
         canPause={!siteId}
         value={form.ingress}
@@ -65,7 +59,6 @@ export function SiteFields({
         inventory={options.data}
         loadError={options.isError}
       />
-      {error && <p role="alert">{t(error)}</p>}
       {options.error && (
         <ErrorState error={options.error} variant="inline" onRetry={() => void options.refetch()} />
       )}

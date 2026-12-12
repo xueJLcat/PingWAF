@@ -355,6 +355,86 @@ body {
   }
 }
 
+/* One inventory, one tab order. Use the available space after the sidebar. */
+.agent-inventory { container: agents / inline-size; }
+.agent-cell-label { display: none; }
+
+@container agents (width < 90rem) {
+  .agent-inventory :is(table, thead, tbody) { display: block; }
+  .agent-inventory thead tr { display: flex; flex-wrap: wrap; }
+  .agent-inventory th:not([aria-sort]) { display: none; }
+  .agent-inventory th[aria-sort] {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    width: auto !important;
+    flex: 1 1 auto;
+  }
+  .agent-inventory tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1.4fr) auto;
+    grid-template-areas:
+      "hostname site heartbeat status"
+      "address entries sync role"
+      "version tags actions actions";
+    align-items: center;
+    gap: 0.375rem 1rem;
+    padding: 0.875rem;
+  }
+  .agent-inventory td {
+    min-width: 0;
+    width: auto !important;
+    padding: 0;
+    overflow-wrap: anywhere;
+  }
+  .agent-inventory td :is(span, p, div) { white-space: normal; }
+  .agent-inventory td > :is(div, span) { flex-wrap: wrap; }
+  .agent-inventory td[data-column="hostname"] { grid-area: hostname; }
+  .agent-inventory td[data-column="address"] { grid-area: address; }
+  .agent-inventory td[data-column="site"] { grid-area: site; }
+  .agent-inventory td[data-column="entries"] { grid-area: entries; }
+  .agent-inventory td[data-column="status"] { grid-area: status; justify-self: end; }
+  .agent-inventory td[data-column="version"] { grid-area: version; }
+  .agent-inventory td[data-column="role"] { grid-area: role; justify-self: end; }
+  .agent-inventory td[data-column="tags"] { grid-area: tags; }
+  .agent-inventory td[data-column="heartbeat"] { grid-area: heartbeat; }
+  .agent-inventory td[data-column="sync"] { grid-area: sync; }
+  .agent-inventory td[data-column="row-actions"] { grid-area: actions; }
+  .agent-cell-label { display: inline; }
+  .agent-no-tags { display: none; }
+}
+
+@container agents (width < 42rem) {
+  .agent-inventory tbody tr {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "hostname status"
+      "address version"
+      "site role"
+      "entries entries"
+      "tags tags"
+      "heartbeat heartbeat"
+      "sync sync"
+      "actions actions";
+    column-gap: 0.375rem;
+  }
+  .agent-inventory td[data-column="version"] { justify-self: end; }
+  .agent-inventory td[data-column="row-actions"] {
+    border-top: 1px solid var(--color-line);
+    margin-top: 0.5rem;
+    padding-top: 0.5rem;
+  }
+  .agent-inventory td[data-column="row-actions"] > div { justify-content: space-between; }
+}
+
+@container agents (width < 20rem) {
+  .agent-inventory td[data-column="row-actions"] > div {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    justify-items: center;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

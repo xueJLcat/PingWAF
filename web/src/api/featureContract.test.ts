@@ -358,7 +358,7 @@ describe('tag delivery contract', () => {
     expect(ssl).toContain("siteDeliveryMode(targetTags) === 'tags'")
     expect(ssl).toContain("t('pages.ssl.deliveryByTags'")
     // 管理站点弹窗：标签下发的站点不可勾选。
-    const agentsPage = read('src/pages/AgentsPage.tsx')
+    const agentsPage = read('src/components/agents/AgentSitesDialog.tsx')
     expect(agentsPage).toContain('const byTags = site.target_tags.length > 0')
     expect(agentsPage).toContain('disabled={byTags}')
   })

@@ -185,6 +185,16 @@ pub struct UpdateSitesRequest {
     pub scope: String,
     #[serde(default)]
     pub site_ids: Vec<Uuid>,
+    /// Omitted by legacy clients. Compare the original assignment on every retry.
+    expected: Option<AssignmentSnapshot>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssignmentSnapshot {
+    site_scope: String,
+    site_id: Option<Uuid>,
+    site_ids: std::collections::BTreeSet<Uuid>,
+    tags: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -815,10 +825,6 @@ async fn enroll(
         ));
     }
 
-    let (model, token) =
-        mint_key(&state, current.id, name, enroll_key_permissions(), None)
-            .await?;
-
     // The operator may override the address (a reverse proxy, a different
     // gRPC port, a name only the agents can resolve); otherwise it is derived
     // from the dashboard host exactly as before.
@@ -831,6 +837,10 @@ async fn enroll(
         .ok()
         .flatten();
     let tls = enrollment_tls(&endpoint.host, certificate.as_ref());
+    // A rejected endpoint must never leave a permanent, undisclosed key.
+    let (model, token) =
+        mint_key(&state, current.id, name, enroll_key_permissions(), None)
+            .await?;
     let install_command = install_command_for(
         &endpoint.url,
         &token,
@@ -1236,10 +1246,34 @@ async fn scope_options(State(state): State<AppState>, current: AuthUser, Path(ag
     let rows = options.order_by_asc(site::Column::Domain).order_by_asc(site::Column::Id).all(&tx).await?;
     let ids: Vec<_> = rows.iter().map(|site| site.id).collect();
     let mut tls = super::sites::load_tls_summaries(&tx, &ids).await?;
+    // Match SSL issuer selection even when an assigned node has no current
+    // listener session. Table filters must not change certificate diagnostics.
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    let mut delivery = std::collections::HashMap::new();
+    if !ids.is_empty() {
+        for row in tx.query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT l.site_id, bool_or(l.agent_id = $1) AS assigned,
+                    bool_or(a.acme_issuer) AS has_issuer
+             FROM site_delivery_nodes l JOIN agents a ON a.id=l.agent_id
+             WHERE l.site_id = ANY($2) GROUP BY l.site_id",
+            [agent.id.into(), ids.into()],
+        )).await? {
+            delivery.insert(row.try_get::<Uuid>("", "site_id")?,
+                (row.try_get::<bool>("", "assigned")?, row.try_get::<bool>("", "has_issuer")?));
+        }
+    }
     tx.commit().await?;
-    Ok(Json(rows.into_iter().map(|s| serde_json::json!({"id":s.id,"name":s.name,"domain":s.domain,"status":s.status,
-        "target_tags":s.target_tags,"tls":tls.remove(&s.id),
-        "ingress_port":s.ingress_port,"ingress_protocol":s.ingress_protocol,"additional_ingresses":s.additional_ingresses})).collect()))
+    Ok(Json(rows.into_iter().map(|s| {
+        let (assigned, has_issuer) = delivery.remove(&s.id).unwrap_or_default();
+        serde_json::json!({
+            "id":s.id, "name":s.name, "domain":s.domain, "status":s.status,
+            "assigned":assigned, "has_issuer":has_issuer,
+            "target_tags":s.target_tags, "tls":tls.remove(&s.id),
+            "ingress_port":s.ingress_port, "ingress_protocol":s.ingress_protocol,
+            "additional_ingresses":s.additional_ingresses
+        })
+    }).collect()))
 }
 
 async fn node_entries(State(state): State<AppState>, current: AuthUser, Path(agent_id): Path<String>,
@@ -1272,7 +1306,7 @@ async fn update_sites(
     // A heartbeat can update this agent after PostgreSQL establishes our snapshot.
     // Retry the entire assignment, including authorization, on a fresh snapshot.
     for attempt in 1..=3 {
-        match assign_sites_once(&state, &current, id, scope, &site_ids).await {
+        match assign_sites_once(&state, &current, id, scope, &site_ids, payload.expected.as_ref()).await {
             Err(err) if attempt < 3 && err.code() == SCOPE_WRITE_CONFLICT => continue,
             result => { result?; break; }
         }
@@ -1315,12 +1349,39 @@ async fn assign_sites_once(
     id: Uuid,
     scope: &str,
     site_ids: &std::collections::BTreeSet<Uuid>,
+    expected: Option<&AssignmentSnapshot>,
 ) -> Result<(), ApiError> {
     let txn = state
         .db
         .begin_with_config(Some(sea_orm::IsolationLevel::RepeatableRead), None)
         .await?;
     let row = load_agent_from_db(&txn, id, current).await?;
+    if let Some(original) = expected {
+        // Mirror enrich(), including the original single-site binding on all-scope nodes.
+        let assigned = if row.site_scope == "selected" {
+            use sea_orm::QuerySelect;
+            agent_sites::Entity::find()
+                .filter(agent_sites::Column::AgentId.eq(id))
+                .select_only()
+                .column(agent_sites::Column::SiteId)
+                .into_tuple::<Uuid>()
+                .all(&txn)
+                .await?
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+        } else {
+            row.site_id.into_iter().collect()
+        };
+        if original.site_scope != row.site_scope
+            || original.site_id != row.site_id
+            || original.site_ids != assigned
+            || original.tags != row.tags.iter().cloned().collect::<std::collections::BTreeSet<_>>()
+        {
+            return Err(ApiError::Conflict(
+                "The node assignment changed. Reload it before saving.".into(),
+            ).with_code("agent.scope_changed"));
+        }
+    }
     let mut active: agent::ActiveModel = row.into();
     active.site_scope = Set(scope.to_string());
     active.site_id = Set(None);
@@ -1351,7 +1412,6 @@ async fn assign_sites_once(
                     site.domain
                 )));
             }
-            crate::grpc::check_agent_site(&txn, &state.agents, id, &site).await?;
             agent_sites::ActiveModel {
                 agent_id: Set(id),
                 site_id: Set(*site_id),
@@ -1361,13 +1421,13 @@ async fn assign_sites_once(
             .await.map_err(scope_write_error)?;
         }
     }
-    if scope == "all" {
-        for site in crate::grpc::agent_site_query(&updated)
-            .filter(site::Column::IngressPort.is_not_null())
-            .filter(site::Column::Status.eq(crate::models::site_status::ACTIVE))
-            .all(&txn).await? {
-            crate::grpc::check_agent_site(&txn, &state.agents, id, &site).await?;
-        }
+    // Target tags supersede manual links in both scopes. Validate the effective
+    // routes after writing the links, while failures can still roll them back.
+    for site in crate::grpc::agent_site_query(&updated)
+        .filter(site::Column::IngressPort.is_not_null())
+        .filter(site::Column::Status.eq(crate::models::site_status::ACTIVE))
+        .all(&txn).await? {
+        crate::grpc::check_agent_site(&txn, &state.agents, id, &site).await?;
     }
     txn.commit().await.map_err(scope_write_error)
 }
@@ -1946,6 +2006,20 @@ mod tests {
         let creation_token = scope_token(&db,owner).await.unwrap();
         let state = AppState::new(db.clone(), Default::default(), crate::grpc::AgentRegistry::new());
         let admin = AuthUser::new(owner, "local@example.test", "admin");
+        // An offline node cannot host this active custom listener. A latent
+        // assignment on a tag mismatch may be retained, but lifting a legacy
+        // binding would activate it and must fail without losing the binding.
+        db.execute_unprepared(&format!("UPDATE sites SET status='active' WHERE id='{tagged}'")).await.unwrap();
+        let links = std::collections::BTreeSet::from([tagged]);
+        assign_sites_once(&state, &admin, automatic, "selected", &links, None).await.unwrap();
+        let empty = std::collections::BTreeSet::new();
+        let rejected = assign_sites_once(&state, &admin, bound, "selected", &empty, None).await;
+        assert_eq!(rejected.unwrap_err().code(), "site.ingress_unavailable");
+        let unchanged = agent::Entity::find_by_id(bound).one(&db).await.unwrap().unwrap();
+        assert_eq!(unchanged.site_id, Some(legacy));
+        assert_eq!(unchanged.site_scope, "all");
+        db.execute_unprepared(&format!("UPDATE sites SET status='paused' WHERE id='{tagged}'")).await.unwrap();
+        assign_sites_once(&state, &admin, automatic, "all", &empty, None).await.unwrap();
         let patch = serde_json::from_value(serde_json::json!({"tags":["east"]})).unwrap();
         let updated = update(State(state), admin, Path(chosen.to_string()), Json(patch)).await.unwrap();
         assert_eq!(updated.tags, ["east"]);

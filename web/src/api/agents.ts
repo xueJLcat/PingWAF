@@ -30,7 +30,9 @@ export const agentsApi = {
   siteEntries: (id: string, page: number) =>
     apiClient.get<Page<Pick<Site, 'id' | 'domain' | 'status'> & { handler_kind?: string; entries: SiteDeployment['nodes'][number]['entries'] }>>(
       `/agents/${id}/site-entries`, { query: { page, page_size: 10 } }),
-  scopeOptions: (id: string) => apiClient.get<Pick<Site, 'id' | 'name' | 'domain' | 'status' | 'ingress_port' | 'ingress_protocol' | 'additional_ingresses' | 'target_tags' | 'tls'>[]>(`/agents/${id}/sites`),
+  scopeOptions: (id: string) => apiClient.get<Array<Pick<Site,
+    'id' | 'name' | 'domain' | 'status' | 'ingress_port' | 'ingress_protocol' | 'additional_ingresses' | 'target_tags' | 'tls'
+  > & { assigned: boolean; has_issuer: boolean }>>(`/agents/${id}/sites`),
   list: (query: AgentListQuery = {}) =>
     apiClient.get<Page<Agent>>('/agents', { query: { page_size: 200, ...query } }),
 
@@ -92,6 +94,11 @@ export const agentsApi = {
   flushLogs: () => apiClient.post<FlushLogsResult>('/agents/flush-logs'),
 }
 
+// Send only the assignment fields the operator saw, never the rest of the agent record.
+export function assignmentSnapshot({ site_scope, site_id, site_ids, tags }: Agent) {
+  return { site_scope, site_id, site_ids, tags }
+}
+
 /** Status ordering used for the summary counters. */
 export const AGENT_STATUSES = ['online', 'degraded', 'offline'] as const
 
@@ -107,6 +114,7 @@ export const agentKeys = {
   deliveryCandidates: (siteId: string) => [...agentKeys.all, 'delivery-candidates', siteId] as const,
   list: (query?: AgentListQuery) => [...agentKeys.all, 'list', query ?? {}] as const,
   detail: (id: string) => [...agentKeys.all, 'detail', id] as const,
+  scope: (id: string) => [...agentKeys.all, 'scope', id] as const,
   samples: (id: string, query?: AgentSamplesQuery) =>
     [...agentKeys.all, 'samples', id, query ?? {}] as const,
 }

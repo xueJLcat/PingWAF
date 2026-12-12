@@ -70,6 +70,22 @@ key exchange is required, including for sites with a saved TLS 1.2 ceiling.
 
 ## [Unreleased]
 
+### Fork changes
+
+- The node inventory adapts to narrow screens. Site assignment shows all
+  listeners, filters by name, domain or port, and previews tag-based delivery.
+  A stale panel can no longer silently overwrite another operator's changes.
+- The enrollment form uses the configured gRPC port by default. Invalid
+  endpoints are rejected before creating a key. Certificate diagnostics use
+  all pages and the same assignment rules as the issuer service.
+- Site edits preserve unchanged listener and node settings. Static workspace
+  drafts survive failed reads, and pending writes keep their original revision.
+  Nested dialogs restore focus and close one layer at a time.
+- Managed WAF auto-bans are reconciled against the first successful policy
+  after a restart. Backup restoration applies the same upload limits as edits.
+- Native updates accept full fork versions and short release tags. Opt-in
+  agent updates track fork iterations and preserve the installed restart path.
+
 ## [PingWAF 0.33.36] — 2026-12-11
 
 ### Security

@@ -159,6 +159,13 @@ export function Table<T>({
                     key={col.key}
                     style={col.width ? { width: col.width } : undefined}
                     scope="col"
+                    aria-sort={col.sortable ? active ? sort?.dir === 'asc' ? 'ascending' : 'descending' : 'none' : undefined}
+                    tabIndex={col.sortable ? 0 : undefined}
+                    onKeyDown={col.sortable ? event => {
+                      if (event.target !== event.currentTarget || !['Enter', ' '].includes(event.key)) return
+                      event.preventDefault()
+                      toggleSort(col)
+                    } : undefined}
                     className={cn(
                       cellPad,
                       // Headers never wrap: a Chinese header has a line break
@@ -258,6 +265,7 @@ export function Table<T>({
                   {columns.map((col) => (
                     <td
                       key={col.key}
+                      data-column={col.key}
                       className={cn(
                         cellPad,
                         'text-fg align-middle',

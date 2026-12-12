@@ -474,7 +474,7 @@ posture: the plaintext-gRPC flag moved to the admin-only
 
 Site list and detail responses include nullable `ingress_port` and `ingress_protocol`. Both are null for the default ingress. Sites sharing a primary hostname are identified by UUID. Search by `:8443` or `example.com:8443` to filter explicit listeners.
 
-The create, edit and clone handlers accept the fields as a pair. Omit both to use the default on creation or preserve the source/current ingress on clone/edit. Supply two nulls to select the default explicitly. A custom port is an integer from 1 to 65535 excluding 80 and 443, and its protocol is `http` or `https`. Only administrators can configure it. Migration 107 enables custom writes on upgraded databases.
+The create, edit and clone handlers accept the fields as a pair. Omit both to use the default on creation or preserve the source/current ingress on clone/edit. Supply two nulls to select the default explicitly. Ports range from 1 to 65535. Port 80 requires HTTP and 443 requires HTTPS. Proxy sites use the default pair or include a custom port. Terminal handlers can also use a single standard port. On edits, omit `additional_ingresses` and `ingress_agent_ids` to preserve those lists, or supply `[]` to clear a list. Only administrators can configure custom listeners.
 
 An active create requires a serving node. All-sites nodes automatically serve custom listeners owned by their API key (within any legacy single-site binding). In ingress options they have `automatic: true`. Only selected-scope nodes are listed in `ingress_agent_ids`. Each must have a current authenticated managed session and a recent bound listener matching the requested port and protocol. A paused site can be staged without assignments. Activation checks the assigned agents again. Cloning to or from a custom listener leaves private TLS material and certificate grants behind; provision the clone before activation.
 
@@ -2300,14 +2300,20 @@ revoked agent is rejected even with a well-formed signature.
 **Response (200):**
 ```json
 {
-  "version": "0.32.22",
+  "version": "0.33.33",
+  "release_tag": "pwlocal.142.up333",
   "sha256": "9f2c…",
   "size": 48219136,
   "url": "/api/v1/agent-upgrade/artifact"
 }
 ```
 
-`version` is the control plane's own build. `sha256` and `size` describe exactly
+`version` is the upstream package version. The optional `release_tag` identifies
+a native fork release. Agents compare iteration numbers when both sides supply
+valid tags, including when the control plane has rolled back. If either tag
+is absent or invalid, agents compare `version` as before.
+
+`sha256` and `size` describe exactly
 the bytes `GET /agent-upgrade/artifact` will serve and are measured once from
 the running executable, so an agent can pin what it receives.
 
@@ -2347,7 +2353,9 @@ node to appear in `GET /agents`.
 host the operator reached the dashboard on plus the configured gRPC port. A
 value must be a bare `http(s)://host[:port]` (the port defaults to `9090`); a
 path, query, credentials, whitespace or shell metacharacter is rejected with
-`400`, because the address is embedded in a copy-pasted shell command.
+`400` before a key is created. The console omits a blank address so the
+server can use the configured gRPC port. Nodes behind a proxy may need an
+explicit reachable endpoint.
 
 **Response (201):**
 ```json
@@ -2471,6 +2479,9 @@ Returns a page of sites assigned to this node with their configured protocol, po
 ### GET /agents/{agent_id}/sites
 
 Returns the complete site catalogue for the owner of the node’s API key, including status and primary and additional listeners, for the assignment preview. Requires access to the node.
+Each row includes `assigned` (this node is targeted, even while offline) and
+`has_issuer` (at least one assigned node has the ACME issuer role). A certificate's
+explicit issuer takes precedence over that role.
 
 ### PUT /agents/{agent_id}/sites
 
@@ -2485,11 +2496,20 @@ Set the agent's site scope and replace its assignments. Requires write access.
 ```
 
 - `scope` is `all` or `selected`; anything else answers `400`.
+- The console sends an optional `expected` object containing the original
+  `site_scope`, `site_id`, `site_ids` and `tags` from the agent list. A changed
+  scope, binding, assignment set or tag set returns HTTP 409 with code
+  `agent.scope_changed` before any write. Reload and review the assignment.
+  Older clients may omit this precondition.
 - `all` clears the assignment rows and the legacy single binding, restoring
-  "every site owned by the API key".
+  delivery of all untagged sites owned by the API key.
 - `selected` replaces the assignment set; duplicate ids are ignored, an empty
   list is allowed, and every site must belong to the agent API key's owner
   (otherwise `400`). Non-admin callers also need read access to each site.
+- In either scope, a site's target tags override its manual assignment. At
+  least one tag must match. An empty selection can still receive tagged sites.
+  The server checks the active custom listeners in the resulting delivery set
+  before committing the change. A failed check rolls back the assignment.
 - The response is the updated agent object (same shape as the list item). The
   control plane pushes the new configuration to a connected agent immediately;
   an offline agent receives it on reconnect.

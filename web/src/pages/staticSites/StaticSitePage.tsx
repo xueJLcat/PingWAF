@@ -7,6 +7,7 @@ import { apiClient } from '@/api/client'
 import { siteKeys, sitesApi } from '@/api/sites'
 import type { CreateSiteRequest, Site } from '@/api/types'
 import { useCanWrite } from '@/hooks'
+import { useUnsavedGuard } from '@/hooks/useUnsavedGuard'
 import { SiteDeploymentPanel } from '@/components/SiteDeploymentPanel'
 import { PageHeader } from '@/components/PageHeader'
 import { Select } from '@/components/ui/Select'
@@ -20,18 +21,25 @@ import { SourceFields, ImportJob, type Source } from './DirectoryImport'
 import { download } from './fileText'
 
 type Intent =
-  | { kind: 'edit' | 'directory'; token: string }
+  | { kind: 'edit'; token: string; initial: ReturnType<typeof initialForm> }
+  | { kind: 'directory'; token: string }
   | { kind: 'delete'; preview: Awaited<ReturnType<typeof staticApi.deletion>> }
 export function StaticSitePage() {
   const { siteId = '' } = useParams()
   const { t } = useTranslation()
   const site = useQuery({ queryKey: siteKeys.detail(siteId), queryFn: () => sitesApi.get(siteId) })
-  if (site.error) return <ErrorState error={site.error} />
-  if (!site.data) return <p>{t('common.loading')}</p>
+  if (!site.data) {
+    return site.error ? <ErrorState error={site.error} onRetry={() => void site.refetch()} /> : <p>{t('common.loading')}</p>
+  }
   const kind = site.data.site.site_handler?.kind
   if (kind !== 'zip' && kind !== 'static')
     return <Link to={'/sites/' + siteId + '/basic'}>{t('nav.sites')}</Link>
-  return <Content key={siteId} site={site.data.site} />
+  return (
+    <>
+      {site.error && <ErrorState variant="inline" error={site.error} onRetry={() => void site.refetch()} />}
+      <Content key={siteId} site={site.data.site} />
+    </>
+  )
 }
 function Content({ site }: { site: Site }) {
   const canWrite = useCanWrite()
@@ -44,6 +52,7 @@ function Content({ site }: { site: Site }) {
   const [choice, choose] = useState('')
   const [intent, prompt] = useState<Intent>()
   const [form, setForm] = useState(() => initialForm(site as Partial<CreateSiteRequest>))
+  const guard = useUnsavedGuard(intent?.kind === 'edit' && form !== intent.initial)
   const [source, setSource] = useState<Source>({ node: '', directory: currentDir ?? '', digest: current })
   const [params, setParams] = useSearchParams()
   const jobId = params.get('import')
@@ -65,6 +74,7 @@ function Content({ site }: { site: Site }) {
   })
   const options = useIngress(site.id, canWrite)
   const op = useMutation({ mutationFn: (fn: () => Promise<void>) => fn() })
+  const busy = op.isPending || intent?.kind === 'edit'
   function opened(w: Workspace) {
     void client.invalidateQueries({ queryKey: ['static-drafts-list'] })
     navigate('/static-sites/workspaces/' + w.id)
@@ -80,8 +90,9 @@ function Content({ site }: { site: Site }) {
     op.mutate(async () => {
       const { token } = await staticApi.token(site.id)
       const latest = (await sitesApi.get(site.id)).site
-      setForm(initialForm(latest as Partial<CreateSiteRequest>))
-      prompt({ kind: 'edit', token })
+      const initial = initialForm(latest as Partial<CreateSiteRequest>)
+      setForm(initial)
+      prompt({ kind: 'edit', token, initial })
     })
   }
   async function downloadRelease() {
@@ -90,6 +101,7 @@ function Content({ site }: { site: Site }) {
   }
   return (
     <div className="space-y-5">
+      {guard}
       <PageHeader title={site.name} description={site.domain} />
       <div className="flex flex-wrap gap-4">
         <Link to="/static-sites" className="text-link underline">
@@ -107,7 +119,7 @@ function Content({ site }: { site: Site }) {
       {canWrite && (
         <>
           <div className="flex flex-wrap gap-2">
-            <Button disabled={op.isPending || !!intent} onClick={startEdit}>
+            <Button disabled={op.isPending || !!intent || !!jobId} onClick={startEdit}>
               {t('staticSites.editSite')}
             </Button>
             <Button
@@ -123,7 +135,7 @@ function Content({ site }: { site: Site }) {
             </Button>
           </div>
           {intent?.kind === 'edit' && (
-            <section className="max-w-3xl space-y-3 rounded border border-line p-3">
+            <fieldset disabled={op.isPending} className="min-w-0 max-w-3xl space-y-3 rounded border border-line p-3">
               <SiteFields siteId={site.id} form={form} change={setForm} archive={!currentDir} />
               <Select
                 label={t('common.status')}
@@ -138,6 +150,7 @@ function Content({ site }: { site: Site }) {
                   </option>
                 ))}
               </Select>
+              {op.error && <ErrorState error={op.error} variant="inline" />}
               <Button
                 variant="primary"
                 loading={op.isPending}
@@ -155,8 +168,8 @@ function Content({ site }: { site: Site }) {
               >
                 {t('common.save')}
               </Button>{' '}
-              <Button onClick={() => prompt(undefined)}>{t('common.cancel')}</Button>
-            </section>
+              <Button onClick={() => { op.reset(); prompt(undefined) }}>{t('common.cancel')}</Button>
+            </fieldset>
           )}
           {intent?.kind === 'delete' && (
             <Dialog
@@ -164,8 +177,9 @@ function Content({ site }: { site: Site }) {
               title={t('staticSites.deleteSite')}
               description={site.domain}
               dismissible={!op.isPending}
-              onClose={() => prompt(undefined)}
+              onClose={() => { op.reset(); prompt(undefined) }}
             >
+              {op.error && <ErrorState error={op.error} variant="inline" />}
               <p>
                 {t('staticSites.deletionCounts', {
                   versions: intent.preview.versions,
@@ -179,6 +193,7 @@ function Content({ site }: { site: Site }) {
               ))}
               {!currentDir && (
                 <Button
+                  disabled={op.isPending}
                   onClick={() =>
                     op.mutate(async () => {
                       const blob = await apiClient.get<Blob>(releasePath(site.id, current) + '/archive', {
@@ -204,7 +219,7 @@ function Content({ site }: { site: Site }) {
               >
                 {t('common.confirm')}
               </Button>{' '}
-              <Button disabled={op.isPending} onClick={() => prompt(undefined)}>
+              <Button disabled={op.isPending} onClick={() => { op.reset(); prompt(undefined) }}>
                 {t('common.cancel')}
               </Button>
             </Dialog>
@@ -212,6 +227,7 @@ function Content({ site }: { site: Site }) {
           {versions.data && (
             <Select
               label={t('pages.sites.publishedVersions')}
+              disabled={busy}
               value={selection}
               onChange={(e) => {
                 choose(e.target.value)
@@ -241,7 +257,7 @@ function Content({ site }: { site: Site }) {
                     change={setSource}
                   />
                   <Button
-                    disabled={!source.node || op.isPending}
+                    disabled={!source.node || busy}
                     onClick={() =>
                       op.mutate(async () => {
                         const j = await staticApi.startImport({
@@ -260,7 +276,7 @@ function Content({ site }: { site: Site }) {
               )}
               {selection !== keyOf(currentDir, current) && (
                 <Button
-                  disabled={op.isPending}
+                  disabled={busy}
                   onClick={() =>
                     op.mutate(async () => {
                       if (intent?.kind !== 'directory') {
@@ -286,7 +302,7 @@ function Content({ site }: { site: Site }) {
               <div className="flex flex-wrap gap-2">
                 <Button
                   variant="primary"
-                  loading={op.isPending}
+                  disabled={busy}
                   onClick={() =>
                     op.mutate(async () =>
                       opened(await staticApi.create({ site_id: site.id, source_digest: digest })),
@@ -299,14 +315,14 @@ function Content({ site }: { site: Site }) {
                       : 'staticSites.restoreDraft',
                   )}
                 </Button>
-                <Button onClick={() => op.mutate(downloadRelease)}>{t('staticSites.downloadZip')}</Button>
+                <Button disabled={busy} onClick={() => op.mutate(downloadRelease)}>{t('staticSites.downloadZip')}</Button>
               </div>
               {manifest.data && <FilesPanel key={base} base={base} contents={manifest.data} />}
             </>
           )}
         </>
       )}
-      {[op.error, versions.error, manifest.error].filter(Boolean).map((e, i) => (
+      {[(!intent || intent.kind === 'directory') && op.error, versions.error, manifest.error].filter(Boolean).map((e, i) => (
         <ErrorState key={i} error={e} variant="inline" />
       ))}
     </div>

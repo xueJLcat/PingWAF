@@ -1414,6 +1414,7 @@ export interface Agent {
 export interface UpdateAgentSitesRequest {
   scope: 'all' | 'selected'
   site_ids?: string[]
+  expected?: Pick<Agent, 'site_scope' | 'site_id' | 'site_ids' | 'tags'>
 }
 
 /** One edge session held by a tunnel connector. */
@@ -1569,8 +1570,7 @@ export interface AgentEnrollRequest {
   name?: string
   /**
    * Control-plane address the agent dials. Omitted, the server derives it from
-   * the dashboard host; the dialog pre-fills it so the operator can correct a
-   * reverse-proxied or non-default gRPC endpoint.
+   * the dashboard host; and the configured gRPC port.
    */
   server_url?: string
 }

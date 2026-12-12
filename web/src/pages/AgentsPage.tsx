@@ -38,7 +38,7 @@ import { StaticRootsDialog } from '@/components/agents/StaticRootsDialog'
 import { ListenerPolicyDialog } from '@/components/agents/ListenerPolicyDialog'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useAuthStore } from '@/stores/authStore'
-import { TlsBadge } from '@/components/ssl/TlsBadge'
+import { AgentSitesDialog } from '@/components/agents/AgentSitesDialog'
 import { TunnelsTab } from '@/pages/tunnels/TunnelsTab'
 import { SkeletonRows } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
@@ -112,8 +112,6 @@ export function AgentsPage() {
   const [ingressValue, setIngressValue] = useState('')
   const [renameValue, setRenameValue] = useState('')
   const [sitesAgent, setSitesAgent] = useState<Agent | null>(null)
-  const [siteScope, setSiteScope] = useState<'all' | 'selected'>('all')
-  const [selectedSiteIds, setSelectedSiteIds] = useState<string[]>([])
   const [pendingCommand, setPendingCommand] = useState<{ agent: Agent; command: AgentCommand } | null>(null)
   // The edge-agent page hosts both halves of the edge inventory: the agents
   // themselves and the tunnel connectors that dial into them.
@@ -153,6 +151,7 @@ export function AgentsPage() {
   /** Tag options come from the unfiltered page so filtering never hides one. */
   const tagOptions = useMemo(() => {
     const values = new Set<string>()
+    if (tagFilter) values.add(tagFilter)
     for (const agent of agentsQuery.data?.items ?? []) {
       for (const tag of agent.tags) values.add(tag)
     }
@@ -160,7 +159,7 @@ export function AgentsPage() {
       { value: '', label: t('pages.agents.anyTag') },
       ...[...values].sort().map((tag) => ({ value: tag, label: tag })),
     ]
-  }, [agentsQuery.data, t])
+  }, [agentsQuery.data, tagFilter, t])
   const failureAgent = agentsQuery.data?.items.find(a => a.id === failureNode)
   const detail = agentsQuery.data?.items.find(a => a.id === selectedAgent?.id) ?? selectedAgent
   const total = agentsQuery.data?.total ?? 0
@@ -185,11 +184,13 @@ export function AgentsPage() {
   }
 
   const enroll = useMutation({
+    gcTime: 0,
     mutationFn: (data: AgentEnrollRequest) => agentsApi.enroll(data),
     onSuccess: (data) => setEnrollResult(data),
   })
 
   const submitEnroll = () => {
+    if (enroll.isPending || enrollResult) return
     enroll.mutate({
       name: enrollName.trim() || undefined,
       // Omitted, the server derives the endpoint from the dashboard host; a
@@ -198,18 +199,10 @@ export function AgentsPage() {
     })
   }
 
-  /** Best guess for the gRPC endpoint, editable before the command is built. */
-  const defaultServerUrl = () => {
-    const raw = typeof window === 'undefined' ? '' : window.location.hostname
-    // An IPv6 literal has to stay bracketed in the URL the server validates.
-    const host = raw.includes(':') && !raw.startsWith('[') ? `[${raw}]` : raw
-    return `https://${host || 'localhost'}:9090`
-  }
-
   const openEnroll = () => {
     enroll.reset()
     setEnrollName('')
-    setEnrollServerUrl(defaultServerUrl())
+    setEnrollServerUrl('')
     setEnrollResult(null)
     setEnrollOpen(true)
   }
@@ -248,57 +241,6 @@ export function AgentsPage() {
   const openRename = (agent: Agent) => {
     setRenameAgent(agent)
     setRenameValue(agent.display_name ?? '')
-  }
-
-  const scopeOptions = useQuery({
-    queryKey: ['agent-scope-options', sitesAgent?.id],
-    queryFn: () => agentsApi.scopeOptions(sitesAgent!.id),
-    enabled: Boolean(sitesAgent),
-    staleTime: 0,
-  })
-  const scopePreview = (scopeOptions.data ?? []).flatMap(site => {
-    const ports = site.ingress_port ? [site.ingress_protocol + ':' + site.ingress_port, ...(site.additional_ingresses ?? [])] : ['http:80', 'https:443']
-    if (site.target_tags.length) {
-      const matched = sitesAgent?.tags.some(tag => site.target_tags.includes(tag))
-      if (!matched) return []
-      return [{ site, ports, action: !sitesAgent?.site_id || sitesAgent.site_id === site.id ? 'retain' : 'add' }]
-    }
-    const before = sitesAgent?.site_scope === 'selected' ? sitesAgent.site_ids.includes(site.id)
-      : !sitesAgent?.site_id || sitesAgent.site_id === site.id
-    const after = siteScope === 'all' || selectedSiteIds.includes(site.id)
-    if (!before && !after) return []
-    return [{ site, ports, action: after ? before ? 'retain' : 'add' : 'remove' }]
-  })
-
-  const openSites = (agent: Agent) => {
-    setSitesAgent(agent)
-    setSiteScope(agent.site_scope === 'selected' ? 'selected' : 'all')
-    setSelectedSiteIds(agent.site_ids ?? [])
-  }
-
-  const saveSites = useMutation({
-    mutationFn: () => {
-      if (!sitesAgent) throw new Error('no agent selected')
-      return agentsApi.updateSites(sitesAgent.id, {
-        scope: siteScope,
-        site_ids: siteScope === 'selected' ? selectedSiteIds : [],
-      })
-    },
-    onSuccess: (agent) => {
-      toast.success(t('pages.agents.sitesSaved'), displayName(agent))
-      setSitesAgent(null)
-      setDetail((prev) => (prev?.id === agent.id ? agent : prev))
-      invalidate()
-    },
-    onError: (error) => {
-      toast.error(t('pages.agents.sitesFailed'), errorMessage(error))
-    },
-  })
-
-  const toggleSite = (siteId: string) => {
-    setSelectedSiteIds((prev) =>
-      prev.includes(siteId) ? prev.filter((id) => id !== siteId) : [...prev, siteId],
-    )
   }
 
   const rename = useMutation({
@@ -384,45 +326,35 @@ export function AgentsPage() {
     setTagInput('')
   }
 
-  // Certificates that depend on the open agent: those designated to it, plus
-  // pending orders for the sites it serves. One list read serves both the
-  // dependency summary and the "no issuer" banner.
+  // A filtered node table cannot tell us whether another node can issue.
+  // Resolve pending orders against the effective listeners for this node.
   const certsQuery = useQuery({
-    queryKey: sslKeys.global({ page_size: 200 }),
-    queryFn: () => sslApi.listAll({ page_size: 200 }),
+    queryKey: sslKeys.global(),
+    queryFn: () => sslApi.inventory(),
     enabled: detail !== null,
   })
-
+  const needsScope = !!detail && !!certsQuery.data?.items.some(
+    cert => cert.status === 'pending' && cert.site_id && !cert.acme_issuer_agent_id,
+  )
+  const scopeQuery = useQuery({
+    queryKey: agentKeys.scope(detail?.id ?? ''),
+    queryFn: () => agentsApi.scopeOptions(detail!.id),
+    enabled: needsScope,
+  })
+  const delivery = useMemo(() => new Map(scopeQuery.data?.map(site => [site.id, site])), [scopeQuery.data])
+  const certError = certsQuery.error ?? (needsScope ? scopeQuery.error : null)
+  const certLoading = certsQuery.isPending || (needsScope && scopeQuery.isPending)
   const agentCerts = useMemo(() => {
     if (!detail) return []
-    const items = certsQuery.data?.items ?? []
-    return items.filter(
-      (cert) =>
-        cert.acme_issuer_agent_id === detail.id ||
-        (cert.status === 'pending' &&
-          Boolean(cert.site_id) &&
-          (detail.site_scope === 'all' ||
-            detail.site_ids.includes(cert.site_id as string))),
+    return (certsQuery.data?.items ?? []).filter(cert =>
+      cert.acme_issuer_agent_id ? cert.acme_issuer_agent_id === detail.id
+        : cert.status === 'pending' && cert.site_id && delivery.get(cert.site_id)?.assigned,
     )
-  }, [certsQuery.data, detail])
-
-  /**
-   * A pending order this node serves that no serving agent can issue. When one
-   * exists, the order can never run and the site stays on its self-signed
-   * leaf — the banner offers the one-click fix right here.
-   */
-  const unissuablePending = useMemo(() => {
-    const items = agentsQuery.data?.items ?? []
-    return agentCerts.find((cert) => {
-      if (cert.status !== 'pending' || !cert.site_id) return false
-      const serving = items.filter(
-        (agent) =>
-          agent.site_scope === 'all' ||
-          agent.site_ids.includes(cert.site_id as string),
-      )
-      return !serving.some((agent) => agent.acme_issuer)
-    })
-  }, [agentCerts, agentsQuery.data])
+  }, [certsQuery.data, detail, delivery])
+  const unissuablePending = !certError && agentCerts.find(cert =>
+    cert.status === 'pending' && !cert.acme_issuer_agent_id && cert.site_id &&
+    delivery.get(cert.site_id)?.has_issuer === false,
+  )
 
   const remove = useMutation({
     mutationFn: (id: string) => agentsApi.remove(id),
@@ -536,7 +468,7 @@ export function AgentsPage() {
           >
             <Desktop weight="duotone" className="h-4 w-4" />
           </span>
-          <span className="whitespace-nowrap text-[13px] font-medium text-fg-strong">
+          <span className="min-w-0 text-[13px] font-medium text-fg-strong [overflow-wrap:anywhere] md:whitespace-nowrap">
             {displayName(a)}{a.display_name && a.display_name !== a.hostname && <span className="ml-2 text-xs text-fg-subtle">{a.hostname}</span>}
           </span>
         </div>
@@ -546,7 +478,7 @@ export function AgentsPage() {
       key: 'address',
       header: t('pages.agents.ipAddress'),
       accessor: (a) => a.ip_address,
-      cell: (a) => <span className="pw-mono whitespace-nowrap text-xs">{a.ip_address}
+      cell: (a) => <span className="pw-mono text-xs [overflow-wrap:anywhere] md:whitespace-nowrap">{a.ip_address}
         {a.peer_ip && a.peer_ip !== a.ip_address && <span className="ml-2 text-fg-subtle" title={t(peerAddressHint(a) === 'private' ? 'pages.agents.peerPrivateHint' : 'pages.agents.peerIpHint')}>
           {t('pages.agents.peerVia', { ip: a.peer_ip })}
         </span>}
@@ -556,9 +488,10 @@ export function AgentsPage() {
       key: 'site',
       header: t('pages.agents.site'),
       accessor: (a) => a.entry_summary?.sites ?? 0,
-      cell: (a) => <span className="inline-flex items-center gap-2 whitespace-nowrap tabular-nums">
+      cell: (a) => <span className="inline-flex flex-wrap items-center gap-x-2 tabular-nums md:flex-nowrap md:whitespace-nowrap">
+        <span className="text-xs text-fg-subtle agent-cell-label">{t('pages.agents.site')}</span>
         <strong>{a.entry_summary?.sites ?? '—'}</strong>
-        <span className="text-xs text-fg-subtle">{t(a.site_scope === 'all' ? 'pages.agents.allSites' : 'pages.agents.siteScopeSelected')}</span>
+        <span className="text-xs text-fg-subtle">{t(!a.site_id && a.site_scope === 'all' ? 'pages.agents.allSites' : 'pages.agents.siteScopeSelected')}</span>
       </span>,
     },
     {
@@ -568,7 +501,8 @@ export function AgentsPage() {
       cell: (a) => {
         const summary = a.entry_summary
         if (!summary) return '—'
-        return <div className="inline-flex items-center gap-2 whitespace-nowrap tabular-nums">
+        return <div className="inline-flex flex-wrap items-center gap-x-2 tabular-nums md:flex-nowrap md:whitespace-nowrap">
+          <span className="text-xs text-fg-subtle agent-cell-label">{t('pages.agents.entriesApplied')}</span>
           <span>{summary.applied}/{summary.total}</span>
           {summary.failures.length > 0 && <button type="button"
             className="rounded px-1.5 py-0.5 text-xs font-medium text-fg-danger underline underline-offset-2"
@@ -636,11 +570,11 @@ export function AgentsPage() {
       width: '1%',
       cell: (a) =>
         a.tags.length === 0 ? (
-          <span className="text-xs text-fg-subtle">—</span>
+          <span className="agent-no-tags text-xs text-fg-subtle">—</span>
         ) : (
           <div className="flex flex-wrap items-center gap-1">
             {a.tags.slice(0, 2).map((tag) => (
-              <Badge key={tag} tone="neutral" size="sm">
+              <Badge key={tag} tone="neutral" size="sm" className="max-w-full whitespace-normal break-all">
                 {tag}
               </Badge>
             ))}
@@ -666,6 +600,7 @@ export function AgentsPage() {
           )}
           title={a.last_heartbeat ? formatDateTime(a.last_heartbeat) : undefined}
         >
+          <span className="text-xs text-fg-subtle agent-cell-label">{t('pages.agents.lastHeartbeat')} · </span>
           {a.last_heartbeat ? formatRelative(a.last_heartbeat, now) : t('pages.agents.neverSeen')}
         </span>
       ),
@@ -676,7 +611,7 @@ export function AgentsPage() {
       accessor: (a) => a.last_config_sync_at ?? '',
       width: '1%',
       cell: (a) => (
-        <div className="inline-flex items-center gap-3 whitespace-nowrap">
+        <div className="inline-flex flex-wrap items-center gap-x-3 gap-y-1 text-xs md:flex-nowrap md:whitespace-nowrap">
           <p
             className="whitespace-nowrap text-[13px] text-fg"
             title={
@@ -715,7 +650,7 @@ export function AgentsPage() {
       align: 'right',
       width: '1%',
       cell: (a) => (
-        <div className="flex items-center justify-end gap-1" onClick={(e) => e.stopPropagation()}>
+        <div className="flex flex-wrap items-center justify-between gap-1 md:flex-nowrap md:justify-end" onClick={(e) => e.stopPropagation()}>
           {canWrite && syncButton(a, true)}
           {isAdmin && <>
             <Button size="icon" variant="ghost" aria-label={t('nav.staticDirectories')} title={t('nav.staticDirectories')}
@@ -728,7 +663,7 @@ export function AgentsPage() {
             variant="ghost"
             aria-label={t('pages.agents.manageSites')}
             disabled={!canWrite}
-            onClick={() => openSites(a)}
+            onClick={() => setSitesAgent(a)}
             icon={<Globe weight="duotone" className="h-4 w-4" />}
           />
           <Button
@@ -883,15 +818,15 @@ export function AgentsPage() {
         )}
 
         {statusQuery.data && !statusQuery.data.grpc_tls && (
-          <p className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/8 px-3 py-2 text-[13px] leading-relaxed text-fg">
+          <p className="mb-4 flex items-start gap-2 rounded-md border border-warning/40 bg-warning/8 px-3 py-2 text-[13px] leading-relaxed text-fg">
             <Warning weight="duotone" className="mt-0.5 h-4 w-4 shrink-0 text-fg-warning" />
             {t('pages.agents.grpcPlaintext')}
           </p>
         )}
 
         {/* Filters */}
-        <div className="mb-4 flex flex-wrap items-center gap-3">
-          <div className="w-full max-w-xs">
+        <div className="mb-4 grid grid-cols-2 items-center gap-2 md:flex md:flex-wrap md:gap-3">
+          <div className="col-span-2 w-full md:max-w-xs">
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -902,7 +837,7 @@ export function AgentsPage() {
           </div>
           <Select
             aria-label={t('common.status')}
-            className="h-9 w-40"
+            containerClassName="min-w-0" className="h-9 md:w-40"
             value={statusFilter}
             options={[
               { value: '', label: t('pages.agents.anyStatus') },
@@ -912,14 +847,14 @@ export function AgentsPage() {
           />
           <Select
             aria-label={t('pages.agents.site')}
-            className="h-9 w-48"
+            containerClassName="min-w-0" className="h-9 md:w-48"
             value={siteFilter}
             options={siteOptions}
             onChange={(e) => setSiteFilter(e.target.value)}
           />
           <Select
             aria-label={t('pages.agents.tags')}
-            className="h-9 w-40"
+            containerClassName="min-w-0" className="h-9 md:w-40"
             value={tagFilter}
             options={tagOptions}
             onChange={(e) => setTagFilter(e.target.value)}
@@ -962,13 +897,14 @@ export function AgentsPage() {
                       : t('pages.agents.emptyDescription')
                   }
                   action={
-                    search || statusFilter || siteFilter ? (
+                    search || statusFilter || siteFilter || tagFilter ? (
                       <Button
                         variant="secondary"
                         onClick={() => {
                           setSearch('')
                           setStatusFilter('')
                           setSiteFilter('')
+                          setTagFilter('')
                         }}
                       >
                         {t('common.reset')}
@@ -986,6 +922,7 @@ export function AgentsPage() {
                 />
               ) : (
                 <Table
+                  className="agent-inventory"
                   columns={columns}
                   data={agents}
                   pageSize={20}
@@ -1040,7 +977,7 @@ export function AgentsPage() {
                 <Button
                   size="sm"
                   variant="secondary"
-                  onClick={() => openSites(detail)}
+                  onClick={() => setSitesAgent(detail)}
                   icon={<Globe weight="duotone" className="h-3.5 w-3.5" />}
                 >
                   {t('pages.agents.manageSites')}
@@ -1273,23 +1210,9 @@ export function AgentsPage() {
                 <p className="text-[13px] font-medium text-fg">
                   {t('pages.agents.tlsSection')}
                 </p>
-                {canWrite && (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => openSites(detail)}
-                    icon={<Globe weight="duotone" className="h-3.5 w-3.5" />}
-                  >
-                    {t('pages.agents.manageSites')}
-                  </Button>
-                )}
               </div>
               <p className="mt-1 text-xs leading-relaxed text-fg-subtle">
-                {detail.site_scope === 'selected'
-                  ? t('pages.agents.tlsSitesSelected', {
-                      count: detail.site_ids.length,
-                    })
-                  : t('pages.agents.tlsSitesAll')}
+                {t(detail.site_scope === 'selected' ? 'pages.agents.siteScopeSelectedHint' : 'pages.agents.siteScopeAllHint')}
               </p>
 
               <div className="mt-3">
@@ -1306,7 +1229,14 @@ export function AgentsPage() {
                 <p className="text-xs font-medium text-fg-subtle">
                   {t('pages.agents.tlsDependencies')}
                 </p>
-                {agentCerts.length === 0 ? (
+                {certError ? (
+                  <ErrorState variant="inline" error={certError} onRetry={() => {
+                    void certsQuery.refetch()
+                    if (needsScope) void scopeQuery.refetch()
+                  }} />
+                ) : certLoading ? (
+                  <p role="status" className="text-xs text-fg-subtle">{t('common.loading')}</p>
+                ) : agentCerts.length === 0 ? (
                   <p className="mt-1 text-xs text-fg-subtle">
                     {t('pages.agents.tlsDependenciesEmpty')}
                   </p>
@@ -1340,7 +1270,7 @@ export function AgentsPage() {
                     ))}
                   </ul>
                 )}
-                {agentCerts.length > 3 && (
+                {!certError && !certLoading && agentCerts.length > 3 && (
                   <Link
                     to="/ssl"
                     className="mt-1 inline-block text-xs font-medium text-link underline underline-offset-2"
@@ -1486,182 +1416,17 @@ export function AgentsPage() {
         )}
       </Dialog>
 
-      {/* Site scope */}
-      <Dialog
-        open={sitesAgent !== null}
-        onClose={() => setSitesAgent(null)}
-        size="md"
-        title={
-          sitesAgent
-            ? t('pages.agents.sitesTitle', { name: displayName(sitesAgent) })
-            : undefined
-        }
-        description={t('pages.agents.sitesDescription')}
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setSitesAgent(null)}>
-              {t('common.cancel')}
-            </Button>
-            <Button
-              variant="primary"
-              loading={saveSites.isPending}
-              disabled={!scopeOptions.data || scopeOptions.isError || scopeOptions.isFetching}
-              onClick={() => saveSites.mutate()}
-            >
-              {t('common.save')}
-            </Button>
-          </>
-        }
-      >
-        <div className="flex flex-col gap-4">
-          <div
-            className="inline-flex rounded-lg border border-line bg-recessed p-0.5"
-            role="radiogroup"
-            aria-label={t('pages.agents.siteScope')}
-          >
-            {(
-              [
-                { value: 'all', label: t('pages.agents.siteScopeAll') },
-                { value: 'selected', label: t('pages.agents.siteScopeSelected') },
-              ] as const
-            ).map((option) => (
-              <button
-                key={option.value}
-                type="button"
-                role="radio"
-                aria-checked={siteScope === option.value}
-                onClick={() => setSiteScope(option.value)}
-                className={cn(
-                  'rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors',
-                  siteScope === option.value
-                    ? 'bg-elevated text-fg shadow-sm'
-                    : 'text-fg-subtle hover:text-fg',
-                )}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
-
-          <p className="text-xs leading-relaxed text-fg-subtle">
-            {siteScope === 'all'
-              ? t('pages.agents.siteScopeAllHint')
-              : t('pages.agents.siteScopeSelectedHint')}
-          </p>
-
-          <section aria-label={t('pages.siteDetail.deployment.preview')}>
-            <h3 className="font-medium">{t('pages.siteDetail.deployment.preview')}</h3>
-            {scopeOptions.isError ? <p role="alert">{t('pages.siteDetail.deployment.previewError')} <button onClick={() => void scopeOptions.refetch()}>{t('common.refresh')}</button></p>
-              : scopeOptions.isPending ? <p>{t('common.loading')}</p>
-              : <ul className="max-h-48 overflow-y-auto text-sm">{scopePreview.length === 0 && <li>{t('pages.agents.noSitesAvailable')}</li>}
-                {scopePreview.map(({site, ports, action}) => <li key={site.id} className="border-b border-line py-1 break-words">
-                  <strong>{t('pages.siteDetail.deployment.' + action)}</strong> · {site.domain} · {ports.join(', ')}
-                  {site.status !== 'active' && ' · ' + t('status.' + site.status)}
-                </li>)}</ul>}
-          </section>
-
-          {siteScope === 'selected' && (
-            <>
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-[13px] font-medium text-fg">
-                  {t('pages.agents.siteScopeSelected')}
-                </span>
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() =>
-                      setSelectedSiteIds(
-                        (scopeOptions.data ?? [])
-                          .filter((site) => site.target_tags.length === 0)
-                          .map((site) => site.id),
-                      )
-                    }
-                  >
-                    {t('pages.agents.selectAllSites')}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setSelectedSiteIds([])}
-                  >
-                    {t('pages.agents.clearSites')}
-                  </Button>
-                </div>
-              </div>
-              <div className="max-h-64 overflow-y-auto rounded-md border border-line">
-                {(scopeOptions.data ?? []).length === 0 ? (
-                  <p className="px-3 py-4 text-xs text-fg-subtle">
-                    {t('pages.agents.noSitesAvailable')}
-                  </p>
-                ) : (
-                  (scopeOptions.data ?? []).map((site) => {
-                    // A tag-targeted site ignores the per-agent assignment;
-                    // checking it here would only look like it does something.
-                    const byTags = site.target_tags.length > 0
-                    return (
-                      <label
-                        key={site.id}
-                        className={cn(
-                          'flex items-center gap-3 border-b border-line px-3 py-2 last:border-b-0',
-                          byTags ? 'cursor-default' : 'cursor-pointer hover:bg-recessed',
-                        )}
-                      >
-                        <input
-                          type="checkbox"
-                          className="h-4 w-4 accent-[var(--color-brand)]"
-                          checked={!byTags && selectedSiteIds.includes(site.id)}
-                          disabled={byTags}
-                          onChange={() => toggleSite(site.id)}
-                        />
-                        <span className="min-w-0 flex-1">
-                          <span className="pw-mono block truncate text-[13px] text-fg">
-                            {site.domain}
-                          </span>
-                          {site.name && site.name !== site.domain && (
-                            <span className="block truncate text-xs text-fg-subtle">
-                              {site.name}
-                            </span>
-                          )}
-                        </span>
-                        {byTags && (
-                          <Badge
-                            tone="brand"
-                            size="sm"
-                            dot
-                            title={site.target_tags.join(', ')}
-                          >
-                            {t('pages.agents.byTags')}
-                          </Badge>
-                        )}
-                        <TlsBadge tls={site.tls} />
-                      </label>
-                    )
-                  })
-                )}
-              </div>
-              {selectedSiteIds.length > 0 && (
-                <p className="text-xs text-fg-subtle">
-                  {t('pages.agents.sitesTlsSummary', {
-                    count: selectedSiteIds.length,
-                    selfSigned: (scopeOptions.data ?? []).filter(
-                      (site) =>
-                        selectedSiteIds.includes(site.id) &&
-                        site.tls?.serving_self_signed,
-                    ).length,
-                  })}
-                </p>
-              )}
-              {selectedSiteIds.length === 0 && (
-                <p className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/8 px-3 py-2 text-xs text-fg">
-                  <Warning weight="duotone" className="mt-0.5 h-4 w-4 shrink-0 text-fg-warning" />
-                  {t('pages.agents.siteScopeEmptyHint')}
-                </p>
-              )}
-            </>
-          )}
-        </div>
-      </Dialog>
+      {sitesAgent && <AgentSitesDialog key={sitesAgent.id} agent={sitesAgent}
+        close={() => {
+          setSitesAgent(null)
+          invalidate()
+        }}
+        saved={agent => {
+          toast.success(t('pages.agents.sitesSaved'), displayName(agent))
+          setSitesAgent(null)
+          setDetail(prev => prev?.id === agent.id ? agent : prev)
+          invalidate()
+        }} />}
 
       {/* ACME issuer role confirmation — enabling hands the node the ability
           to open orders (and DNS credentials with DNS-01). */}
@@ -1739,6 +1504,7 @@ export function AgentsPage() {
       {/* Enrol a new node */}
       <Dialog
         open={enrollOpen}
+        dismissible={!enroll.isPending && !enrollResult}
         onClose={closeEnroll}
         size="md"
         title={t('pages.agents.addNode')}
@@ -1750,7 +1516,7 @@ export function AgentsPage() {
             </Button>
           ) : (
             <>
-              <Button variant="ghost" onClick={closeEnroll}>
+              <Button variant="ghost" disabled={enroll.isPending} onClick={closeEnroll}>
                 {t('common.cancel')}
               </Button>
               <Button variant="primary" loading={enroll.isPending} onClick={submitEnroll}>
@@ -1861,7 +1627,7 @@ export function AgentsPage() {
                 label={t('pages.agents.controlPlaneAddress')}
                 value={enrollServerUrl}
                 disabled={enroll.isPending}
-                placeholder="https://waf.example.com:9090"
+                placeholder={t('pages.agents.autoEndpoint')}
                 hint={t('pages.agents.controlPlaneAddressHint')}
                 onChange={(e) => setEnrollServerUrl(e.target.value)}
               />
@@ -1908,13 +1674,14 @@ export function AgentsPage() {
       {/* Rename / display name */}
       <Dialog
         open={renameAgent !== null}
+        dismissible={!rename.isPending}
         onClose={() => setRenameAgent(null)}
         size="md"
         title={t('pages.agents.renameTitle')}
         description={renameAgent?.hostname}
         footer={
           <>
-            <Button variant="ghost" onClick={() => setRenameAgent(null)}>
+            <Button variant="ghost" disabled={rename.isPending} onClick={() => setRenameAgent(null)}>
               {t('common.cancel')}
             </Button>
             <Button
@@ -1974,7 +1741,7 @@ function CommandBlock({
           {t('pages.agents.copy')}
         </Button>
       </div>
-      <pre className="pw-mono break-all whitespace-pre-wrap rounded-md border border-line bg-recessed px-3 py-2 text-xs text-fg">{command}</pre>
+      <pre tabIndex={0} aria-label={caption} className="pw-mono max-h-60 overflow-y-auto break-all whitespace-pre-wrap rounded-md border border-line bg-recessed px-3 py-2 text-xs text-fg">{command}</pre>
     </div>
   )
 }
