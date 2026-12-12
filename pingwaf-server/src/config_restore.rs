@@ -1233,12 +1233,38 @@ pub async fn prepare_restore_with_agents<C: ConnectionTrait>(
     snapshot: &Value,
     options: RestoreOptions,
 ) -> Result<RestorePlan, RestoreError> {
-    let mut plan = prepare_restore_inner(db, scope, snapshot, options).await?;
+    let (schema, mut tables) = normalise_tables(snapshot, scope)?;
+    if schema >= 8 {
+        if let Some(rows) = tables.get_mut("instance_settings").and_then(Value::as_array_mut) {
+            normalize_proxy_body_limit(rows).map_err(RestoreError::Ingress)?;
+        }
+    }
+    let mut plan = prepare_restore_inner(db, scope, schema, tables, options).await?;
     check_pruned_zip_releases(db, &mut plan).await?;
     certificates::validate(db, &plan).await?;
     check_restore_ingress(db, &plan, agents).await?;
     ensure_plan_scopes_supported(db, &plan.tables).await?;
     Ok(plan)
+}
+
+// The stored value is JSON inside a text column. Normalize before comparing
+// rows and hashing the preview so the confirmed plan writes exactly that value.
+fn normalize_proxy_body_limit(rows: &mut [Value]) -> Result<(), ApiError> {
+    use crate::api::proxy_settings::{normalize_size, ProxySettings, SETTINGS_KEY};
+
+    let mut limits = rows.iter_mut().filter(|row| row["key"] == SETTINGS_KEY);
+    let Some(row) = limits.next() else { return Ok(()) };
+    if limits.next().is_some() {
+        return Err(ApiError::BadRequest(format!("duplicate {SETTINGS_KEY}")));
+    }
+    let mut setting: ProxySettings = row["value"]
+        .as_str()
+        .filter(|raw| raw.trim_start().starts_with('{'))
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .ok_or_else(|| ApiError::BadRequest(format!("invalid {SETTINGS_KEY} configuration")))?;
+    setting.client_max_body_size = normalize_size(&setting.client_max_body_size)?;
+    row["value"] = Value::String(serde_json::to_string(&setting).map_err(ApiError::internal)?);
+    Ok(())
 }
 
 /// Verify every release that deletion would cascade, including earlier
@@ -1286,10 +1312,10 @@ async fn check_pruned_zip_releases<C: ConnectionTrait>(
 async fn prepare_restore_inner<C: ConnectionTrait>(
     db: &C,
     scope: VersionScope,
-    snapshot: &Value,
+    schema: i64,
+    tables: BTreeMap<String, Value>,
     options: RestoreOptions,
 ) -> Result<RestorePlan, DbErr> {
-    let (schema, tables) = normalise_tables(snapshot, scope)?;
     if schema >= 6 && scope != VersionScope::Global
         && (!tables.contains_key("page_integrity_rules") || !tables.contains_key("page_integrity_versions"))
     {
@@ -1908,6 +1934,47 @@ pub fn preview(plan: &RestorePlan) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_proxy_body_limit_matches_the_settings_writer() {
+        use crate::api::proxy_settings::SETTINGS_KEY;
+
+        let header = json!({"key": "response.server_header", "value": "untouched"});
+        let mut rows = vec![header.clone()];
+        normalize_proxy_body_limit(&mut rows).unwrap();
+        assert_eq!(rows, vec![header.clone()]);
+        for (raw, expected) in [(" 8MB ", "8MB"), ("0MB", "0"), ("1GiB", "1GiB")] {
+            let value = json!({"client_max_body_size": raw}).to_string();
+            let mut rows = [header.clone(), json!({"key": SETTINGS_KEY, "value": value})];
+            normalize_proxy_body_limit(&mut rows).unwrap();
+            assert_eq!(rows[0], header);
+            assert_eq!(rows[1]["value"], json!({"client_max_body_size": expected}).to_string());
+            assert!(normalize_proxy_body_limit(&mut [rows[1].clone(), rows[1].clone()]).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_proxy_body_limits_reject_preview_before_database_access() {
+        use crate::api::proxy_settings::SETTINGS_KEY;
+
+        let db = sea_orm::DatabaseConnection::default();
+        for scope in [VersionScope::Global, VersionScope::Deployment] {
+            for value in [
+                json!(null), json!("not-json"), json!("{}"), json!(r#"["8MB"]"#),
+                json!(r#"{"client_max_body_size":0}"#),
+                json!(r#"{"client_max_body_size":"large"}"#),
+                json!(r#"{"client_max_body_size":"2TB"}"#),
+            ] {
+                let snapshot = json!({"schema": 8, "tables": {
+                    "instance_settings": [{"key": SETTINGS_KEY, "value": value}]
+                }});
+                let error = prepare_restore(&db, scope, &snapshot, Default::default())
+                    .await.unwrap_err();
+                assert!(matches!(ApiError::from(error), ApiError::BadRequest(message)
+                    if message.contains("client_max_body_size")));
+            }
+        }
+    }
 
     #[test]
     fn confirmation_tracks_subscription_contents_across_background_refreshes() {

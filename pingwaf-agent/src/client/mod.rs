@@ -1352,12 +1352,19 @@ impl ControlPlaneClient {
                 } else {
                     None
                 };
+                // The request path and policy cleanup reserve this prefix for
+                // WAF-generated entries. A manual reason must not opt into it.
+                let reason = if block.reason.starts_with("waf: ") {
+                    std::borrow::Cow::Owned(format!("manual: {}", block.reason))
+                } else {
+                    std::borrow::Cow::Borrowed(block.reason.as_str())
+                };
                 for ip in &block.ip_addresses {
                     rule_cache.block_ip(
                         &block.site_id,
                         ip,
                         duration,
-                        &block.reason,
+                        &reason,
                     );
                 }
             },
@@ -3239,6 +3246,7 @@ mod tests {
                 reason: "test".to_string(),
                 blocked_at: chrono::Utc::now(),
                 expires_at: None,
+                managed_waf_policy: None,
             })
             .collect();
         let (shipped, truncated) = heartbeat_blocked_ips(entries);
