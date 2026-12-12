@@ -613,11 +613,17 @@ fn is_mode(value: &str) -> bool {
     PingWafCli::command().find_subcommand(value).is_some()
 }
 
-/// The mode named by `PINGWAF_MODE`, when it names one.
-fn mode_from_env() -> Option<String> {
-    let mode = std::env::var("PINGWAF_MODE").ok()?;
-    let mode = mode.trim().to_lowercase();
-    is_mode(&mode).then_some(mode)
+/// Use the configured mode, falling back to the agent's installed name.
+fn implicit_mode() -> Option<String> {
+    let mode = std::env::var("PINGWAF_MODE").unwrap_or_default().trim().to_lowercase();
+    if !mode.is_empty() {
+        return is_mode(&mode).then_some(mode);
+    }
+    // Self-upgrade installs the full control-plane binary under the agent's
+    // original filename. Keep flag-only invocations working after a reboot.
+    let executable = std::env::args_os().next()?;
+    (std::path::Path::new(&executable).file_name()? == "pingwaf-agent")
+        .then(|| "agent".to_owned())
 }
 
 /// Check whether the command line invokes a PingWAF subcommand.
@@ -626,7 +632,7 @@ fn mode_from_env() -> Option<String> {
 /// subcommand names, or if `PINGWAF_MODE` environment variable is set.
 pub fn is_pingwaf_mode() -> bool {
     let from_argv = std::env::args().nth(1).is_some_and(|arg| is_mode(&arg));
-    from_argv || mode_from_env().is_some()
+    from_argv || implicit_mode().is_some()
 }
 
 /// The version banner shared with the pingap-mode `--version`.
@@ -808,7 +814,7 @@ pub fn parse_pingwaf_cli() -> PingWafCli {
         .get(1)
         .filter(|arg| is_mode(arg))
         .cloned()
-        .or_else(mode_from_env);
+        .or_else(implicit_mode);
     let Some(mode) = mode else {
         eprintln!("error: no PingWAF subcommand or PINGWAF_MODE specified");
         std::process::exit(1);

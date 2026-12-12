@@ -25,6 +25,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use anyhow::Context;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
@@ -42,10 +43,40 @@ const FIRST_CHECK_DELAY: Duration = Duration::from_secs(60);
 #[derive(Debug, Deserialize)]
 struct Manifest {
     version: String,
+    release_tag: Option<String>,
     sha256: String,
     size: u64,
     /// Path relative to the API root, e.g. `/agent-upgrade/artifact`.
     url: String,
+}
+
+/// Parse the native release tag emitted by the fork's packaging script.
+pub fn local_iteration(tag: &str) -> Option<u64> {
+    let (number, label) = tag.strip_prefix("pwlocal.")?.split_once('.')?;
+    if number.starts_with('0')
+        || !number.bytes().all(|b| b.is_ascii_digit())
+        || !(2..=12).contains(&label.len())
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return None;
+    }
+    number.parse().ok()
+}
+
+impl Manifest {
+    fn differs_from(&self, version: &str, tag: Option<&str>) -> bool {
+        // Fleet upgrades follow the control plane in either direction,
+        // including a rollback. Older peers only report the Cargo version.
+        match (
+            self.release_tag.as_deref().and_then(local_iteration),
+            tag.and_then(local_iteration),
+        ) {
+            (Some(target), Some(current)) => target != current,
+            _ => self.version != version,
+        }
+    }
 }
 
 /// Starts the upgrade loop for an agent that opted in.
@@ -73,12 +104,8 @@ pub fn spawn(agent: std::sync::Arc<PingWafAgent>) -> JoinHandle<()> {
         tokio::time::sleep(FIRST_CHECK_DELAY).await;
         loop {
             match check_once(&agent, &base).await {
-                Ok(true) => {
-                    // The binary on disk is the new one; `restart` either
-                    // replaces this process or exits for the supervisor.
-                    restart();
-                },
-                Ok(false) => {},
+                Ok(Some(exe)) => restart(&exe),
+                Ok(None) => {},
                 Err(err) => {
                     // Never fatal: a failed upgrade leaves the running build
                     // exactly as it was.
@@ -90,8 +117,11 @@ pub fn spawn(agent: std::sync::Arc<PingWafAgent>) -> JoinHandle<()> {
     })
 }
 
-/// One check. `Ok(true)` means the binary on disk was replaced.
-async fn check_once(agent: &PingWafAgent, base: &str) -> anyhow::Result<bool> {
+/// Return the installation path captured before replacing the running image.
+async fn check_once(
+    agent: &PingWafAgent,
+    base: &str,
+) -> anyhow::Result<Option<PathBuf>> {
     let Some(token) = agent.client.current_agent_token() else {
         anyhow::bail!("no agent token yet (registration has not completed)");
     };
@@ -105,13 +135,16 @@ async fn check_once(agent: &PingWafAgent, base: &str) -> anyhow::Result<bool> {
     let manifest: Manifest = response.json().await?;
 
     let current = env!("CARGO_PKG_VERSION");
-    if manifest.version == current {
+    let current_tag = option_env!("PINGWAF_RELEASE_TAG");
+    if !manifest.differs_from(current, current_tag) {
         debug!(version = current, "agent is on the control plane's build");
-        return Ok(false);
+        return Ok(None);
     }
     info!(
         current,
+        current_tag,
         target = %manifest.version,
+        target_tag = manifest.release_tag.as_deref(),
         "control plane is running another build; starting self-upgrade"
     );
 
@@ -125,17 +158,17 @@ async fn check_once(agent: &PingWafAgent, base: &str) -> anyhow::Result<bool> {
         .bytes()
         .await?;
 
-    let exe = std::env::current_exe()?;
-    let staged = staged_path(&exe);
-    tokio::fs::write(&staged, &bytes).await?;
     verify_bytes(&bytes, manifest.size, &manifest.sha256)?;
-    install(&exe, &staged).await?;
+    let exe = tokio::task::spawn_blocking(move || {
+        install(std::env::current_exe()?, &bytes)
+    })
+    .await??;
     info!(
         version = %manifest.version,
         path = %exe.display(),
         "agent binary replaced; restarting"
     );
-    Ok(true)
+    Ok(Some(exe))
 }
 
 /// Builds the HTTP client, trusting the same CA the gRPC channel trusts.
@@ -183,18 +216,6 @@ fn normalize_path(url: &str) -> String {
     }
 }
 
-fn staged_path(exe: &Path) -> PathBuf {
-    let mut name = exe.as_os_str().to_os_string();
-    name.push(".new");
-    PathBuf::from(name)
-}
-
-fn backup_path(exe: &Path) -> PathBuf {
-    let mut name = exe.as_os_str().to_os_string();
-    name.push(".prev");
-    PathBuf::from(name)
-}
-
 /// Size and digest check, split out so it is testable without a network.
 fn verify_bytes(
     bytes: &[u8],
@@ -223,38 +244,52 @@ fn verify_bytes(
     Ok(())
 }
 
-/// Moves the staged binary into place, keeping the old one as `<exe>.prev`.
-async fn install(exe: &Path, staged: &Path) -> anyhow::Result<()> {
+/// Stage on the target filesystem so both publication steps can use rename.
+pub fn staging_dir(exe: &Path) -> anyhow::Result<tempfile::TempDir> {
+    let parent = exe.parent().context("missing binary directory")?;
+    tempfile::Builder::new()
+        .prefix(".pingwaf-upgrade-")
+        .tempdir_in(parent)
+        .with_context(|| {
+            format!("cannot stage upgrade in {}", parent.display())
+        })
+}
+
+/// Publish a complete rollback copy before swapping in the verified program.
+pub fn replace_binary(
+    work: &Path,
+    staged: &Path,
+    exe: &Path,
+) -> anyhow::Result<()> {
+    let mut name = exe.as_os_str().to_owned();
+    name.push(".prev");
+    let previous = PathBuf::from(name);
+    let backup = work.join("previous");
+    std::fs::copy(exe, &backup)
+        .with_context(|| format!("cannot back up {}", exe.display()))?;
+    std::fs::rename(&backup, &previous)
+        .with_context(|| format!("cannot publish {}", previous.display()))?;
+    std::fs::rename(staged, exe)
+        .with_context(|| format!("cannot replace {}", exe.display()))
+}
+
+fn install(exe: PathBuf, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+    let work = staging_dir(&exe)?;
+    let staged = work.path().join("candidate");
+    std::fs::write(&staged, bytes)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(exe)
-            .map(|meta| meta.permissions().mode())
-            .unwrap_or(0o755);
-        tokio::fs::set_permissions(
-            staged,
-            std::fs::Permissions::from_mode(mode),
-        )
-        .await?;
-    }
-    let backup = backup_path(exe);
-    // Best effort: a first upgrade has nothing to back up, and a failed rename
-    // here is not worth aborting an otherwise good artifact.
-    if let Err(err) = tokio::fs::rename(exe, &backup).await {
-        debug!(error = %err, "could not keep a copy of the previous binary");
-    }
-    tokio::fs::rename(staged, exe).await?;
-    Ok(())
+    std::fs::set_permissions(&staged, std::fs::metadata(&exe)?.permissions())?;
+    replace_binary(work.path(), &staged, &exe)?;
+    Ok(exe)
 }
 
 /// Replaces this process with the binary on disk.
-fn restart() -> ! {
+fn restart(exe: &Path) -> ! {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        let exe = std::env::current_exe()
-            .unwrap_or_else(|_| PathBuf::from("pingwaf"));
-        let err = std::process::Command::new(&exe)
+        // current_exe() may now resolve to the replaced inode on Linux.
+        let err = std::process::Command::new(exe)
             .args(std::env::args_os().skip(1))
             .exec();
         error!(error = %err, path = %exe.display(), "re-exec after upgrade failed");
@@ -266,8 +301,7 @@ fn restart() -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_path, resolve_url, staged_path, verify_bytes};
-    use std::path::{Path, PathBuf};
+    use super::{install, normalize_path, resolve_url, verify_bytes, Manifest};
 
     #[test]
     fn digest_and_size_are_enforced() {
@@ -304,10 +338,34 @@ mod tests {
     }
 
     #[test]
-    fn staging_keeps_the_binary_in_place() {
-        // A sibling file, not a temp dir: the swap has to be a rename on the
-        // same filesystem to be atomic.
-        let exe = PathBuf::from("/usr/local/bin/pingwaf");
-        assert_eq!(staged_path(&exe), Path::new("/usr/local/bin/pingwaf.new"));
+    fn follows_the_fork_in_both_directions_and_accepts_legacy_manifests() {
+        let mut manifest: Manifest = serde_json::from_str(
+            r#"{"version":"0.33.31","size":1,"sha256":"abc","url":"/artifact"}"#,
+        ).unwrap();
+        let current = Some("pwlocal.139.managedban");
+        assert!(!manifest.differs_from("0.33.31", current));
+        assert!(manifest.differs_from("0.33.30", current));
+        manifest.release_tag = current.map(str::to_owned);
+        assert!(!manifest.differs_from("0.33.31", current));
+        for tag in ["pwlocal.138.deploy", "pwlocal.140.nodeinstall"] {
+            manifest.release_tag = Some(tag.to_owned());
+            assert!(manifest.differs_from("0.33.31", current));
+            assert!(!manifest.differs_from("0.33.31", None));
+        }
+        manifest.release_tag = Some("pwlocal.0.invalid".into());
+        assert!(!manifest.differs_from("0.33.31", current));
+    }
+
+    #[test]
+    fn fleet_install_returns_the_original_path_and_keeps_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("pingwaf-agent");
+        let backup = dir.path().join("pingwaf-agent.prev");
+        std::fs::write(&exe, b"old").unwrap();
+        let restart_path = install(exe.clone(), b"new").unwrap();
+        assert_eq!(restart_path, exe);
+        assert_eq!(std::fs::read(&restart_path).unwrap(), b"new");
+        assert_eq!(std::fs::read(backup).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

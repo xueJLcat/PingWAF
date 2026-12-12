@@ -61,11 +61,12 @@ pingwaf-agent agent --server-url https://control-plane:9090 --api-key KEY
 pingwaf-agent --server-url https://control-plane:9090 --api-key KEY
 ```
 
-The `agent` subcommand is accepted because a control-plane-driven upgrade
-(`agent.auto_upgrade`) replaces the file with the control plane's all-in-one
-build, which still needs it. That upgrade follows the control plane's
-executable, so it trades the smaller build for the full one; the release-feed
-upgrade below installs the agent-only artifact instead. The agent-only build
+An automatic upgrade (`agent.auto_upgrade`) replaces the file with the control
+plane's full build. Both spellings continue to work while the executable is
+named `pingwaf-agent`. Use the explicit `agent` subcommand for renamed binaries
+or older releases. An explicit subcommand takes precedence over `PINGWAF_MODE`,
+which takes precedence over the installed name. The release-feed upgrade below
+installs the agent-only artifact. The agent-only build
 has no `server`/`all-in-one`/maintenance subcommands; run those from the full
 `pingwaf` binary.
 
@@ -78,10 +79,16 @@ ask for either):
 pingwaf-agent version            # version, build commit, TLS backend, target
 pingwaf-agent version --check    # …and the newest published release
 pingwaf-agent update --check     # is there a newer release?
+pingwaf-agent update --check --version 0.33.33-pwlocal.142.up333
 pingwaf-agent update             # install it and restart pingwaf-agent.service
 pingwaf-agent upgrade            # the same command, under its long-standing name
 pingwaf upgrade --version pwlocal.142.up333 --no-restart   # the full binary, example tag (add --force to downgrade)
 ```
+
+`install.sh`, `update` and `upgrade` accept either a full native version
+such as `0.33.33-pwlocal.142.up333` or the GitHub tag `pwlocal.142.up333`.
+The iteration is a positive integer without leading zeros and the suffix
+has 2–12 lowercase letters or digits. Both forms select the same release.
 
 `update` and `upgrade` default to `xueJLcat/PingWAF`. For `pwlocal.*`
 tags they compare iteration numbers, select the native Linux `.tar.xz`
@@ -95,7 +102,9 @@ file other than the running one; `--no-restart` skips the systemd restart.
 
 This is the release-feed path: it installs the **agent-only** build for
 `pingwaf-agent`. The opt-in `agent.auto_upgrade` remains the fleet path — it
-follows whatever build the control plane is serving, which is the full binary.
+follows the full binary served by the control plane. When both sides report a
+fork tag, a different iteration triggers an upgrade or rollback even within
+one upstream version. Older peers compare the upstream version alone.
 
 An edge installed before the binary was renamed still has `/usr/local/bin/pingwaf`
 and `pingwaf.service`. Re-run `install.sh --mode agent` once: it installs

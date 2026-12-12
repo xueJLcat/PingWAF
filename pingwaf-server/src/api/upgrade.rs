@@ -47,6 +47,9 @@ pub fn routes() -> Router<AppState> {
 pub struct UpgradeManifest {
     /// Version this build reports; an agent compares it with its own.
     pub version: &'static str,
+    /// Native fork release identity when the program was built for release.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_tag: Option<&'static str>,
     /// SHA-256 of the artifact, lowercase hex.
     pub sha256: String,
     pub size: u64,
@@ -168,6 +171,7 @@ async fn manifest(
         [(header::CACHE_CONTROL, "no-store")],
         Json(UpgradeManifest {
             version: env!("CARGO_PKG_VERSION"),
+            release_tag: option_env!("PINGWAF_RELEASE_TAG"),
             sha256: info.sha256.clone(),
             size: info.size,
             url: "/api/v1/agent-upgrade/artifact".to_string(),
@@ -219,7 +223,24 @@ async fn artifact(
 
 #[cfg(test)]
 mod tests {
-    use super::digest;
+    use super::{digest, UpgradeManifest};
+
+    #[test]
+    fn source_builds_keep_the_legacy_manifest_shape() {
+        let mut manifest = UpgradeManifest {
+            version: "0.33.31",
+            release_tag: None,
+            sha256: "abc".into(),
+            size: 1,
+            url: "/api/v1/agent-upgrade/artifact".into(),
+        };
+        let legacy = serde_json::to_value(&manifest).unwrap();
+        assert!(legacy.get("release_tag").is_none());
+        manifest.release_tag = Some("pwlocal.140.nodeinstall");
+        let native = serde_json::to_value(manifest).unwrap();
+        assert_eq!(native["version"], legacy["version"]);
+        assert_eq!(native["release_tag"], "pwlocal.140.nodeinstall");
+    }
 
     /// SHA-256("abc"), the FIPS 180-2 test vector: a digest implementation that
     /// silently changed would keep every upgrade failing a check with no

@@ -25,21 +25,10 @@ use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::GzDecoder;
+use pingwaf_agent::upgrade::{local_iteration, replace_binary, staging_dir};
 
 /// Where releases are published. `--repo` overrides it for a fork or a mirror.
 pub const DEFAULT_REPO: &str = "xueJLcat/PingWAF";
-
-fn local_iteration(tag: &str) -> Option<u64> {
-    let (number, label) = tag.strip_prefix("pwlocal.")?.split_once('.')?;
-    if label.is_empty()
-        || !label
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    {
-        return None;
-    }
-    number.parse().ok()
-}
 
 /// Resolve the commit-qualified archive name from the exact tag's assets.
 fn fork_asset(repo: &str, tag: &str, arch: &str) -> Result<String> {
@@ -177,11 +166,29 @@ pub fn latest_version(repo: &str) -> Result<String> {
         .ok_or_else(|| {
             anyhow!("the GitHub release response has no tag_name")
         })?;
-    Ok(normalize_version(tag))
+    normalize_version(tag)
 }
 
-fn normalize_version(raw: &str) -> String {
-    raw.trim().trim_start_matches('v').to_string()
+/// Native archive versions include the Cargo version before the GitHub tag.
+fn normalize_version(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    let version = raw.strip_prefix('v').unwrap_or(raw);
+    let tag = match version.split_once('-') {
+        Some((base, tag)) if tag.starts_with("pwlocal") => {
+            anyhow::ensure!(
+                base.split('.').count() == 3
+                    && base.split('.').all(|part| !part.is_empty()
+                        && part.bytes().all(|b| b.is_ascii_digit())),
+                "invalid fork version {raw}"
+            );
+            tag
+        },
+        _ => version,
+    };
+    if tag.contains("pwlocal") && local_iteration(tag).is_none() {
+        bail!("invalid fork release tag {raw}");
+    }
+    Ok(tag.to_owned())
 }
 
 /// Whether `candidate` is newer than `current`.
@@ -201,8 +208,8 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
             .collect();
         (numbers, pre)
     };
-    let (left, left_pre) = split(normalize_version(candidate).as_str());
-    let (right, right_pre) = split(normalize_version(current).as_str());
+    let (left, left_pre) = split(candidate.trim().trim_start_matches('v'));
+    let (right, right_pre) = split(current.trim().trim_start_matches('v'));
     for index in 0..left.len().max(right.len()) {
         let a = left.get(index).copied().unwrap_or(0);
         let b = right.get(index).copied().unwrap_or(0);
@@ -358,16 +365,10 @@ pub fn upgrade(opts: &crate::cli::UpgradeOpts) -> Result<()> {
         bail!("--repo must be owner/name (got '{repo}')");
     }
     let target = match opts.version.as_deref() {
-        Some(version) => normalize_version(version),
+        Some(version) => normalize_version(version)?,
         None => latest_version(repo)?,
     };
     let native = local_iteration(&target);
-    if repo.eq_ignore_ascii_case(DEFAULT_REPO)
-        && target.starts_with("pwlocal.")
-        && native.is_none()
-    {
-        bail!("invalid fork release tag {target}");
-    }
     let current = if native.is_some() {
         option_env!("PINGWAF_RELEASE_TAG").unwrap_or(current_version())
     } else {
@@ -417,25 +418,9 @@ pub fn upgrade(opts: &crate::cli::UpgradeOpts) -> Result<()> {
     let binary = target_binary(opts.binary.as_deref())?;
     let binary = std::fs::canonicalize(&binary)
         .with_context(|| format!("cannot resolve {}", binary.display()))?;
-    let directory = binary
-        .parent()
-        .ok_or_else(|| anyhow!("{} has no parent directory", binary.display()))?
-        .to_path_buf();
-
-    // Work next to the target: the staged binary is renamed over it, which is
-    // only atomic on the same filesystem.
-    let work =
-        directory.join(format!(".pingwaf-upgrade-{}", std::process::id()));
-    std::fs::create_dir_all(&work).with_context(|| {
-        format!(
-            "cannot create {}: is {} writable? run with sudo",
-            work.display(),
-            directory.display()
-        )
-    })?;
-    let result = install_into(&work, &url, &target, &binary);
-    let _ = std::fs::remove_dir_all(&work);
-    result?;
+    let work = staging_dir(&binary)?;
+    install_into(work.path(), &url, &target, &binary)?;
+    drop(work);
     println!(
         "upgraded {} {current} -> {target} ({})",
         program(),
@@ -518,25 +503,6 @@ fn install_into(
     }
 
     replace_binary(work, &extracted, binary)
-}
-
-fn replace_binary(work: &Path, extracted: &Path, binary: &Path) -> Result<()> {
-    let mut name = binary
-        .file_name()
-        .context("missing binary name")?
-        .to_owned();
-    name.push(".prev");
-    let previous = binary.with_file_name(name);
-    // Publish only a complete backup. Both renames stay on the target filesystem.
-    let backup = work.join("previous");
-    std::fs::copy(binary, &backup)
-        .with_context(|| format!("cannot back up {}", binary.display()))?;
-    std::fs::rename(&backup, &previous)
-        .with_context(|| format!("cannot publish {}", previous.display()))?;
-    std::fs::rename(extracted, binary).with_context(|| {
-        format!("cannot replace {}: run with sudo", binary.display())
-    })?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -628,6 +594,33 @@ mod tests {
                 .is_err()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fork_version_pins_use_the_native_tag_or_fail_before_download() {
+        for pin in [
+            "pwlocal.140.nodeinstall",
+            "0.33.31-pwlocal.140.nodeinstall",
+            "v0.33.31-pwlocal.140.nodeinstall",
+        ] {
+            assert_eq!(
+                normalize_version(pin).unwrap(),
+                "pwlocal.140.nodeinstall"
+            );
+        }
+        for pin in [
+            "pwlocal.0.bad",
+            "pwlocal.01.bad",
+            "pwlocal.+1.bad",
+            "pwlocal.11.x",
+            "pwlocal.11.abcdefghijklm",
+            "pwlocal.11.UP",
+            "0.33-pwlocal.11.bad",
+            "0.33.31-pwlocal.11.bad.foo",
+        ] {
+            assert!(normalize_version(pin).is_err(), "{pin}");
+        }
+        assert_eq!(normalize_version("v0.33.31-rc.1").unwrap(), "0.33.31-rc.1");
     }
 
     #[test]

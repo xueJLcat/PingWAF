@@ -246,7 +246,7 @@ piping it (curl ... | bash) installs non-interactively with the defaults.
 Pass options through the pipe with: bash -s -- <options>
 
 Options:
-  --version VERSION        Install a specific version (default: latest release)
+  --version VERSION        Pin a tag or full fork version (default: latest release)
   --mode MODE              Operating mode: all-in-one, server, agent, tunnel.
                            Agent mode installs /usr/local/bin/pingwaf-agent.
                            Tunnel mode installs the tunnel connector as
@@ -639,8 +639,21 @@ allocator_env_lines() {
 }
 
 validate_install_values() {
+    local LC_ALL=C iteration
     reject_control_chars "mode" "$MODE"
     reject_control_chars "--version" "$VERSION"
+    # Resolve full fork versions before printing the plan or contacting GitHub.
+    if [[ "$VERSION" == *pwlocal* ]]; then
+        if [[ "$VERSION" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+-)?(pwlocal\.([1-9][0-9]*)\.[a-z0-9]{2,12})$ ]]; then
+            VERSION="${BASH_REMATCH[2]}"
+            iteration="${BASH_REMATCH[3]}"
+            if [[ ${#iteration} -gt 20 || (${#iteration} -eq 20 && "$iteration" > 18446744073709551615) ]]; then
+                fatal "Fork release iteration is too large."
+            fi
+        else
+            fatal "Invalid fork release tag."
+        fi
+    fi
     reject_control_chars "--db-url" "$DB_URL"
     reject_control_chars "--server-url" "$SERVER_URL"
     reject_control_chars "--server-ca-cert" "$SERVER_CA_CERT"

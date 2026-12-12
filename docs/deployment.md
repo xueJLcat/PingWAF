@@ -296,7 +296,9 @@ the script resolved from your options.
 > xueJLcat/PingWAF Releases. The installer requires Python 3 and xz. In agent
 > mode it installs the archive's edge binary as `/usr/local/bin/pingwaf-agent`.
 > A packaged panel pins the installer script and the release to its own
-> `pwlocal.*` tag. A development panel uses the dev script and the fork's
+> `pwlocal.*` tag. Run `bash install.sh --dry-run --version 0.33.33-pwlocal.142.up333`
+> to preview the same release as `--version pwlocal.142.up333`.
+> A development panel uses the dev script and the fork's
 > Latest release. An unavailable platform or checksum stops installation.
 >
 > The binaries are linked against the glibc of the runner that builds them
@@ -1357,13 +1359,17 @@ upgrade_url = "https://cp.example.com:9080"   # the REST API, not the gRPC port
 
 or `PINGWAF_AUTO_UPGRADE=true PINGWAF_UPGRADE_URL=https://cp.example.com:9080`.
 
-What happens: every 5 minutes (first check after 1 minute) the agent asks
-`/api/v1/agent-upgrade/manifest` what this control plane is running. If the
-version differs it downloads **the control plane's own binary** — PingWAF is one
-binary whose role comes from `PINGWAF_MODE`, so that is the artifact to install
-— verifies `size` and `sha256` against the manifest, keeps the current binary as
-`<exe>.prev`, then re-execs itself. In-flight connections drop at that moment;
-that is the cost of an in-place restart, and the reason this is opt-in.
+Every 5 minutes (first check after 1 minute) the agent asks
+`/api/v1/agent-upgrade/manifest` what this control plane is running. Agents and
+control planes with valid native fork tags compare their iteration numbers.
+Agents follow a different iteration in either direction, including a rollback
+within the same upstream version. When either peer lacks a valid tag, the
+agent compares upstream versions.
+
+On a mismatch the agent downloads **the control plane's own binary**, verifies
+`size` and `sha256`, saves the current program as `<exe>.prev`, then replaces
+the executable and restarts from its original path. This opt-in restart drops
+in-flight connections.
 
 Properties worth knowing before turning it on:
 
