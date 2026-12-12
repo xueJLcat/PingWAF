@@ -655,9 +655,13 @@ fn print_version(args: &[String]) -> ! {
 
 /// Whether the arguments ask for the version rather than a mode.
 fn wants_version(args: &[String]) -> bool {
+    let upgrade = matches!(
+        args.get(1).map(String::as_str),
+        Some("upgrade" | "update")
+    );
     args.iter()
         .skip(1)
-        .any(|arg| arg == "-V" || (arg == "--version" && !args.get(1).is_some_and(|cmd| cmd == "upgrade")))
+        .any(|arg| arg == "-V" || (arg == "--version" && !upgrade))
 }
 
 /// Reads one secret from a file: surrounding whitespace and the trailing
@@ -1142,11 +1146,17 @@ mod tests {
 
     #[test]
     fn agent_update_is_an_upgrade_alias() {
+        let args = ["pingwaf-agent", "update", "--version", "pwlocal.142.up333", "--check"];
+        assert!(is_mode("update"));
+        assert!(!wants_version(&args.map(String::from)));
         let cli =
-            PingWafCli::try_parse_from(["pingwaf-agent", "update", "--check"])
+            PingWafCli::try_parse_from(args)
                 .expect("update must parse as an alias of upgrade");
         match cli.command {
-            PingWafCommand::Upgrade(opts) => assert!(opts.check),
+            PingWafCommand::Upgrade(opts) => {
+                assert!(opts.check);
+                assert_eq!(opts.version.as_deref(), Some("pwlocal.142.up333"));
+            },
             other => panic!("update parsed as {other:?}"),
         }
     }
