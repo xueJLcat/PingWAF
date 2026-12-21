@@ -44,7 +44,9 @@ import { SkeletonRows } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
 import { errorMessage } from '@/api/errors'
-import { AGENT_STATUSES, agentKeys, agentsApi, countByStatus } from '@/api/agents'
+import { AGENT_STATUSES, agentKeys, agentsApi, countByStatus, isAgentEndpoint } from '@/api/agents'
+import { ApiError } from '@/api/client'
+import { keyKeys } from '@/api/keys'
 import { systemApi } from '@/api/system'
 import { sslApi, sslKeys } from '@/api/ssl'
 import { analyticsApi } from '@/api/analytics'
@@ -52,7 +54,7 @@ import { useCanWrite, useDebouncedValue, useNow, useSitesList } from '@/hooks'
 import { cn } from '@/lib/utils'
 import { peerAddressHint } from '@/lib/agentAddress'
 import { formatSiteAddress, formatDateTime, formatLatency, formatNumber, formatRelative, formatSize } from '@/lib/format'
-import type { Agent, AgentCommand, AgentEnrollRequest, AgentEnrollResponse, AgentStatus } from '@/api/types'
+import type { Agent, AgentCommand, AgentEnrollResponse, AgentStatus } from '@/api/types'
 
 const STATUS_TONE: Record<AgentStatus, 'success' | 'warning' | 'neutral'> = {
   online: 'success',
@@ -121,6 +123,11 @@ export function AgentsPage() {
   const [enrollName, setEnrollName] = useState('')
   const [enrollServerUrl, setEnrollServerUrl] = useState('')
   const [enrollResult, setEnrollResult] = useState<AgentEnrollResponse | null>(null)
+  const [enrollFailure, setEnrollFailure] = useState<{ message: string; uncertain: boolean } | null>(null)
+  const [enrolling, setEnrolling] = useState(false)
+  const enrollLock = useRef(false)
+  const [pasteRejected, setPasteRejected] = useState(false)
+  const [keyCopyFailed, setKeyCopyFailed] = useState(false)
 
   const { data: sites } = useSitesList()
 
@@ -183,33 +190,51 @@ export function AgentsPage() {
     void queryClient.invalidateQueries({ queryKey: agentKeys.all })
   }
 
-  const enroll = useMutation({
-    gcTime: 0,
-    mutationFn: (data: AgentEnrollRequest) => agentsApi.enroll(data),
-    onSuccess: (data) => setEnrollResult(data),
-  })
+  const packageInfo = enrollResult?.agent_package
+  const invalidName = [...enrollName.trim()].length > 100 || /\p{Cc}/u.test(enrollName.trim())
+  const address = enrollServerUrl.trim()
+  const invalidAddress = pasteRejected || (address !== '' && !isAgentEndpoint(address))
 
-  const submitEnroll = () => {
-    if (enroll.isPending || enrollResult) return
-    enroll.mutate({
-      name: enrollName.trim() || undefined,
-      // Omitted, the server derives the endpoint from the dashboard host; a
-      // value here is validated server-side before it reaches the command.
-      server_url: enrollServerUrl.trim() || undefined,
-    })
+  const submitEnroll = async () => {
+    if (enrollLock.current || enrollResult || enrollFailure?.uncertain || invalidName || invalidAddress) return
+    // This POST creates a permanent key. Keep the response out of the query
+    // cache and never queue or replay it after reconnecting.
+    enrollLock.current = true
+    setEnrolling(true)
+    setEnrollFailure(null)
+    try {
+      const result = await agentsApi.enroll({
+        name: enrollName.trim() || undefined,
+        server_url: address || undefined,
+      })
+      setEnrollResult(result)
+    } catch (err) {
+      const rejected = err instanceof ApiError && err.status >= 400 && err.status < 500
+      const missing = err instanceof ApiError && err.status === 503 && err.code === 'agent.package_unavailable'
+      setEnrollFailure({
+        message: missing ? t('pages.agents.packageMissing') : err instanceof ApiError && err.status > 0 ? err.message : '',
+        uncertain: !rejected && !missing,
+      })
+    } finally {
+      enrollLock.current = false
+      setEnrolling(false)
+      void queryClient.invalidateQueries({ queryKey: keyKeys.all })
+    }
   }
 
   const openEnroll = () => {
-    enroll.reset()
     setEnrollName('')
     setEnrollServerUrl('')
+    setPasteRejected(false)
+    setKeyCopyFailed(false)
+    setEnrollFailure(null)
     setEnrollResult(null)
     setEnrollOpen(true)
   }
 
   const closeEnroll = () => {
+    if (enrollLock.current) return
     setEnrollOpen(false)
-    enroll.reset()
     setEnrollResult(null)
   }
 
@@ -224,6 +249,18 @@ export function AgentsPage() {
       toast.success(t('pages.agents.copied'))
     } catch {
       toast.error(t('pages.agents.copyFailed'))
+    }
+  }
+
+  const copyEnrollmentKey = async () => {
+    if (!enrollResult?.agent_package) return
+    try {
+      await navigator.clipboard.writeText(enrollResult.token)
+      setKeyCopyFailed(false)
+      toast.success(t('pages.agents.keyCopied'))
+    } catch {
+      // The key must stay hidden even if clipboard permission is denied.
+      setKeyCopyFailed(true)
     }
   }
 
@@ -1504,9 +1541,9 @@ export function AgentsPage() {
       {/* Enrol a new node */}
       <Dialog
         open={enrollOpen}
-        dismissible={!enroll.isPending && !enrollResult}
+        dismissible={!enrolling && !enrollResult}
         onClose={closeEnroll}
-        size="md"
+        size={packageInfo ? 'wide' : 'md'}
         title={t('pages.agents.addNode')}
         description={enrollResult ? undefined : t('pages.agents.addNodeDescription')}
         footer={
@@ -1516,10 +1553,11 @@ export function AgentsPage() {
             </Button>
           ) : (
             <>
-              <Button variant="ghost" disabled={enroll.isPending} onClick={closeEnroll}>
+              <Button variant="ghost" disabled={enrolling} onClick={closeEnroll}>
                 {t('common.cancel')}
               </Button>
-              <Button variant="primary" loading={enroll.isPending} onClick={submitEnroll}>
+              <Button variant="primary" loading={enrolling} onClick={submitEnroll}
+                disabled={invalidAddress || invalidName || enrollFailure?.uncertain}>
                 {t('pages.agents.generateCommand')}
               </Button>
             </>
@@ -1527,20 +1565,41 @@ export function AgentsPage() {
         }
       >
         <div className="flex flex-col gap-4">
-          {enroll.isError && (
-            <ErrorState
-              variant="inline"
-              error={enroll.error}
-              onRetry={submitEnroll}
-              retrying={enroll.isPending}
-            />
+          {enrollFailure && (
+            <div role="alert" className="space-y-1 text-sm text-fg-danger [overflow-wrap:anywhere]">
+              {enrollFailure.message && <p>{enrollFailure.message}</p>}
+              {enrollFailure.uncertain && <p>{t('pages.agents.enrollUncertain')}{' '}
+                <Link className="text-link underline" to="/api-keys" target="_blank" rel="noopener noreferrer">
+                  {t('pages.apiKeys.title')}
+                </Link>
+              </p>}
+            </div>
           )}
 
           {enrollResult ? (
             <>
-              <p className="text-[13px] leading-relaxed text-fg-subtle">
-                {t('pages.agents.enrollIntro')}
-              </p>
+              {packageInfo ? (
+                <div className="space-y-2 text-[13px] leading-relaxed">
+                  <p className="font-medium text-fg-strong">{t('pages.agents.packageIntro')}</p>
+                  <dl className="grid min-w-0 gap-2 rounded-md border border-line p-3 sm:grid-cols-2">
+                    {[
+                      [t('pages.agents.version'), packageInfo.version],
+                      [t('pages.agents.packagePlatform'), packageInfo.platform],
+                      [t('pages.agents.packageOrigin'), packageInfo.origin],
+                      [t('pages.agents.grpcEndpoint'), enrollResult.server_url],
+                    ].map(([label, value]) => (
+                      <div key={label} className="min-w-0">
+                        <dt className="text-xs text-fg-subtle">{label}</dt>
+                        <dd className="pw-mono break-all text-fg-strong">{value}</dd>
+                      </div>
+                    ))}
+                    <div className="min-w-0 sm:col-span-2">
+                      <dt className="text-xs text-fg-subtle">SHA-256</dt>
+                      <dd className="pw-mono break-all text-xs">{packageInfo.sha256}</dd>
+                    </div>
+                  </dl>
+                </div>
+              ) : <p className="text-[13px] leading-relaxed text-fg-subtle">{t('pages.agents.enrollIntro')}</p>}
 
               <div className="rounded-md border border-line bg-recessed/40 px-3 py-2.5 text-xs leading-relaxed">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1562,7 +1621,7 @@ export function AgentsPage() {
                         ? t('pages.agents.certUploaded')
                         : t('pages.agents.certUnknown')}
                   </Badge>
-                  <span className="pw-mono break-all text-fg">{enrollResult.server_url}</span>
+                  {!packageInfo && <span className="pw-mono break-all text-fg">{enrollResult.server_url}</span>}
                 </div>
                 {enrollResult.certificate_sans.length > 0 && (
                   <p className="mt-1.5 break-all text-fg-subtle">
@@ -1572,7 +1631,7 @@ export function AgentsPage() {
                   </p>
                 )}
                 {enrollResult.server_tls_name && (
-                  <p className="mt-1 text-fg-subtle">
+                  <p className="mt-1 break-all text-fg-subtle">
                     {t('pages.agents.certTlsName', { name: enrollResult.server_tls_name })}
                   </p>
                 )}
@@ -1595,41 +1654,76 @@ export function AgentsPage() {
               </div>
 
               {enrollResult.certificate_warning && (
-                <p className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs leading-relaxed text-fg">
+                <p role="alert" className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs leading-relaxed text-fg [overflow-wrap:anywhere]">
                   <Warning weight="duotone" className="mt-0.5 h-4 w-4 shrink-0 text-fg-warning" />
                   <span>{enrollResult.certificate_warning}</span>
                 </p>
               )}
 
               <CommandBlock
-                caption={t('pages.agents.installDeploy')}
+                caption={t(packageInfo ? 'pages.agents.runCommand' : 'pages.agents.installDeploy')}
+                copyLabel={packageInfo ? t('pages.agents.copyCommand') : undefined}
                 command={enrollResult.install_command}
                 onCopy={copyText}
               />
 
+              {packageInfo && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="min-w-0 flex-1 basis-60 text-[13px] leading-relaxed">{t('pages.agents.pasteKey')}</p>
+                    <Button className="min-h-11 sm:min-h-9" variant="secondary" onClick={copyEnrollmentKey}
+                      icon={<Copy weight="duotone" className="h-4 w-4" />}>
+                      {t('pages.agents.copyKey')}
+                    </Button>
+                  </div>
+                  {keyCopyFailed && <p role="alert" className="text-sm text-fg-danger">{t('pages.agents.keyCopyFailed')}</p>}
+                  <p className="text-xs leading-relaxed text-fg-subtle">{t('pages.agents.installFailure')}</p>
+                </div>
+              )}
+
               <p className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs leading-relaxed text-fg">
                 <Warning weight="duotone" className="mt-0.5 h-4 w-4 shrink-0 text-fg-warning" />
-                <span>{t('pages.agents.enrollNeverExpires')}</span>
+                <span>{t('pages.agents.enrollNeverExpires')}{' '}
+                  <Link className="text-link underline" to="/api-keys" target="_blank" rel="noopener noreferrer">
+                    {t('pages.apiKeys.title')}
+                  </Link>
+                  {enrollResult.token.length > 8 && <span className="pw-mono"> · {enrollResult.token.slice(0, 8)}…</span>}
+                </span>
               </p>
             </>
           ) : (
             <>
               <Input
-                label={t('common.name')}
+                label={t('pages.agents.enrollKeyName')}
                 value={enrollName}
                 autoFocus
-                disabled={enroll.isPending}
+                disabled={enrolling || enrollFailure?.uncertain}
                 placeholder={t('pages.agents.nodeNamePlaceholder')}
                 hint={t('pages.agents.nodeNameHint')}
-                onChange={(e) => setEnrollName(e.target.value)}
+                error={invalidName ? t('pages.agents.invalidKeyName') : undefined}
+                onChange={(e) => { setEnrollName(e.target.value); setEnrollFailure(null) }}
               />
               <Input
                 label={t('pages.agents.controlPlaneAddress')}
                 value={enrollServerUrl}
-                disabled={enroll.isPending}
+                disabled={enrolling || enrollFailure?.uncertain}
+                autoComplete="off"
+                spellCheck={false}
                 placeholder={t('pages.agents.autoEndpoint')}
                 hint={t('pages.agents.controlPlaneAddressHint')}
-                onChange={(e) => setEnrollServerUrl(e.target.value)}
+                error={invalidAddress ? t('pages.agents.invalidEndpoint') : undefined}
+                onPaste={e => {
+                  // A single-line input would silently strip embedded line breaks.
+                  if (/[\r\n]/.test(e.clipboardData.getData('text').trim())) {
+                    e.preventDefault()
+                    setPasteRejected(true)
+                  }
+                }}
+                onChange={e => {
+                  setEnrollServerUrl(e.target.value)
+                  setPasteRejected(false)
+                  setEnrollFailure(null)
+                }}
               />
             </>
           )}
@@ -1719,26 +1813,29 @@ export function AgentsPage() {
 /** One of the ready-to-paste enrolment commands, with its own copy button. */
 function CommandBlock({
   caption,
+  copyLabel,
   command,
   onCopy,
 }: {
   caption: string
+  copyLabel?: string
   command: string
   onCopy: (value: string) => void
 }) {
   const { t } = useTranslation()
   return (
     <div>
-      <div className="mb-1.5 flex items-center justify-between gap-2">
-        <span className="text-xs text-fg-subtle">{caption}</span>
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+        <span className="min-w-0 flex-1 basis-60 text-[13px] leading-relaxed">{caption}</span>
         <Button
           size="sm"
           variant="ghost"
-          aria-label={`${t('pages.agents.copy')}: ${caption}`}
+          className="min-h-11 sm:min-h-9"
+          aria-label={copyLabel ?? `${t('pages.agents.copy')}: ${caption}`}
           icon={<Copy weight="duotone" className="h-3.5 w-3.5" />}
           onClick={() => onCopy(command)}
         >
-          {t('pages.agents.copy')}
+          {copyLabel ?? t('pages.agents.copy')}
         </Button>
       </div>
       <pre tabIndex={0} aria-label={caption} className="pw-mono max-h-60 overflow-y-auto break-all whitespace-pre-wrap rounded-md border border-line bg-recessed px-3 py-2 text-xs text-fg">{command}</pre>

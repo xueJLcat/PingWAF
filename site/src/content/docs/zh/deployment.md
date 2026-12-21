@@ -102,7 +102,7 @@ PINGWAF_CACHE_DIR="/var/lib/pingwaf/cache" \
 pingwaf agent
 ```
 
-纳管密钥在控制台创建（`POST /api/v1/agents/enroll` 返回的安装命令会在控制面使用自签证书时内嵌 CA 并自动补 `--server-tls-name`，粘贴即可连上）。空的 `PINGWAF_API_KEY` 只在 all-in-one 模式的回环自动注册中有效。
+原生面板「添加节点」通过 `POST /api/v1/agents/enroll` 分开返回命令与密钥。核实控制台和 gRPC 均可达，在 Bash 运行命令，等隐藏提示出现后粘贴密钥。节点从面板下载并验证同版本 Linux AMD64 包，缺包不回退到 GitHub。空的 `PINGWAF_API_KEY` 只在 all-in-one 模式的回环自动注册中有效。
 
 新节点默认接收 API 密钥所属账号的全部无标签站点。可在**管理站点**中指定站点。同一账号下，有目标标签的站点只按标签匹配。边缘节点若未运行控制台，应排除回源到 `127.0.0.1:9080` 的控制台站点。
 

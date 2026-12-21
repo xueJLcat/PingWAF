@@ -1,6 +1,8 @@
 //! Agent inventory: which agents are registered, whether they are currently
 //! connected, and the commands the dashboard can push at them.
 
+mod package;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -356,20 +358,15 @@ pub struct EnrollRequest {
 
 /// Everything the operator needs to bring a node online: the key, the endpoint
 /// to connect to, and the command that uses both.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct EnrollResponse {
     pub key_id: Uuid,
-    /// Agent API key. Returned once — only its bcrypt hash is stored. It is
-    /// already part of `install_command`; the console does not display it
-    /// separately, but API callers may build their own command from it.
+    /// Returned once. Feed this to the hidden prompt, never a shell argument.
     pub token: String,
+    pub agent_package: package::PackageInfo,
     /// gRPC endpoint the agent connects to.
     pub server_url: String,
-    /// Installer command: downloads the script, installs the node and starts
-    /// its service. When the control plane serves a self-signed certificate
-    /// this is a multi-line block that first writes the trust anchor, so the
-    /// command works on a fresh host without extra flags (issue: the old
-    /// one-liner failed every new node with `unknown issuer` / name mismatch).
+    /// Downloads the matching archive from this console and checks its digest.
     pub install_command: String,
     /// `self_signed` or `uploaded`; `unknown` when no certificate row exists.
     pub certificate_source: String,
@@ -392,15 +389,6 @@ pub struct EnrollResponse {
 /// Port assumed when the operator's address omits one.
 const DEFAULT_GRPC_PORT: &str = "9090";
 
-/// Where the embedded trust anchor is written before the installer copies it
-/// to its durable location (`/etc/pingwaf/grpc-ca.pem`).
-const CA_TEMP_PATH: &str = "/tmp/pingwaf-cp-ca.pem";
-
-/// Heredoc delimiter for the embedded trust anchor. A PEM body is base64 and
-/// can never contain this token, so the here-document cannot be terminated
-/// early by the certificate itself.
-const CA_HEREDOC_DELIMITER: &str = "PINGWAF_CP_CA_EOF";
-
 /// A validated control-plane address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ControlPlaneEndpoint {
@@ -408,6 +396,16 @@ struct ControlPlaneEndpoint {
     url: String,
     /// Host alone (no brackets, no port), lower-cased for SAN comparison.
     host: String,
+}
+
+impl ControlPlaneEndpoint {
+    fn is_loopback(&self) -> bool {
+        self.host == "localhost"
+            || self
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
 }
 
 /// Validates and normalises the address an agent dials.
@@ -418,9 +416,19 @@ struct ControlPlaneEndpoint {
 /// quotes and metacharacters are rejected rather than escaped — a typo fails
 /// here instead of on the node.
 fn parse_server_url(raw: &str) -> Result<ControlPlaneEndpoint, ApiError> {
+    parse_endpoint(raw, DEFAULT_GRPC_PORT)
+}
+
+fn parse_endpoint(
+    raw: &str,
+    default_port: &str,
+) -> Result<ControlPlaneEndpoint, ApiError> {
     let invalid = |reason: &str| {
         ApiError::BadRequest(format!("invalid server_url: {reason}"))
     };
+    if raw.chars().any(char::is_control) {
+        return Err(invalid("control characters are not allowed"));
+    }
     let value = raw.trim();
     if value.is_empty() {
         return Err(invalid("must not be empty"));
@@ -438,15 +446,11 @@ fn parse_server_url(raw: &str) -> Result<ControlPlaneEndpoint, ApiError> {
         let Some((host, tail)) = rest.split_once(']') else {
             return Err(invalid("unterminated IPv6 literal"));
         };
-        if host.is_empty()
-            || !host
-                .chars()
-                .all(|ch| ch.is_ascii_hexdigit() || ch == ':' || ch == '.')
-        {
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(invalid("invalid IPv6 literal"));
         }
         let port = match tail {
-            "" => DEFAULT_GRPC_PORT.to_string(),
+            "" => default_port.to_string(),
             tail => {
                 let Some(port) = tail.strip_prefix(':') else {
                     return Err(invalid(
@@ -472,16 +476,21 @@ fn parse_server_url(raw: &str) -> Result<ControlPlaneEndpoint, ApiError> {
                 "host may only contain letters, digits, '.', '-' and '_'",
             ));
         }
-        if host.starts_with('.')
-            || host.ends_with('.')
-            || host.starts_with('-')
-            || host.contains("..")
+        if host.len() > 253
+            || host.split('.').any(|part| {
+                part.is_empty()
+                    || part.len() > 63
+                    || part.starts_with('-')
+                    || part.ends_with('-')
+            })
+            || (host.bytes().all(|c| c == b'.' || c.is_ascii_digit())
+                && host.parse::<std::net::Ipv4Addr>().is_err())
         {
             return Err(invalid("malformed host"));
         }
         let port = match port {
             Some(port) => parse_port(port)?,
-            None => DEFAULT_GRPC_PORT.to_string(),
+            None => default_port.to_string(),
         };
         (host.to_string(), port, false)
     };
@@ -526,7 +535,9 @@ fn san_covers_host(sans: &[String], host: &str) -> bool {
     let host_ip = host.parse::<std::net::IpAddr>().ok();
     sans.iter().any(|san| {
         let san = san.trim().to_ascii_lowercase();
-        if san == host {
+        if san == host
+            || (host_ip.is_none() && super::ssl::wildcard_covers(&san, &host))
+        {
             return true;
         }
         match (host_ip, san.parse::<std::net::IpAddr>().ok()) {
@@ -544,7 +555,8 @@ fn san_covers_host(sans: &[String], host: &str) -> bool {
 /// Returns `None` when the certificate names no DNS host at all — an IP-only
 /// certificate cannot be verified under a hostname.
 fn pick_tls_name(sans: &[String], common_name: Option<&str>) -> Option<String> {
-    let is_dns_name = |name: &str| name.parse::<std::net::IpAddr>().is_err();
+    let is_dns_name =
+        |name: &str| rustls::pki_types::DnsName::try_from(name).is_ok();
     let dns_sans: Vec<&str> = sans
         .iter()
         .map(|san| san.trim())
@@ -566,36 +578,6 @@ fn pick_tls_name(sans: &[String], common_name: Option<&str>) -> Option<String> {
         .find(|san| !san.eq_ignore_ascii_case("localhost"))
         .or_else(|| dns_sans.first())
         .map(|san| san.to_ascii_lowercase())
-}
-
-/// Builds the copy-paste installer command.
-///
-/// `ca_pem` is embedded as a here-document rather than referenced by path: the
-/// operator pastes one block into a fresh host, and the installer copies the
-/// file to `/etc/pingwaf/grpc-ca.pem` so the unit keeps working afterwards.
-fn install_command_for(
-    server_url: &str,
-    token: &str,
-    ca_pem: Option<&str>,
-    tls_name: Option<&str>,
-) -> String {
-    let mut flags = format!("--mode agent --server-url {server_url}");
-    if ca_pem.is_some() {
-        flags.push_str(&format!(" --server-ca-cert {CA_TEMP_PATH}"));
-    }
-    if let Some(name) = tls_name {
-        flags.push_str(&format!(" --server-tls-name {name}"));
-    }
-    flags.push_str(&format!(" --api-key {token}"));
-    let installer = super::fork_installer(option_env!("PINGWAF_RELEASE_TAG"));
-    let install = format!("{installer} {flags}");
-    match ca_pem {
-        Some(pem) => format!(
-            "cat > {CA_TEMP_PATH} <<'{CA_HEREDOC_DELIMITER}'\n{}\n{CA_HEREDOC_DELIMITER}\n{install}",
-            pem.replace("\r\n", "\n").trim_end()
-        ),
-        None => install,
-    }
 }
 
 /// The TLS facts an enrollment command needs, derived from the served
@@ -663,6 +645,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/agents", get(list))
         .route("/agents/enroll", post(enroll))
+        .route("/agent-package/{version}/{platform}", get(package::download))
         .route("/agents/{agent_id}", get(show).patch(update).delete(remove))
         .route("/agents/{agent_id}/site-entries", get(node_entries))
         .route("/agents/{agent_id}/sites", get(scope_options).put(update_sites))
@@ -791,77 +774,134 @@ async fn update_static_root(State(state): State<AppState>, current: AuthUser, Pa
 
 /// Permissions of the key an enrollment mints.
 ///
-/// Only `agent`, deliberately: the token is pasted into the install command,
-/// copied to the edge host and kept in its config, so it is the credential most
-/// likely to leak. `agent` covers registration, heartbeats and log shipping;
-/// anything more would hand the edge a control-plane credential. In particular
-/// `read` must not be added: `/mcp` accepts a `read` key as a console read
-/// grant, and the enrollment owner is always an administrator (see
-/// [`crate::mcp::auth`] for the scope narrowing that is the second line of
-/// defence).
+/// Only `agent`, deliberately. The same key downloads the archive and
+/// registers the agent. A read grant would allow console access via MCP.
 fn enroll_key_permissions() -> Vec<String> {
     vec![permission::AGENT.to_string()]
 }
 
-/// `POST /api/v1/agents/enroll` — mints an agent key and returns the command
-/// line that installs and starts a node with it.
-///
-/// The agent registers itself over gRPC on first connect, so running the command
-/// is all that is needed for the node to appear in the inventory.
+fn enrollment_endpoint(
+    config: &crate::config::ServerConfig,
+    origin: &ControlPlaneEndpoint,
+    explicit: Option<&str>,
+) -> Result<ControlPlaneEndpoint, ApiError> {
+    if let Some(url) = explicit {
+        return parse_server_url(url);
+    }
+    let scheme = if config.grpc_tls_enabled() {
+        "https"
+    } else {
+        "http"
+    };
+    let port = config
+        .grpc_addr
+        .rsplit_once(':')
+        .map(|(_, p)| p)
+        .unwrap_or(DEFAULT_GRPC_PORT);
+    let host = if origin.host.contains(':') {
+        format!("[{}]", origin.host)
+    } else {
+        origin.host.clone()
+    };
+    parse_server_url(&format!("{scheme}://{host}:{port}"))
+}
+
+fn grpc_enrollment_tls(
+    config: &crate::config::ServerConfig,
+    endpoint: &ControlPlaneEndpoint,
+    cert: Option<&control_plane_certificate::Model>,
+) -> EnrollmentTls {
+    let encrypted = endpoint.url.starts_with("https://");
+    let mut tls = if encrypted
+        && config.grpc_tls_enabled()
+        && config.grpc_tls_cert.is_none()
+    {
+        enrollment_tls(&endpoint.host, cert)
+    } else {
+        EnrollmentTls {
+            certificate_source: "unknown".into(),
+            certificate_sans: vec![],
+            server_ca_pem: None,
+            server_tls_name: None,
+            certificate_warning: Some(if encrypted {
+                "The gRPC endpoint uses a separate certificate or proxy. Verify its DNS name and system trust on the agent.".into()
+            } else {
+                "Plain HTTP sends the agent credential without TLS. Use only on a trusted, protected link.".into()
+            }),
+        }
+    };
+    if config
+        .grpc_addr
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback())
+    {
+        let warning = tls.certificate_warning.get_or_insert_with(String::new);
+        if !warning.is_empty() {
+            warning.push(' ');
+        }
+        warning.push_str("gRPC listens on loopback only. Remote nodes need a reachable proxy or tunnel. Confirm the gRPC URL before running.");
+    }
+    tls
+}
+
+/// POST /api/v1/agents/enroll. Complete all fallible command preparation
+/// before creating a persistent agent key.
 async fn enroll(
     State(state): State<AppState>,
     current: AuthUser,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Json(payload): Json<EnrollRequest>,
 ) -> Result<Response, ApiError> {
     require_write(&current)?;
-
     let name = non_empty(&payload.name).unwrap_or_else(|| {
         format!("agent-enrollment-{}", Utc::now().format("%Y%m%d-%H%M%S"))
     });
-    if name.len() > 100 {
+    if name.chars().count() > 100 || name.chars().any(char::is_control) {
         return Err(ApiError::BadRequest(
-            "name must be at most 100 characters".to_string(),
+            "name must be at most 100 characters without control characters"
+                .into(),
         ));
     }
-
-    // The operator may override the address (a reverse proxy, a different
-    // gRPC port, a name only the agents can resolve); otherwise it is derived
-    // from the dashboard host exactly as before.
-    let endpoint = match payload.server_url.as_deref() {
-        Some(raw) => parse_server_url(raw)?,
-        None => parse_server_url(&agent_server_url(&state, &headers))?,
-    };
-    let certificate = crate::api::system_tls::active_certificate(&state)
-        .await
-        .ok()
-        .flatten();
-    let tls = enrollment_tls(&endpoint.host, certificate.as_ref());
-    // A rejected endpoint must never leave a permanent, undisclosed key.
+    let origin = package::console_origin(&state, &headers, &uri)?;
+    let endpoint = enrollment_endpoint(
+        &state.config,
+        &origin,
+        payload.server_url.as_deref(),
+    )?;
+    let certificate =
+        crate::api::system_tls::active_certificate(&state).await?;
+    if endpoint.url.starts_with("https://") {
+        check_grpc_certificate(
+            state.grpc_certificate_id.get(),
+            certificate.as_ref(),
+        )?;
+    }
+    let panel_tls = (origin.url.starts_with("https://")
+        && state.control_tls.is_enabled()
+        && !package::forwarded_https(&state, &headers))
+    .then(|| enrollment_tls(&origin.host, certificate.as_ref()));
+    let tls =
+        grpc_enrollment_tls(&state.config, &endpoint, certificate.as_ref());
+    let (agent_package, install_command) =
+        package::prepare(&origin, panel_tls.as_ref(), &endpoint, &tls)?;
     let (model, token) =
         mint_key(&state, current.id, name, enroll_key_permissions(), None)
             .await?;
-    let install_command = install_command_for(
-        &endpoint.url,
-        &token,
-        tls.server_ca_pem.as_deref(),
-        tls.server_tls_name.as_deref(),
-    );
-
     tracing::info!(
         key_id = %model.id,
         requested_by = %current.id,
         server_url = %endpoint.url,
         certificate_source = %tls.certificate_source,
-        tls_name = tls.server_tls_name.as_deref().unwrap_or_default(),
         "agent enrollment created"
     );
-
     Ok((
         StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "private, no-store")],
         Json(EnrollResponse {
             key_id: model.id,
             token,
+            agent_package,
             server_url: endpoint.url,
             install_command,
             certificate_source: tls.certificate_source,
@@ -874,7 +914,20 @@ async fn enroll(
         .into_response())
 }
 
-/// Best-effort gRPC endpoint for the agent to dial.
+fn check_grpc_certificate(
+    loaded: Option<&Uuid>,
+    active: Option<&control_plane_certificate::Model>,
+) -> Result<(), ApiError> {
+    if loaded.is_some() && loaded != active.map(|cert| &cert.id) {
+        return Err(ApiError::Conflict(
+            "The console certificate has changed. Reload the gRPC listener by restarting the control plane before enrolling an agent.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Legacy endpoint used by tunnel pairing. Enrollment instead derives the
+/// gRPC scheme from the listener and resolves the download origin separately.
 ///
 /// The control plane only knows its bind address (`0.0.0.0:9090`), which is not
 /// routable from another server, so the port is combined with the host the
@@ -2105,8 +2158,7 @@ mod tests {
         }
     }
 
-    /// The enrollment key is handed to the edge node (install command, agent
-    /// config, shell history, `ps`), so it must carry `agent` and nothing else.
+    /// The enrollment key on the edge should only grant agent permission.
     /// A `read` bit here used to turn the data-plane credential into a console
     /// read grant through `/mcp` (see `mcp::auth::key_principal`).
     #[test]
@@ -2165,7 +2217,7 @@ mod tests {
     }
 
     #[test]
-    fn enrollment_scheme_follows_the_browser() {
+    fn tunnel_pairing_scheme_follows_the_browser() {
         // A trusted TLS-terminating proxy is authoritative about the scheme.
         assert_eq!(
             request_scheme(
@@ -2490,6 +2542,14 @@ mod tests {
             "https://-example.com",
             "https://[::1",
             "https://[zzzz]",
+            "https://[1234]",
+            "https://[fe80:::1]",
+            "https://[1:2:3:4:5:6:7:8:9]",
+            "https://[::ffff:500.0.0.1]",
+            "https://a.-example.org",
+            "https://a-.example.org",
+            "https://127.0.0.300",
+            "https://example.org\n",
         ] {
             assert!(parse_server_url(raw).is_err(), "must reject {raw:?}");
         }
@@ -2623,35 +2683,50 @@ mod tests {
     }
 
     #[test]
-    fn the_command_embeds_the_ca_only_when_it_is_needed() {
-        let plain = install_command_for(
-            "https://waf.example.com:9090",
-            "pwk_test",
-            None,
-            None,
-        );
-        assert_eq!(
-            plain,
-            format!("{} --mode agent --server-url https://waf.example.com:9090 --api-key pwk_test",
-                crate::api::fork_installer(option_env!("PINGWAF_RELEASE_TAG")))
-        );
-
-        let pinned = install_command_for(
-            "https://waf.example.com:9090",
-            "pwk_test",
-            Some("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"),
-            Some("pingwaf"),
-        );
-        assert!(pinned.starts_with(&format!(
-            "cat > {CA_TEMP_PATH} <<'{CA_HEREDOC_DELIMITER}'\n"
-        )));
-        assert!(pinned.contains("--server-ca-cert /tmp/pingwaf-cp-ca.pem"));
-        assert!(pinned.contains("--server-tls-name pingwaf"));
-        assert!(pinned.contains("--api-key pwk_test"));
-        // The heredoc body ends before the delimiter, then the installer runs.
+    fn enrollment_detects_certificate_rotation_before_minting_a_key() {
+        let cert = cert_model(tls_source::SELF_SIGNED, &["localhost"], None);
+        assert!(check_grpc_certificate(None, Some(&cert)).is_ok());
+        assert!(check_grpc_certificate(Some(&cert.id), Some(&cert)).is_ok());
+        assert!(check_grpc_certificate(Some(&cert.id), None).is_err());
         assert!(
-            pinned.contains(&format!("\n{CA_HEREDOC_DELIMITER}\ncurl -fsSL "))
+            check_grpc_certificate(Some(&Uuid::new_v4()), Some(&cert)).is_err()
         );
-        assert!(!pinned.ends_with('\n'));
+    }
+
+    #[test]
+    fn enrollment_uses_grpc_listener_without_changing_explicit_defaults() {
+        let mut config = crate::config::ServerConfig::default();
+        config.grpc_addr = "127.0.0.1:9091".into();
+        let origin = endpoint("https://[2001:db8::1]:9080");
+        let auto = enrollment_endpoint(&config, &origin, None).unwrap();
+        assert_eq!(auto.url, "https://[2001:db8::1]:9091");
+        let explicit = enrollment_endpoint(
+            &config,
+            &origin,
+            Some("https://proxy.example"),
+        )
+        .unwrap();
+        assert_eq!(explicit.url, "https://proxy.example:9090");
+        let cert = cert_model(tls_source::SELF_SIGNED, &["localhost"], None);
+        let tls = grpc_enrollment_tls(&config, &auto, Some(&cert));
+        assert!(tls.certificate_warning.unwrap().contains("loopback"));
+        assert!(tls.server_ca_pem.is_some());
+        config.grpc_tls_cert = Some("separate.pem".into());
+        assert!(grpc_enrollment_tls(&config, &auto, Some(&cert))
+            .server_ca_pem
+            .is_none());
+        config.grpc_tls_mode = crate::config::GrpcTlsMode::Off;
+        let plain = enrollment_endpoint(&config, &origin, None).unwrap();
+        assert_eq!(plain.url, "http://[2001:db8::1]:9091");
+        let tls = grpc_enrollment_tls(&config, &plain, Some(&cert));
+        assert!(tls.server_ca_pem.is_none() && tls.server_tls_name.is_none());
+    }
+
+    #[test]
+    fn wildcard_matches_one_label_but_never_becomes_a_tls_argument() {
+        let sans = vec!["*.example.org".to_string(), "bad name".to_string()];
+        assert!(san_covers_host(&sans, "a.example.org"));
+        assert!(!san_covers_host(&sans, "a.b.example.org"));
+        assert_eq!(pick_tls_name(&sans, None), None);
     }
 }

@@ -433,7 +433,7 @@ fn split_domains(value: &str) -> Vec<String> {
 /// hostname `host` under the usual single-label rule: a certificate wildcard
 /// covers exactly one label, never `a.b.example.com`. Both inputs are already
 /// lower-cased.
-fn wildcard_covers(cert: &str, host: &str) -> bool {
+pub(super) fn wildcard_covers(cert: &str, host: &str) -> bool {
     let Some(parent) = cert.strip_prefix("*.") else {
         return false;
     };

@@ -46,6 +46,12 @@ for) with `PINGWAF_CONFIG=/etc/pingwaf/pingwaf.toml` set in the unit;
 
 ### The agent-only build (`pingwaf-agent`)
 
+The native panel's **Add node** flow supplies the verified archive to
+`install.sh --mode agent --agent-bundle-dir DIR --api-key-stdin` together
+with the exact release tag and gRPC options. It reads one line from a pipe
+and writes a restricted `agent.key` referenced by `agent.api_key_file`.
+The standalone online installer and the existing upgrade commands are separate.
+
 Releases also ship `pingwaf-agent`, built from the same source with the
 control plane compiled out (`--bin pingwaf-agent --features edge`). It is the
 data plane and nothing else: no PostgreSQL, no REST API, no embedded

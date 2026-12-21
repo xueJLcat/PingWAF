@@ -8,6 +8,14 @@ PingWAF entries are listed first. The `pingap` history below the divider is
 inherited from the upstream proxy that provides PingWAF's data plane; it is kept
 verbatim for reference and attribution, and is not maintained here.
 
+## Local changes based on PingWAF 0.33.39
+
+Native Linux AMD64 builds can embed their matching agent package. Add node
+downloads only that archive from the authenticated console, verifies SHA-256
+and prompts for the agent key separately. The installer checks the edge build
+and restores prior agent files on failure. Existing registration and upgrade
+protocols are unchanged. See [node enrollment](docs/api.md#post-agentsenroll).
+
 ## Local changes based on PingWAF 0.33.36
 
 Keep the fork's native release feed for both update commands. Publish the

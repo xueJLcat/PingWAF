@@ -35,6 +35,9 @@ pub struct AppState {
     /// Certificate the dashboard's own HTTPS listener presents. Shared with
     /// the listener so an upload takes effect without a restart.
     pub control_tls: Arc<ControlPlaneTls>,
+    /// The shared certificate gRPC actually loaded. HTTP can rotate it live,
+    /// but gRPC keeps its startup identity until the next restart.
+    pub(crate) grpc_certificate_id: Arc<std::sync::OnceLock<uuid::Uuid>>,
     /// Self-protection of the 9080 listener: access log, IP allowlist, WAF.
     pub protection: Arc<SelfProtection>,
 }
@@ -53,6 +56,7 @@ impl AppState {
             agents,
             es: None,
             cache_status: CacheStatusRegistry::new(),
+            grpc_certificate_id: Default::default(),
             control_tls: Arc::new(ControlPlaneTls::new(false)),
             protection: Arc::new(SelfProtection::new()),
         }
@@ -74,6 +78,7 @@ impl AppState {
             agents,
             es: None,
             cache_status,
+            grpc_certificate_id: Default::default(),
             control_tls: Arc::new(ControlPlaneTls::new(false)),
             protection: Arc::new(SelfProtection::new()),
         }

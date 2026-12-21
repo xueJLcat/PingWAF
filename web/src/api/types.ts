@@ -1567,10 +1567,11 @@ export interface AgentCommandResult {
 
 /** `api::agents::EnrollRequest` */
 export interface AgentEnrollRequest {
+  /** Label for the API key, independent of the registered node's hostname. */
   name?: string
   /**
-   * Control-plane address the agent dials. Omitted, the server derives it from
-   * the dashboard host; and the configured gRPC port.
+   * Omit to use the console host and configured gRPC port. An explicit URL
+   * without a port retains the historical default of 9090.
    */
   server_url?: string
 }
@@ -1578,15 +1579,17 @@ export interface AgentEnrollRequest {
 /** `api::agents::EnrollResponse` — the token is returned once and never stored. */
 export interface AgentEnrollResponse {
   key_id: string
-  /** Already embedded in `install_command`; the console does not show it. */
+  /** Copied separately for a packaged install. Never persist the response. */
   token: string
   server_url: string
-  /**
-   * Multi-line when the control plane serves a self-signed certificate: it
-   * writes the trust anchor before running the installer, so the pasted block
-   * works on a fresh host without extra flags.
-   */
+  /** Legacy responses include the key in the command and omit agent_package. */
   install_command: string
+  agent_package?: {
+    version: string
+    platform: string
+    sha256: string
+    origin: string
+  }
   /** `self_signed`, `uploaded`, or `unknown` (no stored certificate). */
   certificate_source: string
   /** Subject alternative names of the served certificate. */

@@ -210,6 +210,8 @@ SERVER_URL=""
 SERVER_CA_CERT=""
 SERVER_TLS_NAME=""
 API_KEY=""
+AGENT_BUNDLE_DIR=""
+API_KEY_STDIN=false
 # One-time tunnel pairing token (tunnel mode). Never echoed back.
 TUNNEL_TOKEN=""
 TUNNEL_TOKEN_FILE=""
@@ -259,6 +261,9 @@ Options:
                            the certificate has no SAN for the URL host (agent
                            mode, requires a release that knows the flag)
   --api-key KEY            Agent enrollment token (agent mode)
+  --agent-bundle-dir DIR   Install from a verified control-plane bundle only
+                           (Linux amd64, --mode agent, --version, --server-url)
+  --api-key-stdin          Read one enrollment key from stdin for that bundle
   --token TOKEN            One-time tunnel pairing token (tunnel mode)
   --token-file PATH        Read the pairing token from a file instead of
                            --token (keeps it out of `ps`)
@@ -341,6 +346,8 @@ while [[ $# -gt 0 ]]; do
         --server-ca-cert) require_value "$1" "${2:-}"; SERVER_CA_CERT="$2"; PARAMS_GIVEN=true; shift 2 ;;
         --server-tls-name) require_value "$1" "${2:-}"; SERVER_TLS_NAME="$2"; PARAMS_GIVEN=true; shift 2 ;;
         --api-key)        require_value "$1" "${2:-}"; API_KEY="$2"; PARAMS_GIVEN=true; shift 2 ;;
+        --agent-bundle-dir) require_value "$1" "${2:-}"; AGENT_BUNDLE_DIR="$2"; PARAMS_GIVEN=true; shift 2 ;;
+        --api-key-stdin)  API_KEY_STDIN=true; PARAMS_GIVEN=true; shift ;;
         --token)          require_value "$1" "${2:-}"; TUNNEL_TOKEN="$2"; PARAMS_GIVEN=true; shift 2 ;;
         --token-file)     require_value "$1" "${2:-}"; TUNNEL_TOKEN_FILE="$2"; PARAMS_GIVEN=true; shift 2 ;;
         --socks5-proxy)   require_value "$1" "${2:-}"; SOCKS5_PROXY="$2"; PARAMS_GIVEN=true; shift 2 ;;
@@ -358,6 +365,18 @@ while [[ $# -gt 0 ]]; do
         *)                fatal "Unknown option: $1 (use --help for usage)" ;;
     esac
 done
+
+# A control-plane bundle is self-contained. Never infer its identity, key or
+# trust settings from an earlier installation or a caller's environment.
+if [[ -n "$AGENT_BUNDLE_DIR" || "$API_KEY_STDIN" == true ]]; then
+    [[ -n "$AGENT_BUNDLE_DIR" && "$API_KEY_STDIN" == true && "$MODE" == agent &&
+       -n "$VERSION" && "$VERSION" != latest && -n "$SERVER_URL" ]] ||
+        fatal "A local bundle requires --mode agent, --agent-bundle-dir, --version, --server-url and --api-key-stdin."
+    [[ "$SKIP_SYSTEMD" == false && "$INTERACTIVE" != true && ! -t 0 &&
+       -z "$API_KEY${PINGWAF_API_KEY:-}${PINGWAF_API_KEY_FILE:-}" ]] ||
+        fatal "A local bundle requires systemd and a single key supplied by pipe, without alternate key options."
+    unset PINGWAF_SERVER_CA_CERT PINGWAF_SERVER_TLS_NAME
+fi
 
 # Environment variable fallbacks. The defaults are applied *after* the prompts,
 # so an unanswered question can fall back to them while an explicit flag wins.
@@ -636,6 +655,58 @@ allocator_env_lines() {
     eager="$(allocator_eager_commit_for "$ceiling")"
     printf '%s\n' "$(systemd_env MIMALLOC_ARENA_RESERVE "$reserve")"
     printf '%s\n' "$(systemd_env MIMALLOC_ARENA_EAGER_COMMIT "$eager")"
+}
+
+# Both download paths install the same service definition.
+render_service_unit() {
+    cat <<EOF
+[Unit]
+Description=PingWAF - High Performance Web Application Firewall
+Documentation=https://github.com/${REPO}
+${unit_after}
+${unit_wants}
+
+[Service]
+Type=simple
+User=pingwaf
+Group=pingwaf
+ExecStart=${exec_start}
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+${agent_env}
+# mimalloc's first arena is created before allocator_tune::apply(); without
+# these a small host keeps the 1 GiB default even though the startup log
+# prints the adaptive value.
+${allocator_env}
+# Log level; the default keeps sqlx's per-statement log out of the way:
+Environment=RUST_LOG=info,sqlx=warn
+# Instance secrets (PINGWAF_SECRET_KEY) live in a 0600 file; the leading dash
+# keeps the unit working when the file does not exist (e.g. an agent node).
+EnvironmentFile=-${CONFIG_DIR}/pingwaf.env
+
+# The data plane binds 80/443 while running as the unprivileged pingwaf user.
+# Ambient capabilities are the only form that survives NoNewPrivileges=true;
+# the bounding set is narrowed to the same bit so nothing else can be regained.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=${DATA_DIR} ${CONFIG_DIR}
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
 }
 
 validate_install_values() {
@@ -926,7 +997,7 @@ AGENT_TLS_NAME_GIVEN=false; [[ -n "$SERVER_TLS_NAME" ]] && AGENT_TLS_NAME_GIVEN=
 # Agents and tunnel connectors talk to the control plane, never to PostgreSQL.
 if [[ "$MODE" == "agent" || "$MODE" == "tunnel" ]]; then
     SERVER_URL="${SERVER_URL:-http://127.0.0.1:9090}"
-    if [[ "$MODE" == "agent" && -z "$API_KEY" ]]; then
+    if [[ "$MODE" == "agent" && -z "$API_KEY" && "$API_KEY_STDIN" == false ]]; then
         warn "No --api-key given: start the agent with PINGWAF_API_KEY set, or it cannot register."
     fi
     if [[ "$MODE" == "tunnel" && -z "$TUNNEL_TOKEN" && -z "$TUNNEL_TOKEN_FILE" ]]; then
@@ -988,6 +1059,237 @@ ARCH="$(detect_arch)"
 PLATFORM="${OS}/${ARCH}"
 
 info "Detected platform: ${PLATFORM}"
+
+# Stage the [agent] changes together. The secret travels on a separate file
+# descriptor and is never a shell argument, environment variable or log field.
+prepare_bundle_config() {
+    python3 -I - "$bundle_work" "$CONFIG_DIR" "$DATA_DIR" "$SERVER_URL" \
+        "$SERVER_TLS_NAME" "$SERVER_CA_CERT" "$DRY_RUN" 3<&0 <<'PY'
+import json, os, re, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+work, config, data = map(Path, sys.argv[1:4])
+url, name, ca, dry = sys.argv[4:]
+try:
+    endpoint = urlsplit(url)
+    if (not endpoint.port or not endpoint.hostname
+            or not re.fullmatch(r'https?://(?:[A-Za-z0-9_.-]+|\[[0-9a-fA-F:.]+\]):[0-9]{1,5}', url)
+            or (name and not re.fullmatch(r'[A-Za-z0-9_.-]+', name))
+            or (endpoint.scheme != "https" and (ca or name))):
+        raise ValueError()
+except ValueError:
+    sys.exit("Invalid bundle gRPC endpoint or TLS options.")
+key = os.fdopen(3, 'rb').readline(128)
+if not re.fullmatch(rb'pwk_[0-9a-f]{64}\n', key):
+    sys.exit("Expected one valid agent enrollment key on stdin.")
+if dry == "true":
+    sys.exit(0)
+file = config / "pingwaf.toml"
+fields = {"server_url": url, "api_key_file": str(config / "agent.key")}
+if ca:
+    fields["server_ca_cert"] = str(config / "grpc-ca.pem")
+if name:
+    fields["server_tls_name"] = name
+managed = {"server_url", "api_key", "api_key_file", "server_ca_cert", "server_tls_name"}
+if file.exists():
+    # Leave operator options and comments intact. Refuse unfamiliar layouts
+    # unless reparsing proves that only the intended settings changed.
+    try:
+        import tomllib
+    except ImportError:
+        sys.exit("Updating an existing TOML file requires Python 3.11 or newer.")
+    text = file.read_text(encoding="utf-8")
+    try:
+        expected = tomllib.loads(text)
+    except ValueError:
+        sys.exit("Invalid existing TOML configuration.")
+    agent = expected.get("agent")
+    if not isinstance(agent, dict):
+        sys.exit("Existing configuration has no [agent] section.")
+    for field in managed:
+        agent.pop(field, None)
+    agent.update(fields)
+    if "cache_dir" not in agent:
+        fields["cache_dir"] = agent["cache_dir"] = str(data / "cache")
+    lines, inside = [], False
+    for line in text.splitlines(keepends=True):
+        if line.lstrip().startswith("["):
+            inside = bool(re.fullmatch(r'\s*\[agent\]\s*(?:#.*)?\s*', line))
+            if inside:
+                lines.append(line.rstrip("\r\n") + "\n")
+                lines.extend(f"{k} = {json.dumps(v)}\n" for k, v in fields.items())
+                continue
+        if not inside or line.partition("=")[0].strip() not in managed:
+            lines.append(line)
+    output = "".join(lines)
+    try:
+        if tomllib.loads(output) != expected:
+            raise ValueError()
+    except ValueError:
+        sys.exit("Cannot safely update the existing [agent] section.")
+else:
+    fields["cache_dir"] = str(data / "cache")
+    output = "[agent]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in fields.items())
+(work / "pingwaf.toml").write_text(output, encoding="utf-8")
+(work / "agent.key").write_bytes(key)
+PY
+}
+
+# Restore only files touched by this attempt. In particular, never remove a
+# previous key file at an operator-supplied path or restart the control plane.
+finish_agent_bundle() {
+    local rc=$? target base restore failed=false
+    trap - EXIT
+    if ((rc != 0)); then
+        error "Local agent installation failed." || true
+        if [[ "$bundle_restarted" == true ]]; then
+            systemctl stop "$SERVICE_NAME" || failed=true
+        fi
+        if [[ "$bundle_new_enable" == true ]]; then
+            systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || failed=true
+        fi
+        for target in "${bundle_changed[@]}"; do
+            base=${target##*/}
+            if [[ -n "$bundle_backup" && -f "$bundle_backup/$base" ]]; then
+                restore=$(mktemp "$target.XXXXXXXX") && cp -p "$bundle_backup/$base" "$restore" &&
+                    mv -fT "$restore" "$target" || failed=true
+            else
+                rm -f -- "$target" || failed=true
+            fi
+        done
+        if [[ "$bundle_restarted" == true || "$bundle_new_enable" == true ]]; then
+            systemctl daemon-reload || failed=true
+            if [[ "$bundle_restarted" == true && "$bundle_active" == true ]]; then
+                systemctl start "$SERVICE_NAME" || failed=true
+            fi
+        fi
+        if [[ "$failed" == true ]]; then error "Recovery incomplete. Check the agent service and backup."; fi
+    fi
+    if [[ -n "$bundle_tmp" ]]; then rm -f -- "$bundle_tmp"; fi
+    rm -rf -- "$bundle_work"
+    exit "$rc"
+}
+
+install_agent_bundle() {
+    local tool file digest banner target base unit=/etc/systemd/system/pingwaf-agent.service
+    local exec_start="$INSTALL_DIR/$BINARY_NAME agent" agent_env allocator_env
+    local unit_after="After=network-online.target" unit_wants="Wants=network-online.target"
+    local -a files=("$INSTALL_DIR/$BINARY_NAME" "$CONFIG_DIR/pingwaf.toml" "$CONFIG_DIR/agent.key")
+    [[ "$PLATFORM" == linux/amd64 && "$VERSION" == pwlocal.* ]] ||
+        fatal "Local agent bundles require Linux amd64 and a pinned pwlocal version."
+    for tool in python3 sha256sum cmp install mktemp; do
+        has "$tool" || fatal "Missing bundle tool: $tool"
+    done
+    [[ -d "$AGENT_BUNDLE_DIR" && ! -L "$AGENT_BUNDLE_DIR" ]] || fatal "Invalid agent bundle directory."
+    for file in install.sh pingwaf-agent AGENT-INFO; do
+        [[ -s "$AGENT_BUNDLE_DIR/$file" && -f "$AGENT_BUNDLE_DIR/$file" && ! -L "$AGENT_BUNDLE_DIR/$file" ]] ||
+            fatal "Missing or invalid bundle file: $file"
+    done
+    cmp -s "$AGENT_BUNDLE_DIR/install.sh" "$0" || fatal "Installer does not match the agent bundle."
+    umask 077
+    bundle_changed=()
+    bundle_restarted=false bundle_new_enable=false bundle_enabled=false bundle_active=false
+    bundle_tmp="" bundle_backup=""
+    bundle_work=$(mktemp -d)
+    trap finish_agent_bundle EXIT
+    install -m 0700 "$AGENT_BUNDLE_DIR/$BINARY_NAME" "$bundle_work/$BINARY_NAME"
+    digest=$(sha256sum < "$bundle_work/$BINARY_NAME")
+    printf 'version=%s\nplatform=%s\nsha256=%s\n' "$VERSION" "$PLATFORM" "${digest%% *}" |
+        cmp -s - "$AGENT_BUNDLE_DIR/AGENT-INFO" || fatal "Bundle version, platform, format or SHA-256 mismatch."
+    banner=$("$bundle_work/$BINARY_NAME" --version </dev/null 2>/dev/null) || fatal "Cannot execute the bundled agent."
+    [[ "$banner" =~ ^pingwaf-agent\ [0-9]+\.[0-9]+\.[0-9]+\ \(.+,\ edge\)$ ]] ||
+        fatal "Expected a PingWAF edge binary."
+    if [[ -n "$SERVER_CA_CERT" ]]; then
+        [[ -s "$SERVER_CA_CERT" && -f "$SERVER_CA_CERT" && ! -L "$SERVER_CA_CERT" ]] || fatal "Invalid server CA file."
+        install -m 0600 "$SERVER_CA_CERT" "$bundle_work/grpc-ca.pem"
+        files+=("$CONFIG_DIR/grpc-ca.pem")
+    fi
+    if [[ "$DRY_RUN" == true ]]; then
+        prepare_bundle_config
+        success "Dry run: verified local $VERSION $PLATFORM agent bundle. No service changes."
+        return
+    fi
+    [[ $EUID == 0 ]] || fatal "Run the local bundle installer with sudo."
+    for tool in systemctl journalctl cp mv grep id sleep; do has "$tool" || fatal "Missing service tool: $tool"; done
+    [[ $(systemctl show -p LoadState --value pingwaf.service) == not-found ]] ||
+        fatal "Existing pingwaf.service or unavailable systemd. Use a dedicated agent host."
+    [[ ! -L "$CONFIG_DIR" && ! -L "$DATA_DIR" && ! -L "$DATA_DIR/cache" && ! -L "$DATA_DIR/certs" &&
+       ! -L "$unit" && ! -L "$CONFIG_DIR/pingwaf.toml" ]] ||
+        fatal "Refusing redirected installation paths."
+    if [[ -f "$unit" ]]; then
+        grep -Fxq "ExecStart=$exec_start" "$unit" && grep -Fq "PINGWAF_CONFIG=$CONFIG_DIR/pingwaf.toml" "$unit" ||
+            fatal "Cannot replace a custom agent unit."
+        systemctl is-active --quiet "$SERVICE_NAME" && bundle_active=true
+        systemctl is-enabled --quiet "$SERVICE_NAME" && bundle_enabled=true
+    else
+        [[ $(systemctl show -p LoadState --value "$SERVICE_NAME.service") == not-found ]] ||
+            fatal "A managed agent service is already installed elsewhere."
+        files+=("$unit")
+        agent_env=$(systemd_env PINGWAF_CONFIG "$CONFIG_DIR/pingwaf.toml")
+        allocator_env=$(allocator_env_lines)
+        render_service_unit > "$bundle_work/$SERVICE_NAME.service"
+    fi
+    prepare_bundle_config
+    if ! id -u pingwaf >/dev/null 2>&1; then
+        has useradd || fatal "Missing useradd for the pingwaf service account."
+        useradd -r -U -d "$DATA_DIR" -s /usr/sbin/nologin pingwaf
+    fi
+    [[ $(id -u pingwaf) =~ ^[1-9][0-9]*$ && $(id -gn pingwaf) == pingwaf ]] ||
+        fatal "Expected an unprivileged pingwaf service account with primary group pingwaf."
+    [[ -d "$CONFIG_DIR" ]] || install -d -m 0750 -o root -g pingwaf "$CONFIG_DIR"
+    for target in "$DATA_DIR" "$DATA_DIR/cache" "$DATA_DIR/certs"; do
+        [[ -d "$target" ]] || install -d -m 0750 -o pingwaf -g pingwaf "$target"
+    done
+    for target in "${files[@]}"; do
+        [[ ! -L "$target" && ( ! -e "$target" || -f "$target" ) ]] || fatal "Unexpected file type: $target"
+        if [[ -f "$target" ]]; then
+            if [[ -z "$bundle_backup" ]]; then
+                bundle_backup=$(mktemp -d "$CONFIG_DIR/agent-backup.XXXXXXXX")
+                info "Previous agent files: $bundle_backup"
+            fi
+            cp -p "$target" "$bundle_backup/"
+        fi
+    done
+    for target in "${files[@]}"; do
+        base=${target##*/}
+        bundle_tmp=$(mktemp "$target.XXXXXXXX")
+        case "$target" in
+            "$unit") install -m 0600 "$bundle_work/$base" "$bundle_tmp" ;;
+            "$INSTALL_DIR/$BINARY_NAME") install -m 0755 "$bundle_work/$base" "$bundle_tmp" ;;
+            *) install -m 0640 -g pingwaf "$bundle_work/$base" "$bundle_tmp" ;;
+        esac
+        mv -fT "$bundle_tmp" "$target"
+        bundle_tmp=""
+        bundle_changed+=("$target")
+    done
+    systemctl daemon-reload
+    if [[ "$bundle_enabled" == false ]]; then
+        bundle_new_enable=true
+        systemctl enable "$SERVICE_NAME" >/dev/null
+    fi
+    bundle_restarted=true
+    systemctl restart "$SERVICE_NAME"
+    local invocation
+    invocation=$(systemctl show -p InvocationID --value "$SERVICE_NAME")
+    [[ "$invocation" =~ ^[0-9a-f]{32}$ ]] || fatal "Cannot identify the new agent service invocation."
+    for _ in {1..60}; do
+        if journalctl --no-pager "_SYSTEMD_INVOCATION_ID=$invocation" 2>/dev/null |
+            grep -F "Registered with control plane" >/dev/null &&
+            systemctl is-active --quiet "$SERVICE_NAME" &&
+            [[ $(systemctl show -p InvocationID --value "$SERVICE_NAME") == "$invocation" ]]; then
+            success "Agent $VERSION registered. Check site delivery in the console."
+            return
+        fi
+        sleep 1
+    done
+    fatal "Registration was not confirmed. Check the gRPC endpoint and agent journal."
+}
+
+if [[ -n "$AGENT_BUNDLE_DIR" ]]; then
+    install_agent_bundle
+    exit 0
+fi
 
 if [[ "$DRY_RUN" == "true" ]]; then
     print_plan_summary
@@ -1754,55 +2056,7 @@ $(systemd_env PINGWAF_TLS_ENABLED "true")"
 
     # The unit can carry the agent enrollment key (upgrade path), so it is
     # written private (0600) and only readable by root.
-    (umask 077; $cmd tee "$service_file" >/dev/null <<EOF
-[Unit]
-Description=PingWAF - High Performance Web Application Firewall
-Documentation=https://github.com/${REPO}
-${unit_after}
-${unit_wants}
-
-[Service]
-Type=simple
-User=pingwaf
-Group=pingwaf
-ExecStart=${exec_start}
-Restart=always
-RestartSec=5
-LimitNOFILE=65536
-${agent_env}
-# mimalloc's first arena is created before allocator_tune::apply(); without
-# these a small host keeps the 1 GiB default even though the startup log
-# prints the adaptive value.
-${allocator_env}
-# Log level; the default keeps sqlx's per-statement log out of the way:
-Environment=RUST_LOG=info,sqlx=warn
-# Instance secrets (PINGWAF_SECRET_KEY) live in a 0600 file; the leading dash
-# keeps the unit working when the file does not exist (e.g. an agent node).
-EnvironmentFile=-${CONFIG_DIR}/pingwaf.env
-
-# The data plane binds 80/443 while running as the unprivileged pingwaf user.
-# Ambient capabilities are the only form that survives NoNewPrivileges=true;
-# the bounding set is narrowed to the same bit so nothing else can be regained.
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-
-# Security hardening
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=${DATA_DIR} ${CONFIG_DIR}
-PrivateTmp=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-RestrictSUIDSGID=true
-LockPersonality=true
-UMask=0077
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    )
+    (umask 077; render_service_unit | $cmd tee "$service_file" >/dev/null) || return 1
     if ! $cmd chmod 600 "$service_file" 2>/dev/null; then
         warn "Could not chmod 600 ${service_file}; it may be readable by other local users."
     fi

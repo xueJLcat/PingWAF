@@ -133,6 +133,9 @@ fn bucket_for(
         // The hosted MCP endpoint lives outside `/api/v1` but performs the
         // same API-key verification, so it gets the same treatment.
         (_, "/mcp") => Some(("mcp", MCP)),
+        ("GET" | "HEAD", path) if path.starts_with("/agent-package/") => {
+            Some(("agent_package", AGENT_REGISTRATION))
+        }
         ("POST", "/auth/login")
         | ("POST", "/auth/passkey/login/begin")
         | ("POST", "/auth/passkey/login/finish") => Some(("login", LOGIN)),
@@ -324,6 +327,9 @@ mod tests {
 
     #[test]
     fn only_credential_endpoints_are_limited() {
+        for method in [axum::http::Method::GET, axum::http::Method::HEAD] {
+            assert!(bucket_for(&method, "/agent-package/version/linux-amd64.tar.xz").is_some());
+        }
         assert!(bucket_for(&axum::http::Method::POST, "/auth/login").is_some());
         assert!(bucket_for(
             &axum::http::Method::POST,

@@ -102,7 +102,7 @@ PINGWAF_CACHE_DIR="/var/lib/pingwaf/cache" \
 pingwaf agent
 ```
 
-Enrollment keys are created from the console (`POST /api/v1/agents/enroll` returns an install command that embeds the control plane's CA and a `--server-tls-name` when its self-signed certificate requires them, so the pasted block connects without extra flags). An empty `PINGWAF_API_KEY` is only valid for loopback auto-registration in all-in-one mode.
+On native builds, `POST /api/v1/agents/enroll` returns a command and a separate key. Verify both console and gRPC addresses, run the command in Bash and supply the key at the hidden prompt. The node verifies the matching Linux AMD64 package from the console. Missing packages fail without a GitHub fallback. An empty `PINGWAF_API_KEY` is only valid for loopback auto-registration in all-in-one mode.
 
 By default an agent receives all untagged sites belonging to its API key owner. Select a subset in **Manage sites**. Tagged sites in the same account follow tag matching in either scope. Exclude any dashboard site pointing to `127.0.0.1:9080` from edges without a local dashboard.
 

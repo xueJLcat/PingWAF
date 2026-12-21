@@ -16,6 +16,41 @@ import type {
   Page,
 } from './types'
 
+/** Reject paths, credentials and malformed bracketed IPs before minting a key. */
+export function isAgentEndpoint(value: string): boolean {
+  if (!/^https?:\/\/(?:\[[\da-fA-F:.]+\]|[a-zA-Z\d._-]+)(?::\d{1,5})?$/.test(value)) return false
+  try {
+    const url = new URL(value)
+    return url.port !== '0' && !/^[-.]|[.]$|\.\./.test(url.hostname)
+  } catch {
+    return false
+  }
+}
+
+// A 2xx from a proxy may contain an HTML page or a partial response. It is
+// unsafe to show that as a command or to silently issue a second key.
+function checkedEnrollment(data: AgentEnrollResponse): AgentEnrollResponse {
+  const nonempty = (s: unknown): s is string => typeof s === 'string' && s.trim().length > 0
+  const invalid = new Error('Invalid node enrollment response')
+  if (!nonempty(data?.key_id) || !nonempty(data.token) || /\s/.test(data.token) ||
+      !nonempty(data.install_command) || !nonempty(data.server_url) || !isAgentEndpoint(data.server_url) ||
+      !Array.isArray(data.certificate_sans) || !data.certificate_sans.every(nonempty) ||
+      !nonempty(data.certificate_source) ||
+      [data.server_ca_pem, data.server_tls_name, data.certificate_warning].some(v => v != null && typeof v !== 'string')) throw invalid
+
+  const pkg = data.agent_package
+  if (pkg === undefined) return data
+  if (!pkg || !nonempty(pkg.origin) || !isAgentEndpoint(pkg.origin) || !nonempty(pkg.version) ||
+      !nonempty(pkg.platform) || !nonempty(pkg.sha256) || !/^[a-f0-9]{64}$/i.test(pkg.sha256)) throw invalid
+  const origin = new URL(pkg.origin)
+  if (origin.protocol === 'http:' && !/^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(origin.hostname)) throw invalid
+
+  const visible = [data.install_command, data.server_url, pkg.origin, pkg.version, pkg.platform, pkg.sha256,
+    ...data.certificate_sans, data.certificate_warning, data.server_tls_name, data.server_ca_pem]
+  if (visible.some(value => value?.includes(data.token))) throw invalid
+  return data
+}
+
 /**
  * Agents — `/api/v1/agents`.
  *
@@ -75,7 +110,7 @@ export const agentsApi = {
 
   /** Mints an agent key and returns the command that brings a node online. */
   enroll: (data: AgentEnrollRequest = {}) =>
-    apiClient.post<AgentEnrollResponse>('/agents/enroll', data),
+    apiClient.post<AgentEnrollResponse>('/agents/enroll', data).then(checkedEnrollment),
 
   /**
    * Queues a command for the agent. Answers `202` immediately; `delivered` is

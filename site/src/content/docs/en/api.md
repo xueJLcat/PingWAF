@@ -140,5 +140,5 @@ Webhook notifications are configured with `PINGWAF_WEBHOOK_URL`, and the notific
 
 - **Review configuration changes** — list recorded summaries with `GET /config-versions`. Fetch a snapshot with `GET /config-versions/{id}`. To compare, find the previous version using the same scope and `before_id`.
 - **Undo removal of ZIP sites** — restore the local pre-restore backup from **Config versions** to recover the sites and their ZIP release history. For cross-installation recovery, use a deployment database backup. A downloaded `.pwb.json` contains ZIP digests only.
-- **Enroll edges from CI** — `POST /agents/enroll` returns the install command, so a provisioning pipeline never stores an API key itself.
+- **Enroll edges**. A native panel returns an install command, a separate key and `agent_package` via `POST /agents/enroll`. The node fetches the matching Linux AMD64 package from the panel. Pass the key via the hidden prompt or private stdin and keep the response out of logs.
 - **Ship logs** — poll `/logs/security` for blocked requests, or enable Elasticsearch shipping and query it directly.

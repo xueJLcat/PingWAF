@@ -110,7 +110,7 @@ Webhook 通知通过 `PINGWAF_WEBHOOK_URL` 配置，通知路由可以从控制�
 ## 自动化实践
 
 - **复查配置变更**。用 `GET /config-versions` 读取已记录版本的摘要，按相同作用域和 `before_id` 查找上一个版本。用 `GET /config-versions/{id}` 读取快照内容。
-- **在 CI 中纳管边缘节点** —— `POST /agents/enroll` 返回安装命令，因此流水线本身不需要保存 API Key。
+- **纳管边缘节点**。原生面板的 `POST /agents/enroll` 返回安装命令、单独的密钥与 `agent_package`。目标节点从面板下载同版本 Linux AMD64 包。密钥仅送至隐藏提示或受保护的标准输入，禁止记录响应。
 - **日志外送** —— 轮询 `/logs/security` 获取被拦截请求，或开启 Elasticsearch 上报后直接查询。
 
 ### 受管静态目录和重定向站点

@@ -295,11 +295,12 @@ the script resolved from your options.
 > The fork publishes a native Linux/amd64 archive and a SHA-256 sidecar in
 > xueJLcat/PingWAF Releases. The installer requires Python 3 and xz. In agent
 > mode it installs the archive's edge binary as `/usr/local/bin/pingwaf-agent`.
-> A packaged panel pins the installer script and the release to its own
-> `pwlocal.*` tag. Run `bash install.sh --dry-run --version 0.33.33-pwlocal.142.up333`
-> to preview the same release as `--version pwlocal.142.up333`.
-> A development panel uses the dev script and the fork's
-> Latest release. An unavailable platform or checksum stops installation.
+> Standalone online installation still accepts full and short release tags.
+> [Add node](user-guide.md#adding-an-edge-node) uses a separate, embedded
+> Linux AMD64 package. A native build packages the matching edge first and
+> passes `PINGWAF_RELEASE_TAG`, `PINGWAF_AGENT_PACKAGE` (absolute path) and
+> `PINGWAF_AGENT_SHA256` to the full build. Ordinary Cargo builds without
+> these inputs return 503 on enrollment. There is no GitHub fallback.
 >
 > The binaries are linked against the glibc of the runner that builds them
 > (Ubuntu 24.04, **glibc 2.39**), so they run on Debian 12+/Ubuntu 24.04+ and
@@ -632,9 +633,14 @@ the host agents dial, set `server_tls_name` to a SAN it does carry — the
 parameter requires 0.32.17 or newer; on older binaries, point the SAN name at
 the control plane in `/etc/hosts` instead.
 
-Create the enrollment key from the console's **Nodes → Add node** flow (or
-`POST /api/v1/agents/enroll`); it returns the install command. A generic
-**Settings → API Keys** key is also accepted. Both default to the untagged
+Use **Nodes → Add node** to obtain the command and separate agent key.
+The host needs Bash, curl with header-file support, GNU tar, xz, SHA-256,
+Python 3, systemd and journalctl. Updating an existing TOML file requires
+Python 3.11 or later. Configure the external console origin with
+`PINGWAF_PUBLIC_URL` when the forwarded host does not identify it.
+Download requires HTTPS except on loopback. The separate gRPC endpoint
+must be reachable. A manual setup may use **API Keys** with agent permission.
+Both default to the untagged
 sites of the key owner. Choose **Manage sites** to limit explicit assignments.
 Tagged sites in that account follow tag matching in either scope. Exclude any
 dashboard site pointing to `127.0.0.1:9080` from edges without a local dashboard.

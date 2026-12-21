@@ -278,6 +278,7 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
         es: es_client.clone(),
         cache_status: cache_status.clone(),
         control_tls: control_tls.clone(),
+        grpc_certificate_id: Default::default(),
         protection: Arc::new(api::self_protection::SelfProtection::new()),
     };
 
@@ -434,6 +435,7 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
                     &row.cert_pem,
                     &row.key_pem,
                 )?;
+                let _ = state.grpc_certificate_id.set(row.id);
                 tracing::info!(
                     %grpc_addr,
                     certificate_source = %source,

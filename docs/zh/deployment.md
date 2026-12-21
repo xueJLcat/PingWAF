@@ -58,7 +58,8 @@ curl -sk -o /dev/null -w '%{http_code}\n' https://localhost:9080/healthz   # 期
   管理员口令由安装器随机生成，且全新数据库在改密前拒绝一切写操作；仍建议用防火墙把 9080 限制在管理网，或用 TLS 反向代理暴露。
   `--listen-public` 只用于远程 agent 场景开放 9090。
 - **校验 release 校验和**：每个发布资产都有 `.sha256`；缺失、格式错误或不匹配时安装器直接退出，不会安装被篡改/截断的包。
-- **节点安装来源**：正式面板的“增加节点”命令按自身的 `pwlocal.*` 标签从 xueJLcat/PingWAF 获取安装脚本和原生发布包。开发构建使用 dev 脚本及 fork 的 Latest。当前原生包支持 Linux/amd64，需要 Python 3 和 xz。安装器核对 SHA-256 后，将包中的边缘程序安装至 `/usr/local/bin/pingwaf-agent`。
+- **节点安装来源**。原生面板的「节点 → 添加节点」从控制台下载内嵌的同版本 Linux AMD64 安装包。先核对来源、版本和 gRPC 地址，运行命令后在隐藏提示处粘贴单独复制的密钥。下载仅接受 HTTPS 或本机回环 HTTP。缺包时发钥前返回 503，不回退到 GitHub。独立在线安装及原升级入口保留。
+- **节点准备**。使用独立主机，需 Bash、支持从标准输入读请求头的 curl、GNU tar、xz、SHA-256、Python 3、systemd 和 journalctl。重装已有 TOML 需要 Python 3.11 或更新版本。核实控制台外部来源及 gRPC 代理或隧道，回环监听不可供异机直接连接。自签证书变更后需重启控制面让 gRPC 加载新证书，并更新原节点信任。
 - **随机管理员口令**：未提供 `--admin-password`/`PINGWAF_ADMIN_PASSWORD` 时生成随机口令并**只打印一次**（结束前保存好）；不再有内置默认口令。
 - **生成 `PINGWAF_SECRET_KEY`**：二进制安装器写入 `/etc/pingwaf/pingwaf.env`（`0600`，属主 `pingwaf`，systemd 通过
   `EnvironmentFile=-/etc/pingwaf/pingwaf.env` 读取）；compose 安装器写入 `.env`（`0600`）。升级时保留已有主密钥——静默轮换会使已密封的渠道/AI/备份凭据无法解密。
@@ -67,8 +68,7 @@ curl -sk -o /dev/null -w '%{http_code}\n' https://localhost:9080/healthz   # 期
   不超过 16 GiB 用 512 MiB，否则 1 GiB；仅 4 GiB 及以上开启 eager commit。原因是 mimalloc 在
   `allocator_tune::apply()` 之前就创建了第一个 arena，已存在的 arena 无法缩小。主机内存布局特殊时可用
   `systemctl edit pingwaf` 覆盖。
-- **已有配置优先**：如果 `/etc/pingwaf/pingwaf.toml` 已存在，安装器不会改写它，`--server-url` / `--api-key`
-  不会生效；agent 模式以文件为准。以启动日志里的 `server_url=...` 为准，需要变更时编辑 `[agent]` 后重启。
+- **已有节点**。保留原密钥与主机名，使用原有升级流程。重新发钥可能注册新身份。内嵌安装器备份并更新 `[agent]` 的连接和信任设置，通过 `api_key_file` 引用受限文件。注册失败会尝试恢复原文件和服务，需核对心跳、站点范围及配置回执。
 - **Agent 站点范围**：新建 agent 默认 `site_scope = "all"`，会收到**密钥所属账号的全部无标签站点**；可在 agent 的
   **管理站点** 中改为 `selected` 指定站点，或在站点上配置 `target_tags` 按标签下发。同一账号内，
   标签匹配优先于手动选择。控制面自身的控制台站点（通常上游为 `127.0.0.1:9080`）也在默认范围内，边缘节点上

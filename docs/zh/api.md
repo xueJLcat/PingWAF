@@ -1,5 +1,7 @@
 # PingWAF REST API 参考（关键章节中文镜像）
 
+原生面板 [POST /agents/enroll](../api.md#post-agentsenroll) 返回分开的安装命令、节点密钥及 `agent_package`。下载仅通过 [同版本节点包接口](../api.md#get-agent-packageversionplatform)，沿用节点注册权限。不得记录响应、把密钥写入 URL 或命令参数。旧面板可能把密钥放在安装命令里。
+
 > **本文是英文 [`docs/api.md`](../api.md) 的同步镜像，只覆盖关键章节，不是全文翻译。**
 > 两处不一致时，**以英文版为准**。章节标题保留英文原文，便于对照；小节内的
 > 「详见」链接指向英文原文对应锚点。
