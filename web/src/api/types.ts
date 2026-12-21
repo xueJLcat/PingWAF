@@ -1119,6 +1119,7 @@ export type LogQueryParams = SecurityLogQuery & AccessLogQuery
 export interface PurgeResult {
   deleted_security_events: number
   deleted_access_logs: number
+  deleted_control_plane_logs?: number
   cutoff: string
 }
 

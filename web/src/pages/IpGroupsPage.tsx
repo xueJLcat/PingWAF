@@ -29,7 +29,7 @@ import { ErrorState } from '@/components/ErrorState'
 import { ipGroupKeys, ipGroupsApi } from '@/api/ipGroups'
 import { validateIpCidr } from '@/api/ipRules'
 import { useCanWrite, useSitesList } from '@/hooks'
-import { formatDateTime, formatRelative } from '@/lib/format'
+import { formatDateTime, formatRelative, formatSiteAddress } from '@/lib/format'
 import type {
   CreateIpGroupRequest,
   IpGroupResponse,
@@ -678,7 +678,7 @@ export function GroupDialog({
                     onChange={() => toggleSite(s.id)}
                     className="rounded border-border"
                   />
-                  {s.domain}
+                  <span className="min-w-0 break-all">{formatSiteAddress(s)}</span>
                 </label>
               ))}
             </div>

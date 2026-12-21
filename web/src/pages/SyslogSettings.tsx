@@ -30,7 +30,17 @@ const statusKey=['settings','syslog-status']
 const facilities='kern user mail daemon auth syslog lpr news uucp cron authpriv ftp ntp audit alert clock local0 local1 local2 local3 local4 local5 local6 local7'.split(' ')
 const levels='emerg alert crit err warning notice info debug'.split(' ')
 const when=(s:string|null)=>s ? new Date(s).toLocaleString() : '—'
-type Draft={revision:number;config:Config;files:Partial<Record<FileKind,string>>}
+type PemError = 'large' | 'emptyPem' | 'readError'
+type Draft = {
+  revision: number
+  config: Config
+  files: Partial<Record<FileKind, string>>
+  fileErrors: Partial<Record<FileKind, PemError>>
+}
+const fileKinds = ['ca', 'cert', 'key'] as const
+function usesPem(config: Config, kind: FileKind) {
+  return config.transport === 'tls' && (kind === 'ca' ? config.trust === 'custom' : config.mtls)
+}
 type Operation='save'|'remove'|'test'
 type Confirmation={action:'remove'|'save';revision:number;target:string;discard:boolean}
 function describeTarget(config:Config){
@@ -86,13 +96,15 @@ export function SyslogSettings(){
   const [page,setPage]=useState(1)
   const [autoPort,setAutoPort]=useState(true)
   const form=useRef<HTMLFormElement>(null)
+  const pemInputs = useRef<Partial<Record<FileKind, HTMLInputElement | null>>>({})
   const v=query.data
   const c=draft?.config
+  const invalidPem = draft && fileKinds.some(k => usesPem(draft.config, k) && draft.fileErrors[k])
   useRegisterUnsaved(!!draft && (JSON.stringify(c)!==JSON.stringify(v?.config)||Object.keys(draft.files).length>0))
   const sites=useQuery({queryKey:['syslog-site-options',siteSearch,page],queryFn:()=>sitesApi.list({search:siteSearch,page,page_size:20}),enabled:!!c && c.sites!==null})
   function begin(value:View){
     setPage(1);setSiteSearch('')
-    setDraft({revision:value.revision,config:{...value.config},files:{}})
+    setDraft({revision:value.revision,config:{...value.config},files:{},fileErrors:{}})
     setAutoPort(value.config.port===(value.config.transport==='tls'?6514:514))
     setError('');setMessage('');setConflict(false)
   }
@@ -102,13 +114,19 @@ export function SyslogSettings(){
   }
   async function run(op:Operation,confirmation?:Confirmation){
     if(!v || busy)return
-    if(op!=='remove' && !form.current?.reportValidity())return
+    if(op!=='remove' && (invalidPem || !form.current?.reportValidity()))return
     const revision=confirmation?.revision??draft?.revision??v.revision
     const target=confirmation?.target??describeTarget(v.config)
     const discard=confirmation?.discard??false
     setBusy(true);setError('');setMessage('');setConfirm(null);setConflict(false)
     try{
-      const body={revision,config:c??v.config,...draft?.files,discard}
+      // Omission preserves stored material. Only an explicit clear sends an
+      // empty string, including when turning off mTLS in the same edit.
+      const files = { ...draft?.files }
+      for (const k of fileKinds) {
+        if (files[k] && !usesPem(c ?? v.config, k)) delete files[k]
+      }
+      const body={revision,config:c??v.config,...files,discard}
       if(op==='test'){
         const r=await api.post<{id:string;peer:string;time:string}>(endpoint+'/test',body)
         setMessage([label('sent'),r.peer,r.id,when(r.time)].join(' · '))
@@ -138,16 +156,74 @@ export function SyslogSettings(){
   function select(k:'format'|'body'|'framing'|'trust'|'ip_mode',options:string[],localized=false){
     return <Select label={label(k)} value={c![k]} onChange={e=>change({[k]:e.target.value})}>{options.map(o=><option key={o} value={o}>{localized?label(o):o}</option>)}</Select>
   }
-  function pem(k:FileKind,info?:Info|null){
-    const modified=draft?.files[k]
-    return <div className="min-w-0 space-y-1" key={k}><Input key={modified===''?'cleared':k} type="file" label={label(k)} accept=".pem,.crt,.cer,.key" onChange={async e=>{
-      const file=e.target.files?.[0];if(!file)return
-      if(file.size>262144){setError(label('large'));e.target.value='';return}
-      setBusy(true);try{const data=await file.text();setDraft(d=>d && {...d,files:{...d.files,[k]:data}});setError('');setMessage('')}
-      catch{setError(label('readError'))}finally{setBusy(false)}
-    }}/>
-    <small className="block break-all text-fg-subtle">{modified!==undefined ? label(modified?'replacement':'clear') : info ? info.sha256+' · '+info.expires : k==='key' && v?.has_key ? label('configured'):'—'}</small>
-    {(modified || info || (k==='key' && v?.has_key)) && <Button type="button" size="sm" onClick={()=>setDraft(d=>d && {...d,files:{...d.files,[k]:''}})}>{label('clear')}</Button>}</div>
+  function setPem(kind: FileKind, value?: string, failure?: PemError) {
+    setError('')
+    setMessage('')
+    setDraft(previous => {
+      if (!previous) return null
+      const files = { ...previous.files }
+      const fileErrors = { ...previous.fileErrors }
+      if (value === undefined) delete files[kind]
+      else files[kind] = value
+      if (failure) fileErrors[kind] = failure
+      else delete fileErrors[kind]
+      return { ...previous, files, fileErrors }
+    })
+  }
+  async function selectPem(kind: FileKind, input: HTMLInputElement) {
+    const file = input.files?.[0]
+    // A failed read must never leave either the old replacement or a pending clear.
+    setPem(kind)
+    if (!file) return
+    if (file.size > 262144) {
+      input.value = ''
+      setPem(kind, undefined, 'large')
+      return
+    }
+    setBusy(true)
+    try {
+      const value = await file.text()
+      if (value.trim()) setPem(kind, value)
+      else {
+        input.value = ''
+        setPem(kind, undefined, 'emptyPem')
+      }
+    } catch {
+      input.value = ''
+      setPem(kind, undefined, 'readError')
+    } finally {
+      setBusy(false)
+    }
+  }
+  function discardSelection(kind: FileKind, clearStored = false) {
+    const input = pemInputs.current[kind]
+    if (input) input.value = ''
+    setPem(kind, clearStored ? '' : undefined)
+  }
+  function resetPem(k: FileKind, saved: boolean) {
+    const text = label(saved ? 'restorePem' : 'resetPem')
+    return <Button size="sm" className="pw-touch-target" aria-label={text + ' · ' + label(k)}
+      onClick={() => discardSelection(k)}>{text}</Button>
+  }
+  function pem(k: FileKind, info?: Info | null) {
+    const modified = draft?.files[k]
+    const failure = draft?.fileErrors[k]
+    const saved = !!info || (k === 'key' && !!v?.has_key)
+    return <div className="min-w-0 space-y-1" key={k}>
+      <Input ref={el => { pemInputs.current[k] = el }} type="file"
+        label={label(k)} accept=".pem,.crt,.cer,.key"
+        error={failure && <span role="alert">{label(failure)}</span>}
+        onChange={e => void selectPem(k, e.currentTarget)} />
+      <small className="block break-all text-fg-subtle">
+        {modified !== undefined ? label(modified ? 'replacement' : 'clear')
+          : info ? info.sha256 + ' · ' + info.expires : saved ? label('configured') : '—'}
+      </small>
+      <div className="flex flex-wrap gap-2">
+        {(failure || modified !== undefined) && resetPem(k, saved)}
+        {modified !== '' && (saved || modified) && <Button size="sm" className="pw-touch-target"
+          aria-label={label('clear') + ' · ' + label(k)} onClick={() => discardSelection(k, true)}>{label('clear')}</Button>}
+      </div>
+    </div>
   }
   const st=status.isError ? undefined : status.data
   const stats=st?.stats
@@ -186,6 +262,11 @@ export function SyslogSettings(){
       {c.transport==='tls' && <fieldset className="space-y-3 rounded-lg border border-line p-3"><legend>TLS</legend><div className={grid}>{txt('server_name')}{select('trust',['system','custom'],true)}</div>
         {c.trust==='custom' && pem('ca',v?.ca_info)}<Switch label={label('mtls')} checked={c.mtls} onCheckedChange={mtls=>change({mtls})}/>
         {c.mtls && <div className={grid}>{pem('cert',v?.cert_info)}{pem('key')}</div>}</fieldset>}
+      {fileKinds.filter(k => !usesPem(c, k) && draft.files[k] === '').map(k =>
+        <div key={k} className="flex flex-wrap items-center gap-2 text-sm">
+          <span role="status">{t('syslog.pendingClear', { field: label(k) })}</span>
+          {resetPem(k, true)}
+        </div>)}
       <details><summary className="cursor-pointer">{label('advanced')}</summary><div className={'mt-3 '+grid}>
         {select('format',c.transport==='tls'?['5424']:['5424','3164'])}{select('body',['json','kv'])}{c.transport==='tcp' && select('framing',['octet','lf'])}
         <Select label="Facility" value={c.facility} onChange={e=>change({facility:Number(e.target.value)})}>{facilities.map((f,i)=><option key={f} value={i}>{f} ({i})</option>)}</Select>
@@ -194,7 +275,11 @@ export function SyslogSettings(){
         {select('ip_mode',['omit','mask','full'],true)}{txt('hostname')}{txt('app',true)}{num('max_bytes',480,c.transport==='udp'?8192:65536)}
         {num('connect_seconds',1,60)}{num('write_seconds',1,60)}{num('retry_min',1,30)}{num('retry_max',c.retry_min,300)}{num('retention_hours',1,168)}{num('queue_mib',1,512)}
       </div></details>
-      <div className="flex flex-wrap gap-2 [&_button]:min-h-11 sm:[&_button]:min-h-9"><Button type="submit" variant="primary" disabled={busy}>{label('save')}</Button><Button type="button" onClick={()=>void run('test')}>{label('test')}</Button><Button type="button" onClick={()=>{setDraft(null);setError('');setMessage('');setConflict(false)}}>{t('common.cancel')}</Button></div>
+      <div className="flex flex-wrap gap-2 [&_button]:min-h-11 sm:[&_button]:min-h-9">
+        <Button type="submit" variant="primary" disabled={busy || !!invalidPem}>{label('save')}</Button>
+        <Button disabled={busy || !!invalidPem} onClick={() => void run('test')}>{label('test')}</Button>
+        <Button onClick={() => {setDraft(null);setError('');setMessage('');setConflict(false)}}>{t('common.cancel')}</Button>
+      </div>
     </fieldset></form>}
     {error && <p role="alert">{error}</p>}{conflict && <Button onClick={async()=>{
       const r=await query.refetch()

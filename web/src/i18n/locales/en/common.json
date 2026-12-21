@@ -191,7 +191,11 @@
     "test": "Test draft",
     "sent": "Test message written. Verify its ID at the receiver.",
     "discard": "Discard queued messages and apply",
-    "discardHelp": "This discards messages pending under the old configuration. Queued"
+    "discardHelp": "This discards messages pending under the old configuration. Queued",
+    "emptyPem": "The file is empty or contains only whitespace. Choose a valid PEM file.",
+    "resetPem": "Undo selection",
+    "restorePem": "Restore saved value",
+    "pendingClear": "Saving will clear {{field}}."
   },
   "a11y": {
     "breadcrumb": "Breadcrumb",
@@ -856,7 +860,9 @@
       "deliveryTagsPlaceholder": "Add a tag, e.g. region:hk",
       "deliverySaved": "Delivery scope updated",
       "deliveryFailed": "Could not update the delivery scope",
-      "deliveryTagsShort": "Tags: {{tags}}"
+      "deliveryTagsShort": "Tags: {{tags}}",
+      "checkingDeletion": "Checking static site versions, drafts and nodes…",
+      "invalidDeletionPreview": "The static site deletion preview was incomplete. Review it again before deleting."
     },
     "siteDetail": {
       "deployment": {
@@ -2158,7 +2164,12 @@
       "flushHint": "Ask all agents to push their buffered logs now. Only logs already in an agent’s buffer are synced — entries dropped when a channel was full cannot be recovered.",
       "flushDone": "Notified {{delivered}} agent(s), {{offline}} offline",
       "flushDoneHint": "Buffered logs are on their way.",
-      "flushFailed": "Failed to notify agents"
+      "flushFailed": "Failed to notify agents",
+      "purgeUnassignedHint": "Unassigned traffic cannot be purged separately.",
+      "purgeDaysError": "Enter a whole number from 1 to 3650.",
+      "purgeAllDescription": "Permanently delete all security events, access logs and control plane logs older than the specified number of days, including unassigned traffic. Other filters do not apply. This cannot be undone.",
+      "purgeSiteDescription": "Permanently delete this site's security events and access logs older than the specified number of days. Other filters do not apply. This cannot be undone.",
+      "purgeAllResult": "Deleted {{events}} security events, {{logs}} access logs and {{control}} control plane logs"
     },
     "agents": {
       "listenerPolicy": {
@@ -2177,7 +2188,8 @@
         "report": "Node report",
         "generation": "Requested generation {{desired}} · Applied generation {{applied}}",
         "empty": "No active business listeners",
-        "bound": "Bound"
+        "bound": "Bound",
+        "reportedRevision": "Policy revision {{revision}}"
       },
       "title": "Agents",
       "description": "Edge agents, their health, and the tunnels they terminate.",
@@ -3042,7 +3054,14 @@
       "pqPrefer": "Prefer (default)",
       "pqRequire": "Require PQ",
       "pqOff": "Off",
-      "tlsPqSaved": "Post-quantum TLS defaults updated"
+      "tlsPqSaved": "Post-quantum TLS defaults updated",
+      "manageLogBuffer": "Manage the disk buffer directory in Log services",
+      "bufferDirectory": "Disk buffer directory",
+      "bufferPathError": "Use an absolute path at or below {{root}} without parent segments (..) or null characters.",
+      "bufferSaved": "The saved directory is {{path}}",
+      "bufferActive": "The active directory is {{path}}. Choose {{root}} or a subdirectory. Leave blank to disable disk buffering.",
+      "bufferRestart": "Saved. The control plane switches directories after restart. It keeps using the old directory while logs remain queued there.",
+      "bufferSave": "Save buffer directory"
     },
     "geo": {
       "title": "Geo Restrictions",
@@ -4006,6 +4025,84 @@
       "clearBreakGlass": "Clear break-glass",
       "breakGlassHint": "Only one local administrator can be the emergency account. It bypasses an OIDC-only policy.",
       "autoProvisionCreateHint": "Save the provider first, then add a role mapping before enabling auto-provisioning."
+    },
+    "reports": {
+      "rangeOrder": "The end must be after the start.",
+      "rangeLimit": "Select a period of up to seven days.",
+      "future": "The end cannot be in the future.",
+      "invalidTime": "Enter valid start and end times.",
+      "zone": "Reporting time zone",
+      "invalidZone": "Enter a valid time zone, such as Asia/Shanghai.",
+      "from": "Start (local time)",
+      "to": "End (local time)",
+      "scope": "Site scope",
+      "selected": "{{total}} selected (max. 16)",
+      "removeSite": "Remove {{address}}",
+      "selectSite": "Select at least one site.",
+      "create": "Generate report",
+      "jobs": "Report jobs",
+      "noJobs": "No reports yet",
+      "noJobsHint": "Choose sites and a time range to generate a report.",
+      "created": "Submitted",
+      "period": "Report period",
+      "queued": "Queued",
+      "running": "Generating",
+      "ready": "Ready",
+      "failed": "Failed",
+      "download": "Download {{format}} report",
+      "delete": "Delete report",
+      "confirm": "This removes both the PDF and CSV for this report.",
+      "fullscreen": "Full screen",
+      "exit": "Exit full screen",
+      "updated": "Updated {{time}} · Refreshes every 15 seconds",
+      "source": "Counts are based on access logs and exclude filtered static requests.",
+      "stale": "Some nodes are offline or data is stale.",
+      "snapshot": "All nodes are offline. Showing the last online snapshot.",
+      "incomplete": "Some intervals have missing samples.",
+      "missing": "Missing",
+      "observed": "Observed count",
+      "requests": "Logged requests",
+      "blocked": "Blocked",
+      "challenged": "Challenged",
+      "recent": "Last 15 minutes",
+      "trend": "Requests and actions over the last 15 minutes",
+      "noMetrics": "No samples in the last 15 minutes.",
+      "ranking": "Top sites",
+      "partial": "Partial",
+      "nodes": "Node status",
+      "noNodes": "No nodes assigned to the selected sites.",
+      "noHeartbeat": "No heartbeat"
+    },
+    "asnData": {
+      "description": "Traffic analytics uses the MMDB file to identify AS numbers and the names table to display their organizations.",
+      "database": "ASN database",
+      "inactive": "Inactive",
+      "missing": "No ASN database is installed. Select and install an MMDB file to identify AS numbers.",
+      "unavailable": "Could not load the ASN database. Check the file path, permissions and format.",
+      "details": "Technical details",
+      "operatorWarning": "Uploading replaces the file at the operator’s configured path. Only the operator can remove it.",
+      "selectDatabase": "Choose ASN MMDB file",
+      "install": "Install database",
+      "remove": "Remove database",
+      "names": "Organization name overrides",
+      "entries": "Console overrides: {{entries}}",
+      "base": "The built-in names table provides the base names.",
+      "operatorBase": "The base names come from the built-in table and {{path}}.",
+      "format": "Upload a UTF-8 TSV file with one AS number and organization name per line, separated by a tab.",
+      "selectNames": "Choose ASN names file",
+      "preview": "Records to apply: {{entries}}. Applying replaces the previous import.",
+      "validate": "Validate file",
+      "apply": "Apply names",
+      "restore": "Restore base names",
+      "processing": "Processing…",
+      "replaceConfirm": "Replace the database file configured by the operator?",
+      "removeConfirm": "Remove the installed ASN database?",
+      "restoreConfirm": "Remove all names imported through the console?",
+      "tooLarge": "The names file must not exceed 16 MiB.",
+      "readError": "The file changed or could not be read. Select it again and validate it.",
+      "validated": "Validation complete. Check the record count before applying.",
+      "validateAgain": "Validate the file again before applying.",
+      "updated": "Updated."
     }
   },
   "challengeLevels": {
@@ -4067,5 +4164,10 @@
   },
   "notFound": {
     "title": "Page not found"
+  },
+  "consoleExt": {
+    "recordCount": "{{count}} results",
+    "siteList": "Site list",
+    "recordCount_one": "{{count}} result"
   }
 }

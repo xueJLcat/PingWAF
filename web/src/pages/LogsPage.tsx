@@ -10,7 +10,7 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useSearchParams } from 'react-router-dom'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ShieldWarning,
   ShieldCheck,
@@ -340,6 +340,7 @@ function validateLogQuery(draft: string, tab: Tab): QueryIssue[] {
 
 export function LogsPage() {
   const { t } = useTranslation()
+  const queryClient = useQueryClient()
   const toast = useToast()
   const canWrite = useCanWrite()
   const isAdmin = useAuthStore((s) => s.user?.role) === 'admin'
@@ -378,7 +379,7 @@ export function LogsPage() {
   } | null>(null)
   const [selectedLog, setSelectedLog] = useState<AccessLog | null>(null)
   const [selectedControl, setSelectedControl] = useState<ControlPlaneAccessLog | null>(null)
-  const [purgeOpen, setPurgeOpen] = useState(false)
+  const [purgeTarget, setPurgeTarget] = useState<string | null>(null)
   const [purgeDays, setPurgeDays] = useState(30)
   // Autocomplete: the in-flight field token being typed ({ start, end, query }).
   const [suggest, setSuggest] = useState<{
@@ -501,23 +502,30 @@ export function LogsPage() {
     onError: (e) => toast.error(t('pages.logs.flushFailed'), errorMessage(e)),
   })
 
+  // Search deep links can set a site without the dropdown parameter. An
+  // omitted site_id on DELETE means all sites, including control plane logs.
+  const purgeSiteId = params.site_id ?? ''
+  const purgeSite = sites?.find((site) => site.id === purgeSiteId)
+  const canPurge = canWrite && tab !== 'control' && !params.unassigned && (!purgeSiteId || !!purgeSiteId.trim())
+  const validPurgeDays = Number.isInteger(purgeDays) && purgeDays >= 1 && purgeDays <= 3650
   const purge = useMutation({
-    mutationFn: () =>
-      logsApi.purge({
-        older_than_days: purgeDays,
-        ...(siteId ? { site_id: siteId } : {}),
-      }),
-    onSuccess: (result) => {
+    mutationFn: (target: string) => logsApi.purge({
+      older_than_days: purgeDays,
+      ...(target ? { site_id: target } : {}),
+    }),
+    onSuccess: (result, target) => {
+      const control = 'deleted_control_plane_logs' in result ? result.deleted_control_plane_logs : undefined
       toast.success(
         t('pages.logs.purgeDone'),
-        t('pages.logs.purgeResult', {
+        t(!target && typeof control === 'number' ? 'pages.logs.purgeAllResult' : 'pages.logs.purgeResult', {
           events: formatNumber(result.deleted_security_events),
           logs: formatNumber(result.deleted_access_logs),
+          control: typeof control === 'number' ? formatNumber(control) : undefined,
         }),
       )
-      setPurgeOpen(false)
-      void securityQuery.refetch()
-      void accessQuery.refetch()
+      setPurgeTarget(null)
+      void queryClient.invalidateQueries({ queryKey: logKeys.all })
+      if (!target) void queryClient.invalidateQueries({ queryKey: [...apiProtectionKeys.all, 'logs'] })
     },
   })
 
@@ -1435,7 +1443,8 @@ export function LogsPage() {
               <Button
                 variant="ghost"
                 className="hover:text-fg-danger"
-                onClick={() => setPurgeOpen(true)}
+                disabled={!canPurge}
+                onClick={() => { purge.reset(); setPurgeTarget(purgeSiteId) }}
                 icon={<Trash weight="duotone" className="h-4 w-4" />}
               >
                 {t('pages.logs.purge')}
@@ -1653,7 +1662,8 @@ export function LogsPage() {
               options={siteOptions}
               onChange={(e) => updateQuery({ site_id: e.target.value })}
               disabled={tab === 'control'}
-              hint={tab === 'control' ? t('pages.logs.controlNoSite') : undefined}
+              hint={tab === 'control' ? t('pages.logs.controlNoSite')
+                : canWrite && params.unassigned ? t('pages.logs.purgeUnassignedHint') : undefined}
             />
           </div>
 
@@ -2124,11 +2134,14 @@ export function LogsPage() {
 
       {/* Purge */}
       <ConfirmDialog
-        open={purgeOpen}
-        onClose={() => setPurgeOpen(false)}
-        onConfirm={() => purge.mutate()}
+        open={canPurge && purgeTarget === purgeSiteId}
+        onClose={() => setPurgeTarget(null)}
+        disabled={!validPurgeDays}
+        onConfirm={() => {
+          if (canPurge && validPurgeDays && purgeTarget === purgeSiteId) purge.mutate(purgeTarget)
+        }}
         title={t('pages.logs.purgeTitle')}
-        description={t('pages.logs.purgeDescription')}
+        description={t(purgeSiteId ? 'pages.logs.purgeSiteDescription' : 'pages.logs.purgeAllDescription')}
         confirmLabel={t('pages.logs.purge')}
         loading={purge.isPending}
       >
@@ -2140,12 +2153,13 @@ export function LogsPage() {
             min={1}
             max={3650}
             hint={t('pages.logs.purgeScope', {
-              scope: siteId
-                ? (sites ?? []).find((s) => s.id === siteId)?.domain ?? siteId
-                : t('pages.logs.allSites'),
+              scope: purgeSite ? formatSiteAddress(purgeSite) : purgeSiteId || t('pages.logs.allSites'),
             })}
-            onChange={(e) => setPurgeDays(Number(e.target.value))}
+            disabled={purge.isPending}
+            error={!validPurgeDays && t('pages.logs.purgeDaysError')}
+            onChange={(e) => { purge.reset(); setPurgeDays(Number(e.target.value)) }}
           />
+          {purge.isError && <p role="alert" className="text-sm text-fg-danger">{errorMessage(purge.error)}</p>}
         </div>
       </ConfirmDialog>
 

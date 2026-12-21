@@ -670,7 +670,7 @@ Returns the revision, sorted entries and changes since the base. File entries ca
 
 ### GET /static-workspaces/{id}/file
 
-Use the `path` query parameter to download the exact file bytes from a private workspace.
+Use the `path` query parameter to download the exact file bytes from a private workspace. Preserve spaces in the path. Pass the quoted workspace revision in `If-Match` to read from the revision shown in the listing. A stale revision returns 412. Clients that omit the header still read the current revision.
 
 ### PUT /static-workspaces/{id}/file
 
@@ -4815,6 +4815,8 @@ Get an IP group with its `site_count`.
 Update an IP group (all fields optional). Requires write access (`admin`). Omitting `ip_ranges` leaves the stored ranges unchanged — the console relies on that for subscription groups, whose ranges the sync scheduler owns.
 
 Both creation and update accept `site_ids` for a per-site group. Group settings and submitted associations commit together. Omitting the field on update preserves the associations. An explicit empty list removes them.
+
+When narrowing a global group to selected sites, include every site whose expressions reference the group. The server checks the final authorized set in the same transaction. If a reference would lose its group, the request fails without changing either the scope or the associations.
 
 ### POST /ip-groups/{group_id}/ranges
 

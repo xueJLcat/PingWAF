@@ -108,8 +108,11 @@ export const staticApi = {
   rebase: (w: Workspace, site_token: string, resolutions: Record<string, 'ours' | 'theirs'>) =>
     apiClient.post<Workspace>(ws(w.id) + '/rebase', { site_token, resolutions }, match(w.revision)),
   released: (site: string, digest: string) => apiClient.get<Contents>(releasePath(site, digest) + '/entries'),
-  read: (base: string, path: string) =>
-    apiClient.get<Blob>(base + '/file', { query: { path }, rawBlob: true }),
+  read: (base: string, path: string, revision?: number) =>
+    apiClient.get<Blob>(base + '/file', {
+      query: { path }, rawBlob: true,
+      ...(revision === undefined ? {} : match(revision)),
+    }),
   base: ws,
   async write(w: Workspace, path: string, mode: FileMode, file: Blob) {
     const base = ws(w.id)

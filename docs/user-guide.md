@@ -156,6 +156,14 @@ Open **Security assets → Static sites** to see managed ZIP and registered-dire
 
 Published content has a 32 MiB expanded limit and at most 2,048 entries. Standard ZIP uploads accept 8 MiB. A generated managed bundle up to 40 MiB requires compatible target nodes. Editing workspaces are private to their creator and expire 24 hours after their last change.
 
+The main **Sites** list also previews the impact of deleting a static site. Batch confirmation requires a complete preview for every selected static site. Once confirmed, each deletion runs separately. A changed site requires a new review. Check the batch result before retrying.
+
+### Console shortcuts in native builds
+
+- **Sites → Page protection** lists the sites you can access. Choose an eligible site to open its integrity rules. **Agents → Static directories** lets administrators manage a specific node. The old bookmarks `/page-protection` and `/static-directories` open these tabs.
+- Administrators manage the ASN database and organization names in **Platform → ASN data sources**. The previous `/settings#asn-data` bookmark opens this page. **Platform → Log services** contains Syslog forwarding and the Elasticsearch disk buffer directory. Check both the saved and active paths before restarting. A rejected replacement PEM file must be reselected or reverted before saving the affected configuration.
+- **Protection reports** creates PDF and CSV files for up to 16 selected sites. The start and end fields use browser local time. The reporting time zone controls the display inside the report. **Live dashboard** refreshes every 15 seconds and identifies missing samples and offline snapshots.
+
 ## Origin Pools & Routes
 
 Open **Sites → [your site] → Basic** to manage origin pools, load balancing,

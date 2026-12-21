@@ -566,7 +566,7 @@ async fn create(
     .insert(&txn)
     .await?;
     if let Some(ids) = payload.site_ids {
-        replace_group_sites(&txn, &model, &ids, &_current).await?;
+        replace_group_sites(&txn, &model, &ids, &_current, false).await?;
     }
     let affected = affected_sites(&txn, model.id, model.is_global).await?;
     txn.commit().await?;
@@ -614,7 +614,8 @@ async fn update(
     let was_global = row.is_global;
     if row.enabled && payload.enabled == Some(false) {
         ensure_expression_scope(&txn, &row, &[]).await?;
-    } else if row.is_global && payload.is_global == Some(false) {
+    } else if was_global && payload.is_global == Some(false) && payload.site_ids.is_none() {
+        // Older clients can change scope without replacing the associations.
         let retained = linked_sites(&txn, target).await?;
         ensure_expression_scope(&txn, &row, &retained).await?;
     }
@@ -670,7 +671,7 @@ async fn update(
     let updated = active.update(&txn).await?;
     let mut affected = match payload.site_ids {
         Some(ids) => {
-            replace_group_sites(&txn, &updated, &ids, &_current).await?
+            replace_group_sites(&txn, &updated, &ids, &_current, was_global).await?
         },
         None => vec![],
     };
@@ -883,6 +884,7 @@ async fn replace_group_sites(
     group: &ip_groups::Model,
     ids: &[String],
     current: &AuthUser,
+    was_global: bool,
 ) -> Result<Vec<Uuid>, ApiError> {
     if group.is_global {
         return Err(ApiError::BadRequest(
@@ -910,7 +912,9 @@ async fn replace_group_sites(
         .all(txn)
         .await?;
 
-    if old_site_ids.iter().any(|id| !site_ids.contains(id)) {
+    // Global groups can be referenced without an explicit link. Check the
+    // final, authorized set even if the old link table was empty.
+    if was_global || old_site_ids.iter().any(|id| !site_ids.contains(id)) {
         ensure_expression_scope(txn, group, &site_ids).await?;
     }
     let previous: std::collections::BTreeSet<_> = old_site_ids.iter().copied().collect();
@@ -1293,6 +1297,52 @@ pub async fn seed_builtin_groups(
 mod tests {
     use super::*;
     use crate::models::role;
+
+    #[tokio::test]
+    #[ignore = "requires an empty disposable PostgreSQL database"]
+    async fn global_group_checks_final_site_scope_postgres() {
+        use sea_orm_migration::MigratorTrait;
+
+        let db = sea_orm::Database::connect(
+            std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        crate::migration::Migrator::up(&db, None).await.unwrap();
+        let [owner, site, group] = std::array::from_fn(|_| Uuid::new_v4());
+        db.execute_unprepared(&format!(
+            r#"INSERT INTO users(id,email,password_hash,created_at,updated_at)
+               VALUES ('{owner}','scope@example.test','unused',now(),now());
+               INSERT INTO sites(id,user_id,name,domain,created_at,updated_at)
+               VALUES ('{site}','{owner}','Scope','scope.example.test',now(),now());
+               INSERT INTO ip_groups(id,name,group_key,ip_ranges,action,is_global,created_at,updated_at)
+               VALUES ('{group}','Scope','scope_test',ARRAY['192.0.2.1'],'block',true,now(),now());
+               INSERT INTO cache_rules(id,site_id,name,match_expression,created_at)
+               VALUES (gen_random_uuid(),'{site}','scope','ip.src in ip.src.group("scope_test")',now())"#
+        )).await.unwrap();
+        let user = AuthUser::new(owner, "scope@example.test", role::ADMIN);
+        let state = State(AppState::new(
+            db, Default::default(), crate::grpc::AgentRegistry::new(),
+        ));
+        let restrict = |site_ids| update(
+            state.clone(), user.clone(), Path(group.to_string()),
+            Json(UpdateRequest {
+                is_global: Some(false),
+                site_ids,
+                ..Default::default()
+            }),
+        );
+        for sites in [None, Some(vec![])] {
+            assert!(matches!(restrict(sites).await, Err(ApiError::BadRequest(_))));
+            assert!(ip_groups::Entity::find_by_id(group)
+                .one(&state.db).await.unwrap().unwrap().is_global);
+        }
+        let saved = restrict(Some(vec![site.to_string()])).await.unwrap();
+        assert!(!saved.is_global);
+        assert_eq!(linked_sites(&state.db, group).await.unwrap(), vec![site]);
+        assert!(matches!(restrict(Some(vec![])).await, Err(ApiError::BadRequest(_))));
+        assert_eq!(linked_sites(&state.db, group).await.unwrap(), vec![site]);
+    }
 
     /// Read-only roles must be refused on every mutating ip-groups endpoint.
     /// Each write handler starts with `require_write`, which renders as 403.

@@ -1,5 +1,5 @@
 import { directoryPathError } from '@/lib/directoryPath'
-import { AsnDataCard } from './AsnDataCard'
+import { Link, Navigate, useLocation } from 'react-router-dom'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -134,7 +134,6 @@ const SETTINGS_NAV = [
   { id: 'proxy-body', labelKey: 'pages.settings.proxyBody' },
   { id: 'ai-assistant', labelKey: 'pages.settings.aiAssistant' },
   { id: 'mcp', labelKey: 'pages.settings.mcp' },
-  { id: 'asn-data', labelKey: 'nav.asnData' },
   { id: 'elasticsearch', labelKey: 'pages.settings.elasticsearch' },
   { id: 'log-retention', labelKey: 'pages.settings.logRetention' },
   { id: 'error-pages', labelKey: 'pages.settings.errorPages' },
@@ -151,7 +150,6 @@ const ADMIN_ONLY_NAV_IDS = new Set([
   'server-header',
   'proxy-body',
   'ai-assistant',
-  'asn-data',
   'elasticsearch',
   'log-retention',
   'error-pages',
@@ -159,6 +157,7 @@ const ADMIN_ONLY_NAV_IDS = new Set([
 
 export function SettingsPage() {
   const { t, i18n } = useTranslation()
+  const { hash, search } = useLocation()
   const { mode, setMode } = useThemeStore()
   const canWrite = useCanWrite()
   const isAdmin = useAuthStore((s) => s.user?.role) === 'admin'
@@ -178,6 +177,8 @@ export function SettingsPage() {
       ),
     [t, isAdmin],
   )
+
+  if (isAdmin && hash === '#asn-data') return <Navigate to={{ pathname: '/asn-data', search }} replace />
 
   return (
     <div className="animate-slide-up">
@@ -223,7 +224,6 @@ export function SettingsPage() {
           <section id="mcp" className="scroll-mt-6">
             <McpCard />
           </section>
-          {isAdmin && <section id="asn-data" className="scroll-mt-6"><AsnDataCard canWrite={canWrite} /></section>}
           <section id="elasticsearch" className="scroll-mt-6">
             {isAdmin && <ElasticsearchCard canWrite={canWrite} />}
           </section>
@@ -558,7 +558,9 @@ function ElasticsearchCard({ canWrite }: { canWrite: boolean }) {
                 disabled={!canWrite}
                 onChange={(e) => num('request_timeout_secs', e.target.value)}
               />
-              <EsBufferDirectory canWrite={canWrite} />
+              <Link to="/log-buffer" className="col-span-full w-fit text-sm text-fg-brand-strong underline">
+                {t('pages.settings.manageLogBuffer')}
+              </Link>
               <Input
                 type="number"
                 label={t('pages.settings.esBufferMaxMb')}
@@ -3139,8 +3141,8 @@ function SnippetBlock({
  * The catalogue is compiled into the binary, so there is no switch to flip
  * here — the card reports what the endpoint exposes and hands out copyable
  * client snippets whose only variable is an API key. Viewers can connect
- * read-only, so the card is visible to everyone; key management lives in
- * the API keys card below, hence the jump link.
+ * read-only, so the card is visible to everyone. Keys are managed on
+ * the API keys page.
  */
 function McpCard() {
   const { t } = useTranslation()
@@ -3280,18 +3282,10 @@ function McpCard() {
               <p className="max-w-xl text-xs leading-relaxed text-fg-subtle">
                 {t('pages.settings.mcpNote')}
               </p>
-              <Button
-                size="sm"
-                variant="secondary"
-                icon={<Key weight="duotone" className="h-4 w-4" />}
-                onClick={() =>
-                  document
-                    .getElementById('api-keys')
-                    ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-                }
-              >
+              <Link to="/api-keys" className="inline-flex min-h-9 items-center gap-2 text-sm text-fg-brand-strong underline">
+                <Key weight="duotone" className="h-4 w-4" />
                 {t('pages.settings.mcpManageKeys')}
-              </Button>
+              </Link>
             </div>
           </>
         )}
@@ -3437,6 +3431,7 @@ export function LogBufferPage() {
 }
 
 function EsBufferDirectory({canWrite}: {canWrite: boolean}) {
+  const { t } = useTranslation()
   type View = { root: string; active: string | null; desired: string | null }
   const key = ['settings', 'es-buffer']
   const client = useQueryClient()
@@ -3444,23 +3439,31 @@ function EsBufferDirectory({canWrite}: {canWrite: boolean}) {
   const query = useQuery({queryKey: key, queryFn: () => api.get<View>(path)})
   const [edit, setEdit] = useState<string | null>(null)
   const directory = edit?.trim() || null
-  const pathError = directory && query.data ? directoryPathError(directory, query.data.root, true) : undefined
+  const pathError = directory && query.data && directoryPathError(directory, query.data.root, true)
+    ? t('pages.settings.bufferPathError', { root: query.data.root }) : undefined
   const dirty = edit !== null && directory !== query.data?.desired
   useRegisterUnsaved(dirty)
   const save = useMutation({
     mutationFn: () => api.put<View>(path, { directory }),
     onSuccess: view => { client.setQueryData(key, view); setEdit(null) },
   })
-  return <div className="col-span-full grid gap-2 rounded-lg border border-line p-3">
-    <Input label="磁盘缓冲目录" error={pathError} placeholder={query.data?.root} value={edit ?? query.data?.desired ?? ''} disabled={!query.data || !canWrite || save.isPending} onChange={e => { save.reset(); setEdit(e.target.value) }} />
-    {dirty && query.data && <p className="break-all text-xs text-fg-subtle">已保存目录：{query.data.desired || '未启用'}</p>}
-    <p className="break-all text-xs">当前运行目录：{query.data ? query.data.active || '未启用' : '读取中…'}。新目录须位于 {query.data?.root} 下，留空关闭磁盘缓冲。</p>
-    {query.data && query.data.active !== query.data.desired && <p role="status">已保存，控制平面重启后切换。旧目录有积压时继续使用旧目录。</p>}
-    {(query.error || save.error) && <p role="alert">{query.error?.message || save.error?.message}</p>}
-    <div className="flex flex-wrap gap-2">
-      <Button variant="primary" disabled={!canWrite || !dirty || !!pathError || !query.data} loading={save.isPending} onClick={() => save.mutate()}>保存缓冲目录</Button>
-      {dirty && <Button disabled={save.isPending} onClick={() => { setEdit(null); save.reset() }}>取消</Button>}
-      {query.isError && <Button loading={query.isFetching} onClick={() => void query.refetch()}>重新读取</Button>}
+  return <div className="grid min-w-0 grid-cols-1 gap-3 text-sm">
+    <Input label={t('pages.settings.bufferDirectory')} error={pathError} placeholder={query.data?.root}
+      value={edit ?? query.data?.desired ?? ''} disabled={!query.isSuccess || !canWrite || save.isPending}
+      onChange={e => { save.reset(); setEdit(e.target.value) }} />
+    {query.isPending && <p role="status">{t('common.loading')}</p>}
+    {query.isError && <ErrorState variant="inline" error={query.error} retrying={query.isFetching} onRetry={() => void query.refetch()} />}
+    {query.isSuccess && <>
+      {dirty && <p className="break-all text-xs text-fg-subtle">{t('pages.settings.bufferSaved', { path: query.data.desired || t('common.disabled') })}</p>}
+      <p className="break-words text-xs text-fg-subtle">{t('pages.settings.bufferActive', { path: query.data.active || t('common.disabled'), root: query.data.root })}</p>
+      {query.data.active !== query.data.desired && <p role="status">{t('pages.settings.bufferRestart')}</p>}
+    </>}
+    {save.error && <p role="alert" className="break-words text-fg-danger">{errorMessage(save.error)}</p>}
+    <div className="flex flex-wrap gap-2 [&_button]:min-h-11 sm:[&_button]:min-h-9">
+      <Button variant="primary" disabled={!canWrite || !dirty || !!pathError || !query.isSuccess} loading={save.isPending} onClick={() => save.mutate()}>
+        {t('pages.settings.bufferSave')}
+      </Button>
+      {dirty && <Button disabled={save.isPending} onClick={() => { setEdit(null); save.reset() }}>{t('common.cancel')}</Button>}
     </div>
   </div>
 }

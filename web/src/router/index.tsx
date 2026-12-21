@@ -23,7 +23,7 @@ import { AgentsPage } from '@/pages/AgentsPage'
 import { AssistantPage } from '@/pages/AssistantPage'
 import { SettingsPage, LogBufferPage } from '@/pages/SettingsPage'
 import { AsnDataPage } from '@/pages/AsnDataCard'
-import { MaintenanceTargetsPage } from '@/pages/MaintenanceTargetsPage'
+import { MaintenanceRedirect } from '@/pages/MaintenanceTargetsPage'
 import { NotificationsPage } from '@/pages/NotificationsPage'
 import { AccountPage } from '@/pages/AccountPage'
 import { AdminAuthPage } from '@/pages/AdminAuthPage'
@@ -61,7 +61,7 @@ function RequireAuth({ children }: { children: ReactElement }) {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const location = useLocation()
   if (!isAuthenticated) {
-    return <Navigate to="/login" replace state={{ from: location.pathname }} />
+    return <Navigate to="/login" replace state={{ from: location.pathname + location.search + location.hash }} />
   }
   return children
 }
@@ -69,6 +69,8 @@ function RequireAuth({ children }: { children: ReactElement }) {
 /** Redirects non-admin users to the dashboard (the guards are server-backed too). */
 function RequireAdmin({ children }: { children: ReactElement }) {
   const role = useAuthStore((s) => s.user?.role)
+  const initialized = useAuthStore((s) => s.initialized)
+  if (!initialized) return <div role="status" aria-busy="true" />
   if (role !== 'admin') {
     return <Navigate to="/dashboard" replace />
   }
@@ -100,8 +102,8 @@ export const router = createBrowserRouter([
       { index: true, element: <Navigate to="/dashboard" replace /> },
       { path: 'dashboard', element: <DashboardPage /> },
       { path: 'reports', element: <ProtectionReportsPage /> },
-      { path: 'page-protection', element: <MaintenanceTargetsPage key="sites" target="sites" /> },
-      { path: 'static-directories', element: <RequireAdmin><MaintenanceTargetsPage key="agents" target="agents" /></RequireAdmin> },
+      { path: 'page-protection', element: <MaintenanceRedirect target="sites" /> },
+      { path: 'static-directories', element: <RequireAdmin><MaintenanceRedirect target="agents" /></RequireAdmin> },
       { path: 'asn-data', element: <RequireAdmin><AsnDataPage /></RequireAdmin> },
       { path: 'log-buffer', element: <RequireAdmin><LogBufferPage /></RequireAdmin> },
       { path: 'live-protection', element: <ProtectionReportsPage live /> },

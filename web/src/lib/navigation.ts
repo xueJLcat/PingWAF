@@ -57,7 +57,6 @@ const groups: NavGroup[] = [
       { to: '/sites', labelKey: 'nav.sites', icon: Globe },
       { to: '/site-auth', labelKey: 'nav.siteAuth', icon: ShieldCheck, adminOnly: true },
       { to: '/static-sites', labelKey: 'staticSites.title', icon: FolderOpen },
-      { to: '/page-protection', labelKey: 'pages.sites.pageProtection', icon: ShieldCheck },
       { to: '/ip-groups', labelKey: 'nav.ipGroups', icon: FunnelSimple },
       { to: '/blocked-ips', labelKey: 'nav.blockedIps', icon: Prohibit },
       { to: '/ssl', labelKey: 'nav.ssl', icon: Lock },
@@ -67,7 +66,6 @@ const groups: NavGroup[] = [
     labelKey: 'nav.group.platform',
     items: [
       { to: '/agents', labelKey: 'nav.agents', icon: Desktop },
-      { to: '/static-directories', adminOnly: true, labelKey: 'nav.staticDirectories', icon: FolderOpen },
       { to: '/asn-data', adminOnly: true, labelKey: 'nav.asnData', icon: Database },
       { to: '/log-buffer', adminOnly: true, labelKey: 'nav.logBuffer', icon: HardDrives },
       { to: '/notifications', labelKey: 'nav.notifications', icon: Bell },

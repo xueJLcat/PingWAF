@@ -44,6 +44,7 @@ const crumbKeys: Record<string, string> = {
   'asn-data': 'nav.asnData',
   'log-buffer': 'nav.logBuffer',
   'live-protection': 'nav.liveProtection',
+  'static-sites': 'staticSites.title',
   sites: 'pages.sites.title',
   security: 'nav.security',
   waf: 'pages.waf.title',
@@ -170,6 +171,15 @@ export function AppLayout() {
     let prevSeg = ''
     for (const seg of segments) {
       path += `/${seg}`
+      // These are tabs of the static site index. Their path prefixes alone
+      // would be mistaken for site IDs by the detail route.
+      if (prevSeg === 'static-sites' && ['new', 'operations', 'workspaces'].includes(seg)) {
+        if (seg === 'new') items.push({ label: t('staticSites.newSite') })
+        else if (seg === 'operations') items.push({ label: t('staticSites.operations'), to: '/static-sites?tab=operations' })
+        else items.push({ label: t('staticSites.myDrafts'), to: '/static-sites?tab=drafts' })
+        prevSeg = seg
+        continue
+      }
       // Skip the raw site id segment; label it as the site name context.
       const key = crumbKeys[seg]
       if (key) {
@@ -180,7 +190,7 @@ export function AppLayout() {
       } else if (/^[a-zA-Z0-9_-]{8,}$/.test(seg)) {
         // Site detail pages: resolve the id to the site domain via the shared
         // sites list cache; fall back to the truncated id when not cached.
-        const site = prevSeg === 'sites' ? sites?.find((s) => s.id === seg) : undefined
+        const site = prevSeg === 'sites' || prevSeg === 'static-sites' ? sites?.find((s) => s.id === seg) : undefined
         items.push({ label: site?.domain || seg.slice(0, 8), to: path })
       }
       prevSeg = seg

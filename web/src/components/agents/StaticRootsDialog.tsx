@@ -61,15 +61,17 @@ export function StaticRootsDialog({node, name, close}: {node: string; name?: str
       {data && !data.revision && <p role="alert">{data.last_error || '节点尚未返回可用清单'}</p>}
       {data && <><p className="text-sm text-fg-subtle">可登记的父目录 <code className="break-all">{data.public_root}</code></p>
         {Object.keys(data.paths).length===0 && <p>暂无目录。登记后可在静态站点的目录列表中选择。</p>}
-        <ul className="divide-y divide-border">{Object.entries(data.paths).sort(([a],[b])=>a.localeCompare(b)).map(([id,path])=>
-          <li key={id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+        <ul className="divide-y divide-line">{Object.entries(data.paths).sort(([a],[b])=>a.localeCompare(b)).map(([id,path])=>{
+          const users = Object.hasOwn(data.sites, id) && Array.isArray(data.sites[id]) ? data.sites[id] : []
+          const digest = data.digests && Object.hasOwn(data.digests, id) ? data.digests[id] : undefined
+          return <li key={id} className="flex flex-wrap items-center justify-between gap-2 py-2">
             <div className="min-w-0"><strong>{id}</strong><p className="break-all font-mono text-sm">{path}</p>
-              {data.sites[id]?.length>0 && <p className="text-xs text-fg-subtle">使用站点 · {data.sites[id].join('、')}</p>}</div>
+              {users.length>0 && <p className="text-xs text-fg-subtle">使用站点 · {users.join('、')}</p>}</div>
             <div className="flex flex-wrap items-center gap-1">
-              {data.digests?.[id] && <Link className="text-link underline" to={'/static-sites/new?' + new URLSearchParams({ node, directory:id, digest:data.digests[id] })}>{t('staticSites.useDirectory')}</Link>}
+              {digest && <Link className="text-link underline" to={'/static-sites/new?' + new URLSearchParams({ node, directory:id, digest })}>{t('staticSites.useDirectory')}</Link>}
               {(['edit','remove'] as const).map(action=><Button key={action}
-              disabled={waiting || !!edit || !!data.sites[id]?.length} onClick={()=>start(action,id)}>{action==='edit'?'改路径':'移除'}</Button>)}</div>
-          </li>)}</ul></>}
+              disabled={waiting || !!edit || users.length>0} onClick={()=>start(action,id)}>{action==='edit'?'改路径':'移除'}</Button>)}</div>
+          </li>})}</ul></>}
       {edit && <form className="space-y-3 rounded-lg border border-line p-3" onSubmit={e=>{e.preventDefault();if(valid && !write.isPending)write.mutate(edit)}}>
         <Input label="目录标识" hint="使用 1–64 个英文字母、数字、下划线或短横线。" value={edit.id} required disabled={edit.action!=='add' || write.isPending}
           error={idError} onChange={e=>setEdit({...edit,id:e.target.value})}/>

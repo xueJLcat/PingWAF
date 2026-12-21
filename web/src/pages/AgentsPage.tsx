@@ -21,6 +21,7 @@ import {
   X,
 } from '@phosphor-icons/react'
 import { PageHeader } from '@/components/PageHeader'
+import { InventoryTabs, MaintenanceTargets } from './MaintenanceTargetsPage'
 import { Card, CardBody } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
@@ -29,7 +30,6 @@ import { Switch } from '@/components/ui/Switch'
 import { Badge } from '@/components/ui/Badge'
 import { Dialog } from '@/components/ui/Dialog'
 import { Table, type Column } from '@/components/ui/Table'
-import { Tabs } from '@/components/ui/Tabs'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { AgentProbePanel } from '@/components/agents/AgentProbePanel'
@@ -81,7 +81,7 @@ export function AgentsPage() {
   const toast = useToast()
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
-  const isAdmin = useAuthStore(s=>s.user?.role === 'admin')
+  const isAdmin = useAuthStore(s => s.initialized && s.user?.role === 'admin')
   const [params,setParams] = useSearchParams()
   const rootNode = params.get('directories')
   const listenerNode = params.get('listeners')
@@ -115,9 +115,15 @@ export function AgentsPage() {
   const [renameValue, setRenameValue] = useState('')
   const [sitesAgent, setSitesAgent] = useState<Agent | null>(null)
   const [pendingCommand, setPendingCommand] = useState<{ agent: Agent; command: AgentCommand } | null>(null)
-  // The edge-agent page hosts both halves of the edge inventory: the agents
-  // themselves and the tunnel connectors that dial into them.
-  const [tab, setTab] = useState<'agents' | 'tunnels'>('agents')
+  // Keep tunnel and directory bookmarks in the same inventory.
+  const view = params.get('view')
+  const tab = view === 'tunnels' || (isAdmin && view === 'directories') ? view : 'agents'
+  const setTab = (value: string) => setParams(old => {
+    const next = new URLSearchParams(old)
+    if (value === 'agents') next.delete('view')
+    else next.set('view', value)
+    return next
+  })
   const [enrollOpen, setEnrollOpen] = useState(false)
   const [createTunnelOpen, setCreateTunnelOpen] = useState(false)
   const [enrollName, setEnrollName] = useState('')
@@ -132,6 +138,7 @@ export function AgentsPage() {
   const { data: sites } = useSitesList()
 
   const agentsQuery = useQuery({
+    enabled: tab === 'agents' || !!rootNode || !!listenerNode,
     queryKey: agentKeys.list({
       include_entries: true,
       search: debouncedSearch || undefined,
@@ -180,6 +187,7 @@ export function AgentsPage() {
 
   // Traffic served by the fleet, for the summary strip.
   const summaryQuery = useQuery({
+    enabled: tab === 'agents',
     queryKey: ['agents', 'summary-traffic'],
     queryFn: () => analyticsApi.summary(),
     staleTime: 60_000,
@@ -759,13 +767,14 @@ export function AgentsPage() {
   const tabItems = [
     { value: 'agents', label: t('pages.agents.tabAgents') },
     { value: 'tunnels', label: t('pages.agents.tabTunnels') },
+    ...(isAdmin ? [{ value: 'directories', label: t('nav.staticDirectories') }] : []),
   ]
 
   return (
     <div className="animate-slide-up">
       <PageHeader
         title={t('pages.agents.title')}
-        description={t('pages.agents.description')}
+        description={t(tab === 'directories' ? 'nav.chooseDirectoryNode' : 'pages.agents.description')}
         actions={
           canWrite ? (
             <div className="flex items-center gap-2">
@@ -791,14 +800,15 @@ export function AgentsPage() {
         }
       />
 
-      <Tabs
+      <InventoryTabs
+        label={t('pages.agents.title')}
         items={tabItems}
         value={tab}
-        onChange={(value) => setTab(value === 'tunnels' ? 'tunnels' : 'agents')}
+        onChange={setTab}
         className="mb-4"
       />
 
-      {tab === 'agents' ? (
+      {tab === 'directories' ? <MaintenanceTargets target="agents" /> : tab === 'agents' ? (
         <>
         {/* Fleet summary */}
         <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">

@@ -73,7 +73,7 @@ export function SourceFields({
         </Select>
       )}
       {source.digest && !fixed && <code className="block break-all text-xs">{source.digest}</code>}
-      <Link to="/static-directories" className="text-link underline">
+      <Link to="/agents?view=directories" className="text-link underline">
         {t('nav.staticDirectories')}
       </Link>
       {options.error && <ErrorState variant="inline" error={options.error} />}

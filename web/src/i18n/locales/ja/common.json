@@ -191,7 +191,11 @@
     "test": "下書きをテスト",
     "sent": "テスト送信済み。受信側で ID を確認してください",
     "discard": "キューを破棄して適用",
-    "discardHelp": "旧設定の滞留データを破棄します。件数"
+    "discardHelp": "旧設定の滞留データを破棄します。件数",
+    "emptyPem": "ファイルが空か、空白のみです。有効な PEM ファイルを選択してください。",
+    "resetPem": "選択を取り消す",
+    "restorePem": "保存済みの値に戻す",
+    "pendingClear": "保存すると {{field}} が削除されます。"
   },
   "a11y": {
     "breadcrumb": "パンくずリスト",
@@ -856,7 +860,9 @@
       "deliveryTagsPlaceholder": "タグを追加（例: region:hk）",
       "deliverySaved": "配信範囲を更新しました",
       "deliveryFailed": "配信範囲を更新できませんでした",
-      "deliveryTagsShort": "タグ: {{tags}}"
+      "deliveryTagsShort": "タグ: {{tags}}",
+      "checkingDeletion": "静的サイトのバージョン、下書き、ノードを確認しています…",
+      "invalidDeletionPreview": "静的サイトの削除プレビューが不完全です。削除する前にもう一度確認してください。"
     },
     "siteDetail": {
       "deployment": {
@@ -2158,7 +2164,12 @@
       "flushHint": "すべてのエージェントにバッファ内のログの即時送信を依頼します。同期されるのはエージェントのバッファに入っているログのみです。チャンネル満杯で破棄されたログは復元できません。",
       "flushDone": "{{delivered}} エージェントに通知、{{offline}} はオフライン",
       "flushDoneHint": "バッファ内のログを送信しています。",
-      "flushFailed": "エージェントへの通知に失敗しました"
+      "flushFailed": "エージェントへの通知に失敗しました",
+      "purgeUnassignedHint": "未割り当てのトラフィックだけを削除することはできません。",
+      "purgeDaysError": "1 から 3650 までの整数を入力してください。",
+      "purgeAllDescription": "指定した日数より古いセキュリティイベント、アクセスログ、コントロールプレーンログをすべて削除します。未割り当てのトラフィックも対象です。その他の絞り込み条件は適用されません。この操作は元に戻せません。",
+      "purgeSiteDescription": "このサイトのセキュリティイベントとアクセスログのうち、指定した日数より古いものを削除します。その他の絞り込み条件は適用されません。この操作は元に戻せません。",
+      "purgeAllResult": "セキュリティイベント {{events}} 件、アクセスログ {{logs}} 件、コントロールプレーンログ {{control}} 件を削除しました"
     },
     "agents": {
       "listenerPolicy": {
@@ -2177,7 +2188,8 @@
         "report": "ノードの適用状況",
         "generation": "要求世代 {{desired}} · 適用世代 {{applied}}",
         "empty": "稼働中のサイトリスナーはありません",
-        "bound": "バインド済み"
+        "bound": "バインド済み",
+        "reportedRevision": "ポリシーのリビジョン {{revision}}"
       },
       "title": "エージェント",
       "description": "エッジエージェントの状態と、それらが終端するトンネル。",
@@ -3042,7 +3054,14 @@
       "pqPrefer": "優先（既定）",
       "pqRequire": "PQ のみ",
       "pqOff": "オフ",
-      "tlsPqSaved": "耐量子 TLS の既定値を更新しました"
+      "tlsPqSaved": "耐量子 TLS の既定値を更新しました",
+      "manageLogBuffer": "ログサービスでディスクバッファーディレクトリを管理",
+      "bufferDirectory": "ディスクバッファーディレクトリ",
+      "bufferPathError": "{{root}} またはその配下の絶対パスを指定してください。親ディレクトリ（..）やヌル文字は使用できません。",
+      "bufferSaved": "保存済みのディレクトリは {{path}} です。",
+      "bufferActive": "使用中のディレクトリは {{path}} です。{{root}} またはその配下を指定してください。空欄にするとディスクバッファーが無効になります。",
+      "bufferRestart": "保存しました。コントロールプレーンの再起動後に切り替わります。旧ディレクトリに未送信ログがある間は旧ディレクトリを使用します。",
+      "bufferSave": "バッファーディレクトリを保存"
     },
     "geo": {
       "title": "地域制限",
@@ -3997,6 +4016,84 @@
       "clearBreakGlass": "緊急管理者を解除",
       "breakGlassHint": "ローカル管理者を 1 人だけ緊急アカウントにできます。OIDC のみのポリシーを回避できます。",
       "autoProvisionCreateHint": "先にプロバイダーを保存し、ロールマッピングを追加してから自動作成を有効にしてください。"
+    },
+    "reports": {
+      "rangeOrder": "終了日時は開始日時より後にしてください。",
+      "rangeLimit": "集計期間は7日以内にしてください。",
+      "future": "終了日時は現在以前にしてください。",
+      "invalidTime": "有効な開始日時と終了日時を入力してください。",
+      "zone": "集計タイムゾーン",
+      "invalidZone": "有効なタイムゾーンを入力してください（例：Asia/Shanghai）。",
+      "from": "開始（端末の時刻）",
+      "to": "終了（端末の時刻）",
+      "scope": "対象サイト",
+      "selected": "{{total}} サイト選択中（上限 16）",
+      "removeSite": "{{address}} を選択から外す",
+      "selectSite": "対象サイトを1件以上選択してください。",
+      "create": "レポートを作成",
+      "jobs": "レポート一覧",
+      "noJobs": "レポートはありません",
+      "noJobsHint": "対象サイトと集計期間を選択してレポートを作成できます。",
+      "created": "作成日時",
+      "period": "集計期間",
+      "queued": "待機中",
+      "running": "作成中",
+      "ready": "作成済み",
+      "failed": "失敗",
+      "download": "{{format}} レポートをダウンロード",
+      "delete": "レポートを削除",
+      "confirm": "このレポートの PDF と CSV の両方を削除します。",
+      "fullscreen": "全画面表示",
+      "exit": "全画面表示を終了",
+      "updated": "更新日時 {{time}} · 15秒ごとに更新",
+      "source": "アクセスログを集計します。除外された静的リクエストは含みません。",
+      "stale": "一部のノードがオフラインか、データが古くなっています。",
+      "snapshot": "全ノードがオフラインのため、直近のオンライン時の統計を表示しています。",
+      "incomplete": "一部の時間帯の記録が欠落しています。",
+      "missing": "欠測",
+      "observed": "観測された件数",
+      "requests": "記録済みリクエスト",
+      "blocked": "ブロック",
+      "challenged": "チャレンジ",
+      "recent": "直近15分間",
+      "trend": "直近15分間のリクエストと処理の推移",
+      "noMetrics": "直近15分間の記録はありません。",
+      "ranking": "サイト別ランキング",
+      "partial": "一部",
+      "nodes": "ノードの状態",
+      "noNodes": "選択したサイトに割り当てられたノードはありません。",
+      "noHeartbeat": "ハートビートなし"
+    },
+    "asnData": {
+      "description": "トラフィック分析では、MMDB で AS 番号を識別し、名称表から対応する組織を表示します。",
+      "database": "ASN データベース",
+      "inactive": "未使用",
+      "missing": "ASN データベースが未インストールです。MMDB ファイルを選択してインストールすると、AS 番号を識別できます。",
+      "unavailable": "ASN データベースを読み込めません。ファイルのパス、権限、形式を確認してください。",
+      "details": "技術情報",
+      "operatorWarning": "アップロードすると運用担当者が指定したパスのファイルが置き換わります。削除は運用担当者が行います。",
+      "selectDatabase": "ASN MMDB ファイルを選択",
+      "install": "データベースをインストール",
+      "remove": "データベースを削除",
+      "names": "組織名の上書き",
+      "entries": "コンソールの上書き件数 {{entries}} 件",
+      "base": "組み込みの名称表を使用します。",
+      "operatorBase": "組み込みの名称表と {{path}} を使用します。",
+      "format": "UTF-8 の TSV ファイルをアップロードしてください。各行に AS 番号と組織名をタブ区切りで記載します。",
+      "selectNames": "ASN 名称表を選択",
+      "preview": "適用予定 {{entries}} 件。前回インポートした名称表を置き換えます。",
+      "validate": "ファイルを検証",
+      "apply": "名称表を適用",
+      "restore": "基本の名称表に戻す",
+      "processing": "処理中…",
+      "replaceConfirm": "運用担当者が指定したデータベースファイルを置き換えますか？",
+      "removeConfirm": "インストール済みの ASN データベースを削除しますか？",
+      "restoreConfirm": "コンソールからインポートした名称をすべて削除しますか？",
+      "tooLarge": "名称表は 16 MiB 以下にしてください。",
+      "readError": "ファイルが変更されたか読み取れません。もう一度選択して検証してください。",
+      "validated": "検証が完了しました。件数を確認してから適用してください。",
+      "validateAgain": "ファイルを再検証してから適用してください。",
+      "updated": "更新しました。"
     }
   },
   "challengeLevels": {
@@ -4058,5 +4155,9 @@
   },
   "notFound": {
     "title": "ページが見つかりません"
+  },
+  "consoleExt": {
+    "recordCount": "全 {{count}} 件",
+    "siteList": "サイト一覧"
   }
 }

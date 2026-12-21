@@ -6,9 +6,8 @@ import { useTranslation } from 'react-i18next'
 import {
   MagnifyingGlass,
   Globe,
-  List,
-  Prohibit,
-  Gear,
+  ShieldCheck,
+  FolderOpen,
   MoonStars,
   Translate,
   BookOpen,
@@ -26,6 +25,13 @@ const MAX_RESULTS = 10
 /** How many recently-run commands are remembered and shown on an empty query. */
 const RECENT_LIMIT = 5
 const RECENT_KEY = 'pingwaf.palette.recent'
+// These actions only navigated to an existing destination. Keep the old IDs
+// searchable and resolve existing recent entries to the canonical command.
+const navigationActions = [
+  { path: '/logs', id: 'action:open-logs', key: 'palette.openLogs' },
+  { path: '/blocked-ips', id: 'action:unblock-ip', key: 'palette.unblockIp' },
+  { path: '/settings', id: 'action:settings', key: 'palette.goToSettings' },
+]
 /** Official docs entry point, opened by the "documentation" action. */
 const DOCS_URL = 'https://www.pingwaf.com/docs'
 
@@ -49,8 +55,12 @@ function readRecent(): string[] {
     if (!raw) return []
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
-    return parsed
+    return [...new Set(parsed
       .filter((value): value is string => typeof value === 'string')
+      .map(id => {
+        const action = navigationActions.find(item => item.id === id)
+        return action ? 'nav:' + action.path : id
+      }))]
       .slice(0, RECENT_LIMIT)
   } catch {
     return []
@@ -83,7 +93,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
   const navigate = useNavigate()
   const toggleTheme = useThemeStore((s) => s.toggle)
   // Must mirror router/index.tsx's RequireAdmin, matching the Sidebar.
-  const isAdmin = useAuthStore((s) => s.user?.role) === 'admin'
+  const isAdmin = useAuthStore((s) => s.initialized && s.user?.role === 'admin')
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
   const [recentIds, setRecentIds] = useState<string[]>(readRecent)
@@ -116,14 +126,24 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
       // A docs page opens in a new tab; the console keeps its state.
       window.open(DOCS_URL, '_blank', 'noopener,noreferrer')
     }
+    const aliases = new Map(navigationActions.map(({path,id,key}) => [path, id + ' ' + t(key).toLowerCase()]))
+    aliases.set('/log-buffer', 'syslog 日志缓冲目录 log buffer directory ログバッファディレクトリ')
     const navCmds: Command[] = navigationGroups(isAdmin).flatMap(group => group.items.map(p => ({
       id: `nav:${p.to}`,
       label: t(p.labelKey),
-      aliases: p.to === '/log-buffer' ? 'syslog 日志缓冲目录 log buffer directory ログバッファディレクトリ' : undefined,
+      aliases: aliases.get(p.to),
       group: t(group.labelKey),
       icon: p.icon,
       run: () => go(p.to),
     })))
+    navCmds.push({
+      id: 'nav:/page-protection', label: t('pages.sites.pageProtection'), group: t('nav.sites'),
+      icon: ShieldCheck, run: () => go('/sites?view=protection'),
+    })
+    if (isAdmin) navCmds.push({
+      id: 'nav:/static-directories', label: t('nav.staticDirectories'), group: t('nav.agents'),
+      icon: FolderOpen, run: () => go('/agents?view=directories'),
+    })
     const siteCmds: Command[] = (sites ?? []).map((s) => ({
       id: `site:${s.id}`,
       label: formatSiteAddress(s) || s.name,
@@ -139,20 +159,6 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
         icon: Plus,
         // SitesListPage opens its create dialog for `?new=1`.
         run: () => go('/sites?new=1'),
-      },
-      {
-        id: 'action:open-logs',
-        label: t('palette.openLogs'),
-        group: t('palette.actions'),
-        icon: List,
-        run: () => go('/logs'),
-      },
-      {
-        id: 'action:unblock-ip',
-        label: t('palette.unblockIp'),
-        group: t('palette.actions'),
-        icon: Prohibit,
-        run: () => go('/blocked-ips'),
       },
       {
         id: 'action:theme',
@@ -183,13 +189,6 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
         group: t('palette.docs'),
         icon: BookOpen,
         run: openDocs,
-      },
-      {
-        id: 'action:settings',
-        label: t('palette.goToSettings'),
-        group: t('palette.actions'),
-        icon: Gear,
-        run: () => go('/settings'),
       },
     ]
     return [...navCmds, ...siteCmds, ...actionCmds]

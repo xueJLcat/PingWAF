@@ -40,13 +40,19 @@ export function ListenerPolicyDialog({ node, name, close }: { node: string; name
     },
     onSuccess: async () => {
       setDraft(undefined)
-      await Promise.all([query.refetch(), client.invalidateQueries({ predicate: query => query.queryKey.includes('ingress-options') })])
+      await Promise.all([
+        query.refetch(),
+        client.invalidateQueries({ predicate: query => query.queryKey.includes('ingress-options') }),
+        client.invalidateQueries({ queryKey: ['static-sites', 'ingress'] }),
+      ])
     },
   })
   const observed = data?.observed
+  const staleReport = observed && observed.policy_revision !== data?.policy.revision
   const state = !data?.online ? 'offline' : !observed ? 'incompatible'
+    : staleReport ? 'pending'
     : observed.sockets.some(s => !s.bound) ? 'partial'
-    : observed.policy_revision !== data.policy.revision || !observed.applied_generation || observed.applied_generation !== observed.desired_generation ? 'pending' : 'applied'
+    : !observed.applied_generation || observed.applied_generation !== observed.desired_generation ? 'pending' : 'applied'
   function startEdit() {
     if (!data) return
     write.reset()
@@ -100,14 +106,14 @@ export function ListenerPolicyDialog({ node, name, close }: { node: string; name
         </section>}
       </>}
       {observed && <section className="border-t border-line pt-4">
-        <h3 className="font-medium">{label('report')}</h3>
+        <h3 className="font-medium">{label('report')} · {label('reportedRevision', { revision: observed.policy_revision })}</h3>
         <p className="mb-2 mt-1 text-xs text-fg-subtle">{label('generation', { desired: observed.desired_generation, applied: observed.applied_generation || label('pending') })}</p>
         {observed.sockets.length === 0 && <p className="text-fg-subtle">{label('empty')}</p>}
         <ul className="divide-y divide-line">
           {observed.sockets.map(s => <li key={s.protocol + '/' + s.address + '/' + s.port} className="flex flex-wrap items-center justify-between gap-2 py-2">
             <span className="flex min-w-0 items-center gap-2"><Badge>{s.protocol.toUpperCase()}</Badge>
               <code className="break-all">{s.address.includes(':') ? '[' + s.address + ']' : s.address}:{s.port}</code></span>
-            <Badge tone={s.bound ? 'success' : 'danger'}>{s.bound ? label('bound') : (s.error || label('partial'))}</Badge>
+            <Badge className="max-w-full whitespace-normal [overflow-wrap:anywhere]" tone={s.bound ? 'success' : 'danger'}>{s.bound ? label('bound') : (s.error || label('partial'))}</Badge>
           </li>)}
         </ul>
       </section>}

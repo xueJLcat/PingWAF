@@ -15,6 +15,7 @@ import {
   CopySimple,
 } from '@phosphor-icons/react'
 import { PageHeader } from '@/components/PageHeader'
+import { InventoryTabs, MaintenanceTargets } from './MaintenanceTargetsPage'
 import { Card, CardBody } from '@/components/ui/Card'
 import { Badge, type BadgeTone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
@@ -30,6 +31,7 @@ import { TlsBadge } from '@/components/ssl/TlsBadge'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
 import { sitesApi, siteKeys } from '@/api/sites'
+import { staticApi } from '@/api/staticSites'
 import { sslApi } from '@/api/ssl'
 import { useAuthStore } from '@/stores/authStore'
 import { Select } from '@/components/ui/Select'
@@ -135,6 +137,12 @@ function AdditionalListeners({ site }: { site: Site }) {
   </span>
 }
 
+type DeleteImpact = Awaited<ReturnType<typeof staticApi.deletion>>
+
+function needsImpact(site: Site) {
+  return site.site_handler?.kind === 'zip' || site.site_handler?.kind === 'static'
+}
+
 export function SitesListPage() {
   const { t } = useTranslation()
   const navigate = useNavigate()
@@ -142,6 +150,7 @@ export function SitesListPage() {
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
   const isAdmin = useAuthStore(s => s.user?.role === 'admin')
+  const user = useAuthStore(s => s.user?.id)
 
   const [query, setQuery] = useState('')
   const debouncedQuery = useDebouncedValue(query.trim(), 350)
@@ -158,11 +167,11 @@ export function SitesListPage() {
     done: number
     failed: string[]
   } | null>(null)
-  const [pendingBatchDelete, setPendingBatchDelete] = useState(false)
   const [pendingBatchToggle, setPendingBatchToggle] = useState<
     'pause' | 'resume' | null
   >(null)
-  const [pendingDelete, setPendingDelete] = useState<Site | null>(null)
+  // Freeze the exact rows shown at confirmation, even if search or a refetch changes the list.
+  const [pendingDelete, setPendingDelete] = useState<{ rows: Site[]; batch: boolean } | null>(null)
   const [pendingToggle, setPendingToggle] = useState<Site | null>(null)
   // Mobile card list pages client-side; the desktop table keeps its own pager.
   const [cardPage, setCardPage] = useState(1)
@@ -177,7 +186,10 @@ export function SitesListPage() {
   /** Cloning copies secrets, so the operator must acknowledge it explicitly. */
   const [cloneSensitiveAck, setCloneSensitiveAck] = useState(false)
 
+  const [searchParams, setSearchParams] = useSearchParams()
+  const protectionView = searchParams.get('view') === 'protection'
   const sitesQuery = useQuery({
+    enabled: !protectionView,
     queryKey: siteKeys.list({ search: debouncedQuery || undefined }),
     queryFn: () => sitesApi.inventory({ search: debouncedQuery || undefined }),
     select: (page) => page.items,
@@ -185,6 +197,7 @@ export function SitesListPage() {
 
   // Per-site request/blocked counters live in analytics, not in `/sites`.
   const trafficQuery = useQuery({
+    enabled: !protectionView,
     queryKey: analyticsKeys.sites({}),
     queryFn: () => analyticsApi.sitesOverview(),
     staleTime: 60_000,
@@ -204,7 +217,7 @@ export function SitesListPage() {
   const summaries = useQuery({
     queryKey: [...siteKeys.all, 'deployment-summaries', activeIds],
     queryFn: () => sitesApi.deploymentSummaries(activeIds),
-    enabled: activeIds.length > 0,
+    enabled: !protectionView && activeIds.length > 0,
     refetchInterval: 20_000,
   })
   const statusCell = (site: Site) => {
@@ -269,7 +282,7 @@ export function SitesListPage() {
       try {
         await apply(rows[done])
       } catch {
-        failed.push(rows[done].domain || rows[done].id)
+        failed.push(formatSiteAddress(rows[done]) || rows[done].id)
       }
     }
     setBatch({ kind, total: rows.length, done: rows.length, failed: [...failed] })
@@ -307,16 +320,13 @@ export function SitesListPage() {
     )
   }
 
-  const batchDelete = () => {
-    const rows = sites.filter((s) => selected.has(s.id))
-    setPendingBatchDelete(false)
-    void runBatch('delete', rows, (s) => sitesApi.delete(s.id))
-  }
-
-
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: siteKeys.all })
     void queryClient.invalidateQueries({ queryKey: analyticsKeys.all })
+    void queryClient.invalidateQueries({ queryKey: ['maintenance-targets', user, 'sites'] })
+    for (const key of ['static-sites', 'static-versions', 'static-operations', 'static-drafts-list']) {
+      void queryClient.invalidateQueries({ queryKey: [key] })
+    }
   }
 
   const refreshPortClaims = (err: unknown) => {
@@ -411,15 +421,52 @@ export function SitesListPage() {
     },
   })
 
+  const staticIds = pendingDelete?.rows.filter(needsImpact).map(site => site.id) ?? []
+  const impacts = useQuery({
+    queryKey: ['site-delete-preview', user, staticIds],
+    enabled: canWrite && staticIds.length > 0,
+    // The reviewed snapshot must never change silently while the dialog is open.
+    gcTime: 0, staleTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
+    queryFn: async ({ signal }) => {
+      const result = new Map<string, DeleteImpact>()
+      for (const id of staticIds) {
+        signal.throwIfAborted()
+        const impact = await staticApi.deletion(id)
+        if (!impact?.token?.trim() || !Number.isSafeInteger(impact.versions) || impact.versions < 0 ||
+            !Number.isSafeInteger(impact.drafts) || impact.drafts < 0 || !Array.isArray(impact.targets)) {
+          throw new Error(t('pages.sites.invalidDeletionPreview'))
+        }
+        result.set(id, impact)
+      }
+      return result
+    },
+  })
+  async function deleteReviewed(site: Site) {
+    if (!needsImpact(site)) return sitesApi.delete(site.id)
+    const token = impacts.data?.get(site.id)?.token
+    if (!token) throw new Error(t('pages.sites.invalidDeletionPreview'))
+    await staticApi.deleteSite(site.id, token)
+  }
   const deleteSite = useMutation({
-    mutationFn: (id: string) => sitesApi.delete(id),
-    onSuccess: (_data, id) => {
-      const removed = sites.find((s) => s.id === id)
-      toast.success(t('pages.sites.deleted'), removed?.domain)
+    mutationFn: deleteReviewed,
+    onSuccess: (_data, site) => {
+      toast.success(t('pages.sites.deleted'), site.domain)
       setPendingDelete(null)
       invalidate()
     },
   })
+  const canDelete = canWrite && !!pendingDelete?.rows.length && !batch && !deleteSite.isPending &&
+    (!staticIds.length || (impacts.isSuccess && impacts.fetchStatus === 'idle' && !deleteSite.isError &&
+      staticIds.every(id => impacts.data.has(id))))
+  function confirmDelete() {
+    if (!canDelete || !pendingDelete) return
+    if (pendingDelete.batch) {
+      setPendingDelete(null)
+      void runBatch('delete', pendingDelete.rows, deleteReviewed)
+    } else {
+      deleteSite.mutate(pendingDelete.rows[0])
+    }
+  }
 
   const openCreate = () => {
     setEditing(null)
@@ -433,7 +480,6 @@ export function SitesListPage() {
   // and the parameter is then removed with `replace` so refresh/back does not
   // re-open the dialog. A read-only account consumes the parameter without
   // opening a dialog it could not submit (the server would answer 403).
-  const [searchParams, setSearchParams] = useSearchParams()
   const [urlCreateOpen, setUrlCreateOpen] = useState(false)
   const inventorySite = cloneOpen ? undefined : editing?.id
   const showCertificate = !editing && ingressRows(form.ingress).some(row => row.startsWith('https:'))
@@ -755,9 +801,9 @@ export function SitesListPage() {
         size="icon"
         variant="ghost"
         aria-label={t('common.delete')}
-        disabled={!canWrite}
+        disabled={!canWrite || !!batch}
         className="pw-touch-target hover:text-fg-danger"
-        onClick={() => setPendingDelete(r)}
+        onClick={() => setPendingDelete({ rows: [r], batch: false })}
         icon={<Trash weight="duotone" className="h-4 w-4" />}
       />
     </div>
@@ -999,7 +1045,7 @@ export function SitesListPage() {
     <div className="animate-slide-up">
       <PageHeader
         title={t('pages.sites.title')}
-        description={t('pages.sites.description')}
+        description={t(protectionView ? 'nav.chooseProtectionSite' : 'pages.sites.description')}
         actions={
           canWrite ? (
             <Button
@@ -1013,6 +1059,22 @@ export function SitesListPage() {
         }
       />
 
+      <InventoryTabs
+        label={t('pages.sites.title')}
+        className="mb-4"
+        items={[
+          { value: 'sites', label: t('consoleExt.siteList') },
+          { value: 'protection', label: t('pages.sites.pageProtection') },
+        ]}
+        value={protectionView ? 'protection' : 'sites'}
+        onChange={value => {
+          const next = new URLSearchParams(searchParams)
+          if (value === 'protection') next.set('view', value)
+          else next.delete('view')
+          setSearchParams(next)
+        }}
+      />
+      {protectionView ? <MaintenanceTargets target="sites" /> : <>
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <div className="w-full max-w-sm">
           <Input
@@ -1057,7 +1119,7 @@ export function SitesListPage() {
             <Button size="sm" variant="secondary" icon={<Play weight="duotone" className="h-4 w-4" />} onClick={() => setPendingBatchToggle('resume')}>
               {t('pages.sites.activate')}
             </Button>
-            <Button size="sm" variant="secondary" className="hover:text-fg-danger" icon={<Trash weight="duotone" className="h-4 w-4" />} onClick={() => setPendingBatchDelete(true)}>
+            <Button size="sm" variant="secondary" className="hover:text-fg-danger" icon={<Trash weight="duotone" className="h-4 w-4" />} onClick={() => setPendingDelete({ rows: sites.filter(site => selected.has(site.id)), batch: true })}>
               {t('common.delete')}
             </Button>
             <Button size="sm" variant="ghost" icon={<X weight="bold" className="h-4 w-4" />} onClick={clearSelection}>
@@ -1139,6 +1201,7 @@ export function SitesListPage() {
         </Card>
       )}
 
+      </>}
       {/* Create / edit dialog */}
       <Dialog
         size="lg"
@@ -1556,26 +1619,40 @@ export function SitesListPage() {
         )}
       </ConfirmDialog>
 
-      {/* Delete confirmation */}
+      {/* Single and batch deletes share one impact review. */}
       <ConfirmDialog
         open={pendingDelete !== null}
-        onClose={() => setPendingDelete(null)}
-        onConfirm={() => pendingDelete && deleteSite.mutate(pendingDelete.id)}
-        title={t('pages.sites.deleteTitle')}
-        description={t('pages.sites.deleteDescription')}
+        onClose={() => { deleteSite.reset(); setPendingDelete(null) }}
+        onConfirm={confirmDelete}
+        disabled={!canDelete}
+        title={t(pendingDelete?.batch ? 'common.batch.deleteTitle' : 'pages.sites.deleteTitle')}
+        description={pendingDelete?.batch
+          ? t('common.batch.deleteDescription', { count: pendingDelete.rows.length })
+          : t('pages.sites.deleteDescription')}
         confirmLabel={t('common.delete')}
         loading={deleteSite.isPending}
       >
-        {pendingDelete && (
-          <div className="rounded-md border border-line bg-recessed px-3 py-2">
-            <p className="pw-mono text-[13px] font-medium text-fg-strong">{formatSiteAddress(pendingDelete)}</p>
-            <p className="mt-0.5 text-xs text-fg-subtle">
-              {t('pages.sites.deleteMeta', {
-                requests: formatNumber(trafficBySite.get(pendingDelete.id)?.requests ?? 0),
-              })}
-            </p>
-          </div>
-        )}
+        {staticIds.length > 0 && impacts.fetchStatus !== 'idle' && <p role="status">{t('pages.sites.checkingDeletion')}</p>}
+        {(impacts.error || deleteSite.error) && <ErrorState variant="inline" error={impacts.error ?? deleteSite.error}
+          retrying={impacts.isFetching} onRetry={staticIds.length ? () => { deleteSite.reset(); void impacts.refetch() } : undefined} />}
+        <ul className="max-h-72 divide-y divide-line overflow-y-auto rounded-md border border-line bg-recessed px-3 text-[13px]">
+          {pendingDelete?.rows.map(site => {
+            const impact = impacts.data?.get(site.id)
+            return <li key={site.id} className="space-y-1 break-all py-2">
+              <p className="pw-mono font-medium text-fg-strong">{formatSiteAddress(site)}</p>
+              {!pendingDelete.batch && <p className="text-xs text-fg-subtle">
+                {t('pages.sites.deleteMeta', { requests: formatNumber(trafficBySite.get(site.id)?.requests ?? 0) })}
+              </p>}
+              {impact && <>
+                <p>{t('staticSites.deletionCounts', { versions: impact.versions, drafts: impact.drafts })}</p>
+                {!impact.targets.length && <p>{t('staticSites.unassigned')}</p>}
+                {impact.targets.map(node => <p key={node.node_id} className="text-xs text-fg-subtle">
+                  {node.name} · {node.node_id} · {node.entries.map(entry => entry.protocol + ':' + entry.port).join(', ')}
+                </p>)}
+              </>}
+            </li>
+          })}
+        </ul>
       </ConfirmDialog>
       {/* Batch pause / resume confirmation */}
       <ConfirmDialog
@@ -1606,26 +1683,6 @@ export function SitesListPage() {
                 ? selected.has(s.id) && s.status === 'paused'
                 : selected.has(s.id) && s.status === 'active',
             )
-            .map((s) => (
-              <p key={s.id} className="pw-mono truncate text-[13px] text-fg-strong">
-                {formatSiteAddress(s)}
-              </p>
-            ))}
-        </div>
-      </ConfirmDialog>
-      {/* Batch delete confirmation */}
-      <ConfirmDialog
-        open={pendingBatchDelete}
-        onClose={() => setPendingBatchDelete(false)}
-        onConfirm={batchDelete}
-        title={t('common.batch.deleteTitle')}
-        description={t('common.batch.deleteDescription', { count: selectedIds.length })}
-        confirmLabel={t('common.delete')}
-        tone="danger"
-      >
-        <div className="max-h-40 overflow-y-auto rounded-md border border-line bg-recessed px-3 py-2">
-          {sites
-            .filter((s) => selected.has(s.id))
             .map((s) => (
               <p key={s.id} className="pw-mono truncate text-[13px] text-fg-strong">
                 {formatSiteAddress(s)}

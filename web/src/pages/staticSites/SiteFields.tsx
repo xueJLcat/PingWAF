@@ -5,7 +5,7 @@ import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
 import { ErrorState } from '@/components/ErrorState'
 import { SiteIngressFields } from '@/pages/sites/SiteIngressFields'
-import { useIngress, type SiteForm } from './siteForm'
+import { useIngress, usesTls, type SiteForm } from './siteForm'
 import { sslApi } from '@/api/ssl'
 
 export function SiteFields({
@@ -21,9 +21,7 @@ export function SiteFields({
 }) {
   const { t } = useTranslation()
   const options = useIngress(siteId)
-  const tls = [form.ingress.listener, ...(form.ingress.additional ?? [])].some((value) =>
-    value.startsWith('https:'),
-  )
+  const tls = usesTls(form.ingress)
   const certificates = useQuery({
     queryKey: ['certificates', 'site-creation'],
     queryFn: () => sslApi.inventory(),
@@ -55,7 +53,7 @@ export function SiteFields({
         archive={archive}
         canPause={!siteId}
         value={form.ingress}
-        onChange={(ingress) => change({ ...form, ingress })}
+        onChange={(ingress) => change({ ...form, ingress, certificate: usesTls(ingress) ? form.certificate : '' })}
         inventory={options.data}
         loadError={options.isError}
       />

@@ -61,6 +61,21 @@ async fn publication_is_atomic_private_and_idempotent_postgres() {
     )
     .await
     .unwrap();
+    for condition in [HeaderMap::new(), headers(saved.revision), headers(w.revision)] {
+        let result = file(
+            State(s.clone()),
+            admin.clone(),
+            Path(w.id),
+            page("index.html", b"").0,
+            condition.clone(),
+        ).await;
+        if condition == headers(w.revision) {
+            assert!(matches!(result, Err(ApiError::PreconditionFailed(_))));
+        } else {
+            let bytes = axum::body::to_bytes(result.unwrap().into_body(), 64).await.unwrap();
+            assert_eq!(&bytes[..], b"first");
+        }
+    }
     let (q, b) = page("stale.txt", b"stale");
     assert!(matches!(
         put_file(

@@ -650,7 +650,7 @@ function LoginSecurityCard({ canWrite }: { canWrite: boolean }) {
 
   const [anomalyEnabled, setAnomalyEnabled] = useState<boolean | null>(null)
   const [baseline, setBaseline] = useState<string>('')
-  const [trustedHeader, setTrustedHeader] = useState<string>('')
+  const [trustedHeader, setTrustedHeader] = useState<string | null>(null)
   const [trustLastHop, setTrustLastHop] = useState<boolean | null>(null)
   const [useGeo, setUseGeo] = useState<boolean | null>(null)
   const [geoUrl, setGeoUrl] = useState<string>('')
@@ -662,7 +662,7 @@ function LoginSecurityCard({ canWrite }: { canWrite: boolean }) {
       ...stored,
       anomaly_enabled: anomalyEnabled ?? stored.anomaly_enabled,
       baseline_count: baseline === '' ? stored.baseline_count : Number(baseline),
-      trusted_header: trustedHeader === '' ? stored.trusted_header : trustedHeader.trim().toLowerCase(),
+      trusted_header: trustedHeader === null ? stored.trusted_header : trustedHeader.trim().toLowerCase(),
       trust_last_hop: trustLastHop ?? stored.trust_last_hop,
       geoip_local_enabled: useGeo ?? stored.geoip_local_enabled,
       online_geo_url: geoUrl === '' ? stored.online_geo_url : geoUrl.trim(),
@@ -677,7 +677,7 @@ function LoginSecurityCard({ canWrite }: { canWrite: boolean }) {
       queryClient.invalidateQueries({ queryKey: ['login-security'] })
       setAnomalyEnabled(null)
       setBaseline('')
-      setTrustedHeader('')
+      setTrustedHeader(null)
       setTrustLastHop(null)
       setUseGeo(null)
       setGeoUrl('')
@@ -741,7 +741,7 @@ function LoginSecurityCard({ canWrite }: { canWrite: boolean }) {
           />
           <Input
             label={t('pages.notifications.trustedHeader')}
-            value={trustedHeader === '' ? current?.trusted_header ?? '' : trustedHeader}
+            value={trustedHeader ?? current?.trusted_header ?? ''}
             onChange={(e) => setTrustedHeader(e.target.value)}
             placeholder="x-forwarded-for"
           />

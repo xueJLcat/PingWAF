@@ -66,7 +66,10 @@ function SnapshotAction({ label, icon, onClick, loading, danger }: {
 
 function scopeLabel(row: ConfigVersionSummary | null, t: TFunction): string {
   if (!row) return '—'
-  if (row.scope === 'site') return row.site_domain ?? row.site_id ?? '—'
+  if (row.scope === 'site') {
+    if (row.site_domain && row.site_id) return `${row.site_domain} · ${row.site_id.slice(0, 8)}`
+    return row.site_domain ?? row.site_id ?? '—'
+  }
   return t(row.scope === DEPLOYMENT_SCOPE ? 'pages.configVersions.deploymentScope' : 'pages.configVersions.globalScope')
 }
 

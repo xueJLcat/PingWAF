@@ -130,7 +130,7 @@ export function ProtectionPage() {
     custom: t('pages.protection.tabCustom'),
     paths: t('pages.protection.tabPaths'),
     cc: t('pages.protection.tabCc'),
-    integrity: '网页防篡改',
+    integrity: t('pages.sites.pageProtection'),
   }
 
   return (

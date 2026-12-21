@@ -8,9 +8,12 @@ import { staticApi, type Contents, type Workspace } from '@/api/staticSites'
 import { siteKeys, sitesApi } from '@/api/sites'
 import type { SiteDetail } from '@/api/types'
 import { StaticSitePage } from './StaticSitePage'
+import { StaticSitesPage } from './StaticSitesPage'
+import { formRequest, initialForm } from './siteForm'
 import { WorkspacePage } from './WorkspacePage'
 
-vi.mock('@/hooks', () => ({ useCanWrite: () => true }))
+const access = vi.hoisted(() => ({ canWrite: true }))
+vi.mock('@/hooks', () => ({ useCanWrite: () => access.canWrite }))
 vi.mock('react-i18next', async (original) => ({
   ...(await original<typeof import('react-i18next')>()),
   useTranslation: () => ({ t: (key: string) => key }),
@@ -57,6 +60,7 @@ async function flush(update: () => unknown = () => {}) {
 }
 
 beforeEach(async () => {
+  access.canWrite = true
   root = createRoot(document.body.appendChild(document.createElement('div')))
   client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
   client.setQueryData(key, workspace)
@@ -64,6 +68,7 @@ beforeEach(async () => {
   client.setQueryData(['static-sites', 'ingress', null], { writes_enabled: true, agents: [] })
   client.setQueryData(['static-file', base, 1, 'index.html'], { value: 'old', bom: false, eol: '\n' })
   router = createMemoryRouter([
+    { path: '/static-sites', element: <StaticSitesPage /> },
     { path: '/:id', element: <WorkspacePage /> },
     { path: '/published/:siteId', element: <StaticSitePage /> },
   ], { initialEntries: ['/draft'] })
@@ -80,7 +85,65 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
+describe('static site controls', () => {
+  it('drops an obsolete certificate when the last HTTPS listener is removed', () => {
+    const form = initialForm({ ingress_protocol: 'https', ingress_port: 443, certificate_id: 'cert' })
+    expect(formRequest(form).certificate_id).toBe('cert')
+    form.ingress.listener = 'http:80'
+    form.ingress.additional = ['https:8443']
+    expect(formRequest(form).certificate_id).toBe('cert')
+    form.ingress.additional = []
+    expect(formRequest(form)).not.toHaveProperty('certificate_id')
+  })
+
+  it('moves between sections by keyboard without losing the list filters', async () => {
+    client.setQueryData(['static-drafts-list'], [])
+    client.setQueryData(['static-operations', 'list', 1], [])
+    await flush(() => router.navigate('/static-sites?tab=drafts&search=docs'))
+    const drafts = button('staticSites.myDrafts')
+    expect(drafts.getAttribute('aria-selected')).toBe('true')
+    expect(document.body.textContent).toContain('staticSites.noDrafts')
+    await flush(() => drafts.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })))
+    const operations = button('staticSites.operations')
+    expect(document.activeElement).toBe(operations)
+    expect(operations.getAttribute('aria-selected')).toBe('true')
+    expect(document.body.textContent).toContain('staticSites.noOperations')
+    expect(router.state.location.search).toBe('?tab=operations&search=docs')
+  })
+
+  it('ignores write-only sections for a viewer with a saved draft link', async () => {
+    access.canWrite = false
+    client.setQueryData(['static-sites', 'list', { page: 1, page_size: 20 }], { total: 0, items: [] })
+    client.setQueryData(['static-sites', 'agent-options'], { items: [] })
+    await flush(() => router.navigate('/static-sites?tab=drafts'))
+    expect(document.body.textContent).toContain('staticSites.emptySites')
+    expect(document.body.textContent).not.toContain('staticSites.myDrafts')
+    expect(document.querySelector('a[href="/static-sites/new"]')).toBeNull()
+    expect(client.getQueryState(['static-drafts-list'])).toBeUndefined()
+  })
+})
+
 describe('revisioned static workspace', () => {
+  it('reads the displayed revision and replaces the exact whitespace-sensitive path', async () => {
+    const path = ' index.html '
+    const read = vi.spyOn(staticApi, 'read').mockRejectedValue(new Error('stale'))
+    const write = vi.spyOn(staticApi, 'write').mockResolvedValue(workspace)
+    await flush(() => client.setQueryData(['entries', base, 1], {
+      ...contents, entries: [...contents.entries, { path, kind: 'file', size: 5 }],
+    }))
+    await flush(() => button(path + ' · 5 B').click())
+    expect(read).toHaveBeenCalledWith(base, path, 1)
+    await flush(() => button('staticSites.downloadFile').click())
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(read).toHaveBeenLastCalledWith(base, path, 1)
+    act(() => button('staticSites.replaceFile').click())
+    const input = document.querySelector<HTMLInputElement>('form input[type=file]')!
+    const file = new File(['new'], 'index.html')
+    Object.defineProperty(input, 'files', { value: [file] })
+    act(() => { input.dispatchEvent(new Event('change', { bubbles: true })) })
+    await flush(() => document.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+    expect(write).toHaveBeenCalledExactlyOnceWith(workspace, path, 'replace', file)
+  })
   it('retains local text through a workspace refresh error, failed listing and remote deletion', async () => {
     act(() => button('index.html · 3 B').click())
     type(document.querySelector('textarea')!, 'my changes')

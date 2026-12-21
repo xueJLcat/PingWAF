@@ -10,6 +10,13 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## Local changes based on PingWAF 0.33.39
 
+Consolidated page protection and static directories into the site and agent
+tabs. Kept legacy links and a single editor for each ASN and log buffer
+setting. Static file reads can check a draft revision. The main site list
+reviews static deletion impact for single and batch actions. Improved mobile
+reports, live data status, IP group scope checks, log cleanup safeguards and
+Syslog file replacement. See [console shortcuts](docs/user-guide.md#console-shortcuts-in-native-builds).
+
 Native Linux AMD64 builds can embed their matching agent package. Add node
 downloads only that archive from the authenticated console, verifies SHA-256
 and prompts for the agent key separately. The installer checks the edge build

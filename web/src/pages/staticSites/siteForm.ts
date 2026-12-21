@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import type { CreateSiteRequest } from '@/api/types'
 import { sitesApi, type IngressOptions } from '@/api/sites'
-import { ingressPortError, ingressRequest, type IngressDraft } from '@/pages/sites/ingressForm'
+import { ingressPortError, ingressRequest, ingressRows, type IngressDraft } from '@/pages/sites/ingressForm'
 
 export interface SiteForm {
   name: string
@@ -24,13 +24,16 @@ export function initialForm(site?: Partial<CreateSiteRequest> | null): SiteForm 
     },
   }
 }
+export function usesTls(ingress: IngressDraft) {
+  return ingressRows(ingress).some((entry) => entry.startsWith('https:'))
+}
 export function formRequest(form: SiteForm): CreateSiteRequest {
   return {
     name: form.name.trim(),
     domain: form.domain.trim(),
     alternate_domains: form.aliases.split(/[\s,]+/).filter(Boolean),
     ...ingressRequest(form.ingress, ''),
-    ...(form.certificate ? { certificate_id: form.certificate } : {}),
+    ...(form.certificate && usesTls(form.ingress) ? { certificate_id: form.certificate } : {}),
   }
 }
 export function useIngress(siteId?: string, enabled = true) {

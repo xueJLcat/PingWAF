@@ -61,9 +61,10 @@ export function FilesPanel({
   const pendingInput = dirty || (!!task && (!!name || !!file || nested))
   const { byPath, rows } = useMemo(() => fileTree(contents.entries), [contents.entries])
   const row = byPath.get(path)
+  const revision = workspace ? contents.revision : undefined
   const source = useQuery({
     queryKey: ['static-file', base, contents.revision, path],
-    queryFn: async () => decodeText(await staticApi.read(base, path)),
+    queryFn: async () => decodeText(await staticApi.read(base, path, revision)),
     enabled: row?.kind === 'file' && row.size <= 512 * 1024,
     retry: false,
   })
@@ -82,7 +83,11 @@ export function FilesPanel({
   useEffect(() => {
     onDirty?.(pendingInput || write.isPending)
   }, [pendingInput, write.isPending, onDirty])
-  const getFile = useMutation({ mutationFn: async () => download(await staticApi.read(base, path), path) })
+  const getFile = useMutation({ mutationFn: async () => download(await staticApi.read(base, path, revision), path) })
+  function refreshWorkspace() {
+    void client.invalidateQueries({ queryKey: ['workspace', workspace?.id] })
+    void client.invalidateQueries({ queryKey: ['entries', base] })
+  }
   const leave = useCallback((fn: () => void) => {
     if (pendingInput) setDiscard(() => fn)
     else fn()
@@ -118,7 +123,8 @@ export function FilesPanel({
   const staleEdit = edit && edit.revision !== contents.revision
   function perform() {
     if (!workspace || locked || staleTask) return
-    const target = name.trim()
+    // Whitespace is significant in ZIP entries. Never redirect a replacement to a sibling.
+    const target = task === 'replace' ? path : name
     switch (task) {
       case 'directory':
         write.mutate(() => staticApi.mkdir(workspace, target))
@@ -212,12 +218,15 @@ export function FilesPanel({
         <div className="min-w-0 space-y-3">
           {row || edit ? (
             <>
-              <h3 className="break-all font-mono">{path}</h3>
+              <h3 className="whitespace-pre-wrap break-all font-mono">{path}</h3>
               {row?.kind === 'file' && <p className="text-xs">{source.data ? 'UTF-8' : msg('file')} · {row.size} B</p>}
               {row?.sha256 && <p className="break-all text-xs">SHA-256 · {row.sha256}</p>}
               {source.isFetching && !source.data && <p role="status">{t('common.loading')}</p>}
               {source.error && (
-                <ErrorState error={source.error} variant="inline" onRetry={() => void source.refetch()} />
+                <ErrorState error={source.error} variant="inline" onRetry={() => {
+                  if (workspace) refreshWorkspace()
+                  void source.refetch()
+                }} />
               )}
               {staleEdit && workspace && (
                 <section className="space-y-2 rounded border border-line p-2">
@@ -287,7 +296,7 @@ export function FilesPanel({
                   </Button>
                 )}
                 {row?.kind === 'file' && (
-                  <Button disabled={getFile.isPending} onClick={() => getFile.mutate()}>
+                  <Button disabled={getFile.isPending || locked} onClick={() => getFile.mutate()}>
                     {t('staticSites.downloadFile')}
                   </Button>
                 )}
@@ -346,7 +355,7 @@ export function FilesPanel({
                   }}
                 />
               )}
-              {task === 'delete' && <p>{t('staticSites.deletePath', { path, count: childCount })}</p>}
+              {task === 'delete' && <p className="whitespace-pre-wrap break-all">{t('staticSites.deletePath', { path, count: childCount })}</p>}
               {task === 'delete' && childCount > 0 && (
                 <label className="pw-touch-check flex items-center gap-2">
                   <input type="checkbox" disabled={locked || staleTask} checked={nested} onChange={(e) => setNested(e.target.checked)} />{' '}
@@ -360,7 +369,7 @@ export function FilesPanel({
                   variant={task === 'delete' ? 'danger' : 'primary'}
                   disabled={
                     locked || staleTask ||
-                    (task === 'delete' ? childCount > 0 && !nested : !name.trim()) ||
+                    (task === 'delete' ? childCount > 0 && !nested : !name) ||
                     ((task === 'upload' || task === 'replace') && !file)
                   }
                 >
@@ -379,13 +388,10 @@ export function FilesPanel({
         <ErrorState
           variant="inline"
           error={write.error}
-          onRetry={() => {
-            void client.invalidateQueries({ queryKey: ['workspace', workspace?.id] })
-            void client.invalidateQueries({ queryKey: ['entries', base] })
-          }}
+          onRetry={refreshWorkspace}
         />
       )}
-      {getFile.error && <ErrorState variant="inline" error={getFile.error} />}
+      {getFile.error && <ErrorState variant="inline" error={getFile.error} onRetry={workspace ? refreshWorkspace : undefined} />}
     </section>
   )
 }
@@ -435,7 +441,7 @@ const FileList = memo(function FileList({ rows, path, select, locked }: {
               type="button"
               disabled={locked}
               aria-pressed={path === entry.path}
-              className="block min-h-11 min-w-0 flex-1 break-all rounded px-2 py-1.5 text-left text-sm hover:bg-recessed aria-pressed:bg-brand-soft md:min-h-8"
+              className="block min-h-11 min-w-0 flex-1 whitespace-pre-wrap break-all rounded px-2 py-1.5 text-left text-sm hover:bg-recessed aria-pressed:bg-brand-soft md:min-h-8"
               onClick={() => select(entry.path)}
             >
               {entry.path}

@@ -656,9 +656,15 @@ async fn file(
     u: AuthUser,
     Path(id): Path<Uuid>,
     Query(q): Query<FileQuery>,
+    h: HeaderMap,
 ) -> Result<Response, ApiError> {
     let _p = worker()?;
-    let (_, _, t) = read_tree(&s, &u, id).await?;
+    let (workspace, _, t) = read_tree(&s, &u, id).await?;
+    // The file and revision must come from the same repeatable-read snapshot.
+    // Older clients without a condition still read the current workspace.
+    if h.contains_key("if-match") && revision(&h)? != workspace.revision {
+        return Err(stale());
+    }
     Ok(attachment(file_bytes(&t, &q.path)?))
 }
 async fn version_bytes(

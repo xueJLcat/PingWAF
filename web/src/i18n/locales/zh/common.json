@@ -191,7 +191,11 @@
     "test": "测试草稿",
     "sent": "测试报文已写出，请到接收端核对标识",
     "discard": "确认丢弃旧目标积压并应用",
-    "discardHelp": "操作会丢弃旧配置的待发数据。当前积压条数"
+    "discardHelp": "操作会丢弃旧配置的待发数据。当前积压条数",
+    "emptyPem": "文件为空或仅含空白。请选择有效的 PEM 文件。",
+    "resetPem": "撤销本次选择",
+    "restorePem": "恢复已保存的值",
+    "pendingClear": "保存时将清除 {{field}}。"
   },
   "a11y": {
     "breadcrumb": "面包屑导航",
@@ -856,7 +860,9 @@
       "deliveryTagsPlaceholder": "添加标签，例如 region:hk",
       "deliverySaved": "下发范围已更新",
       "deliveryFailed": "更新下发范围失败",
-      "deliveryTagsShort": "标签：{{tags}}"
+      "deliveryTagsShort": "标签：{{tags}}",
+      "checkingDeletion": "正在核对静态站点的版本、草稿和节点…",
+      "invalidDeletionPreview": "未收到完整的静态站点删除预览。请重新核对后再删除。"
     },
     "siteDetail": {
       "deployment": {
@@ -2158,7 +2164,12 @@
       "flushHint": "通知所有 agent 立即推送缓冲中的日志。仅同步已进入 agent 缓冲的日志——通道满时丢弃的日志无法恢复。",
       "flushDone": "已通知 {{delivered}} 个 agent，{{offline}} 个离线",
       "flushDoneHint": "缓冲中的日志正在上传。",
-      "flushFailed": "通知 agent 失败"
+      "flushFailed": "通知 agent 失败",
+      "purgeUnassignedHint": "未归属流量不支持单独清理。",
+      "purgeDaysError": "请输入 1 到 3650 之间的整数。",
+      "purgeAllDescription": "将永久删除超过指定天数的全部安全事件、访问日志和控制面日志，包括未归属流量。其他筛选条件不生效，此操作不可撤销。",
+      "purgeSiteDescription": "将永久删除此站点超过指定天数的安全事件和访问日志。其他筛选条件不生效，此操作不可撤销。",
+      "purgeAllResult": "已删除 {{events}} 条安全事件、{{logs}} 条访问日志和 {{control}} 条控制面日志"
     },
     "agents": {
       "listenerPolicy": {
@@ -2177,7 +2188,8 @@
         "report": "节点回执",
         "generation": "期望代次 {{desired}} · 已应用代次 {{applied}}",
         "empty": "当前无业务监听",
-        "bound": "已绑定"
+        "bound": "已绑定",
+        "reportedRevision": "策略版本 {{revision}}"
       },
       "title": "节点",
       "description": "边缘节点及其健康状态，以及它们承载的隧道。",
@@ -3042,7 +3054,14 @@
       "pqPrefer": "优先（默认）",
       "pqRequire": "仅后量子",
       "pqOff": "关闭",
-      "tlsPqSaved": "后量子 TLS 默认值已更新"
+      "tlsPqSaved": "后量子 TLS 默认值已更新",
+      "manageLogBuffer": "在日志服务中管理磁盘缓冲目录",
+      "bufferDirectory": "磁盘缓冲目录",
+      "bufferPathError": "请使用 {{root}} 或其子目录的绝对路径，不能包含上级路径（..）或空字符。",
+      "bufferSaved": "已保存目录为 {{path}}",
+      "bufferActive": "当前运行目录为 {{path}}。新目录可用 {{root}} 或其子目录，留空关闭磁盘缓冲。",
+      "bufferRestart": "已保存，控制平面重启后切换。旧目录有积压时继续使用旧目录。",
+      "bufferSave": "保存缓冲目录"
     },
     "geo": {
       "title": "地域限制",
@@ -4006,6 +4025,84 @@
       "clearBreakGlass": "取消紧急管理员",
       "breakGlassHint": "只能指定一个本地管理员作为紧急账号，它不受“仅 OIDC”策略限制。",
       "autoProvisionCreateHint": "请先保存身份源并添加角色映射，再开启自动创建用户。"
+    },
+    "reports": {
+      "rangeOrder": "结束时间须晚于开始时间。",
+      "rangeLimit": "单份报告最多包含七天，请缩短统计时段。",
+      "future": "结束时间不能晚于当前时间。",
+      "invalidTime": "请填写有效的开始和结束时间。",
+      "zone": "统计时区",
+      "invalidZone": "请输入有效时区，例如 Asia/Shanghai。",
+      "from": "开始（本机时间）",
+      "to": "结束（本机时间）",
+      "scope": "站点范围",
+      "selected": "已选 {{total}} 个站点，最多 16 个",
+      "removeSite": "移除 {{address}}",
+      "selectSite": "请在站点范围中选择至少一个站点。",
+      "create": "生成报告",
+      "jobs": "报告任务",
+      "noJobs": "暂无报告任务",
+      "noJobsHint": "选择站点和统计时段后可生成报告。",
+      "created": "提交时间",
+      "period": "统计时段",
+      "queued": "排队中",
+      "running": "生成中",
+      "ready": "已生成",
+      "failed": "失败",
+      "download": "下载 {{format}} 报告",
+      "delete": "删除报告",
+      "confirm": "删除后，此次报告的 PDF 和 CSV 将同时移除。",
+      "fullscreen": "全屏显示",
+      "exit": "退出全屏",
+      "updated": "更新于 {{time}} · 每 15 秒刷新",
+      "source": "请求按访问日志计数，已过滤的静态请求不计入。",
+      "stale": "部分节点离线或数据已过期。",
+      "snapshot": "全部节点离线，显示最近一次在线时的统计。",
+      "incomplete": "部分时段缺少采集记录。",
+      "missing": "缺失",
+      "observed": "已观测数量",
+      "requests": "已记录请求",
+      "blocked": "拦截",
+      "challenged": "挑战",
+      "recent": "最近 15 分钟",
+      "trend": "最近 15 分钟请求与处置趋势",
+      "noMetrics": "最近 15 分钟暂无采集记录。",
+      "ranking": "站点排行",
+      "partial": "部分",
+      "nodes": "节点状态",
+      "noNodes": "所选站点无已分派节点",
+      "noHeartbeat": "无心跳"
+    },
+    "asnData": {
+      "description": "流量分析用 MMDB 识别网络编号，用名称表显示对应机构。",
+      "database": "网络编号数据库",
+      "inactive": "未启用",
+      "missing": "尚未安装 ASN 数据库。选择 MMDB 文件并安装后即可识别网络编号。",
+      "unavailable": "ASN 数据库无法加载，请检查文件路径、权限及文件格式。",
+      "details": "技术详情",
+      "operatorWarning": "上传会替换运维指定路径的文件。该文件由运维移除。",
+      "selectDatabase": "选择 ASN MMDB",
+      "install": "安装数据库",
+      "remove": "移除数据库",
+      "names": "机构名称覆盖表",
+      "entries": "控制台覆盖 {{entries}} 条",
+      "base": "基础来源为内置名称表。",
+      "operatorBase": "基础来源为内置名称表及 {{path}}。",
+      "format": "上传 UTF-8 TSV，每行用制表符分隔 AS 编号与机构名称。",
+      "selectNames": "选择 ASN 名称表",
+      "preview": "待应用 {{entries}} 条记录，将替换上次导入的名称表。",
+      "validate": "校验文件",
+      "apply": "应用名称表",
+      "restore": "恢复基础来源",
+      "processing": "处理中…",
+      "replaceConfirm": "替换运维指定的数据库文件？",
+      "removeConfirm": "移除已安装的 ASN 数据库？",
+      "restoreConfirm": "撤销控制台导入的全部名称？",
+      "tooLarge": "名称表不能超过 16 MiB。",
+      "readError": "文件已更改或无法读取，请重新选择并校验。",
+      "validated": "校验完成，请核对记录数并应用。",
+      "validateAgain": "请重新校验文件后再应用。",
+      "updated": "已更新。"
     }
   },
   "challengeLevels": {
@@ -4067,5 +4164,9 @@
   },
   "notFound": {
     "title": "页面不存在"
+  },
+  "consoleExt": {
+    "recordCount": "共 {{count}} 条",
+    "siteList": "站点列表"
   }
 }
