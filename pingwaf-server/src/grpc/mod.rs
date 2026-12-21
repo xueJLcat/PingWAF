@@ -68,8 +68,8 @@ pub(crate) fn site_is_visible(
         .any(|tag| agent_tags.iter().any(|agent_tag| agent_tag == tag))
 }
 
-/// The sites an agent serves: its binding when it has one, otherwise every
-/// site owned by its API key's user. Mirrors the gRPC `visible_sites`, and is
+/// Effective assignments within the API key owner's sites, subject to any
+/// single-site binding. Mirrors the gRPC `visible_sites`, and is
 /// what an `UpdateSite` payload must carry — the agent applies the payload
 /// authoritatively, dropping any cached site the payload does not list.
 ///

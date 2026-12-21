@@ -371,17 +371,12 @@ pub fn scope_site(
 
 /// Whether `agent_id` may act on `site_id` (D09/D10).
 ///
-/// The single authorisation check the cache purge and the agent log paths share.
-/// An agent row must exist *and* the site must be one it actually serves:
-///
-/// - a site-bound agent (`agent.site_id = Some(id)`) only for that one site;
-/// - an unbound ("global") agent only for a site that exists — it serves
-///   whichever sites its API key's owner has, and the caller has already
-///   established that ownership through [`load_site`].
-///
-/// Anything else — a missing agent, a site-bound agent asked about somebody
-/// else's site, a dangling `site_id` — is `false`. Returns an error only when
-/// the database itself failed, so a transport hiccup never reads as "denied".
+/// The single authorisation check the cache purge and the agent log paths
+/// share. It delegates to the shared visibility predicate, so it follows the
+/// same all / selected / tag-targeted rules as the config push. A missing
+/// agent, a revoked API key or a site the agent does not serve all answer
+/// `false`. Returns an error only when the database itself failed, so a
+/// transport hiccup never reads as "denied".
 pub(crate) async fn agent_may_touch_site(
     db: &DatabaseConnection,
     agent_id: Uuid,
@@ -396,12 +391,10 @@ pub(crate) async fn agent_may_touch_site(
 
 /// The agents a purge for `site_id` may be sent to (D09).
 ///
-/// A site-level purge reaches the agents bound to the site plus the global
-/// (unbound) ones, which serve it through their key's owner; a purge with no
-/// site reaches only the global agents, because a site-bound agent cannot cache
-/// anything outside its own site. Agents bound to *another* site are never in
-/// the result, which is what stops an unbound-agent sweep from spilling one
-/// tenant's purge into another's edges.
+/// Every agent that serves the site under the shared visibility predicate —
+/// bound, selected, all-scope or tag-targeted — is a target. The reserved
+/// `None` branch keeps the historical set of unbound all-scope agents for a
+/// future deployment-wide purge.
 pub(crate) async fn purge_target_agents(
     db: &DatabaseConnection,
     site_id: Option<Uuid>,

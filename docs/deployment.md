@@ -424,6 +424,20 @@ and therefore no file key:
 | `PINGWAF_PASSKEY_TRUST_FORWARDED_PROTO` | `false` | Believe `X-Forwarded-Proto` when deriving the origin |
 | `PINGWAF_MALLOC_PURGE_DELAY_MS` | derived from memory ceiling | Allocator purge delay in **milliseconds** (mimalloc `mi_option_purge_delay`). Overrides the automatic bucketing (<1 GB → 0, 1-4 GB → 250, 4-16 GB → 500, >16 GB → 1000); `-1` disables purging. The standard `MIMALLOC_PURGE_DELAY` is honoured as a fallback |
 
+
+For Docker Compose, set it in `.env` and keep the
+`PINGWAF_PUBLIC_URL=${PINGWAF_PUBLIC_URL:-}` entry in the service environment
+(the repository compose file already declares it). The value must be the
+browser-facing origin only — scheme, host and optional port, with no path or
+trailing slash. For a console reached at `https://waf.example.com`, set:
+
+```dotenv
+PINGWAF_PUBLIC_URL=https://waf.example.com
+```
+
+Then recreate the container. The console OIDC provider dialog shows the
+resulting callback URL; register that exact URL at the identity provider.
+
 > **Passkeys need a secure context.** WebAuthn only works over HTTPS under a
 > hostname (or `localhost`), never plain `http://` or a bare IP. Behind a
 > TLS-terminating proxy set `PINGWAF_PASSKEY_ORIGIN` to the public origin, and
@@ -620,12 +634,10 @@ the control plane in `/etc/hosts` instead.
 
 Create the enrollment key from the console's **Nodes → Add node** flow (or
 `POST /api/v1/agents/enroll`); it returns the install command. A generic
-**Settings → API Keys** key is also accepted, but both are unbound: an agent
-receives **every site owned by the key's owner**, not just one site. The
-control plane's own dashboard site (typically `waf.<domain>` with upstream
-`127.0.0.1:9080`) is included; on an edge that loopback has no dashboard and
-the site returns 502. There is no per-node site binding yet, so use a
-dedicated control plane or remove sites an edge must not run.
+**Settings → API Keys** key is also accepted. Both default to the untagged
+sites of the key owner. Choose **Manage sites** to limit explicit assignments.
+Tagged sites in that account follow tag matching in either scope. Exclude any
+dashboard site pointing to `127.0.0.1:9080` from edges without a local dashboard.
 
 For ACME, the control plane must be **0.32.40 or newer**: that release syncs
 the PEMs issued by its embedded data plane into `site_certificates` and pushes

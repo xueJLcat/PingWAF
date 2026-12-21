@@ -20,7 +20,11 @@ pub mod role {
     /// Read-only auditor: may inspect every resource but never mutate.
     pub const AUDITOR: &str = "auditor";
     pub const VIEWER: &str = "viewer";
+    /// Reserved upstream role. This fork never provisions a system account.
+    pub const SYSTEM: &str = "system";
 
+    /// Console roles: the only roles a person can hold or an OIDC mapping can
+    /// assign.
     pub fn is_valid(role: &str) -> bool {
         matches!(role, ADMIN | AUDITOR | VIEWER)
     }
@@ -106,5 +110,18 @@ pub mod permission {
 
     pub fn is_valid(permission: &str) -> bool {
         matches!(permission, AGENT | READ | WRITE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::role;
+
+    #[test]
+    fn system_role_is_not_a_console_role() {
+        assert!(role::is_valid(role::ADMIN));
+        assert!(role::is_valid(role::AUDITOR));
+        assert!(role::is_valid(role::VIEWER));
+        assert!(!role::is_valid(role::SYSTEM));
     }
 }

@@ -1810,6 +1810,13 @@ fn parse_operations(ops: &serde_json::Value) -> Vec<RewriteOperation> {
                 // literal match-all behaviour.
                 is_regex: obj.get("is_regex").and_then(|v| v.as_bool()),
                 greedy: obj.get("greedy").and_then(|v| v.as_bool()),
+                status_code: obj
+                    .get("status_code")
+                    .and_then(|v| v.as_u64())
+                    .map(|code| code as u32),
+                preserve_query: obj
+                    .get("preserve_query")
+                    .and_then(|v| v.as_bool()),
             })
         })
         .collect()

@@ -36,8 +36,8 @@ pub mod agents {
         #[sea_orm(primary_key, auto_increment = false)]
         pub id: Uuid,
         pub site_id: Option<Uuid>,
-        /// `all` (legacy: every site owned by the API key) or `selected`
-        /// (only the rows in `agent_sites`; may be empty).
+        /// Within the key owner's sites, tags override `all` and `selected`.
+        /// A legacy binding still limits both to a single site.
         pub site_scope: String,
         /// Operator-assigned labels grouping this node into a cluster
         /// (`region:hk`, `role:edge`, …). A site whose `target_tags` intersect

@@ -72,6 +72,13 @@ key exchange is required, including for sites with a saved TLS 1.2 ceiling.
 
 ### Fork changes
 
+- On the 0.33.39 base, the fork keeps the API key owner's delivery boundary,
+  tag targeting and managed listener checks. The upstream 0.33.38 account
+  migration and cross-owner delivery described below do not apply here.
+  The upgrade neither creates an account nor transfers machine keys.
+- Retain the internal cookie filter when joining HTTP/2 cookie fields.
+  Validate redirects on direction changes as well as operation edits.
+
 - The node inventory adapts to narrow screens. Site assignment shows all
   listeners, filters by name, domain or port, and previews tag-based delivery.
   A stale panel can no longer silently overwrite another operator's changes.
@@ -85,6 +92,51 @@ key exchange is required, including for sites with a saved TLS 1.2 ceiling.
   after a restart. Backup restoration applies the same upload limits as edits.
 - Native updates accept full fork versions and short release tags. Opt-in
   agent updates track fork iterations and preserve the installed restart path.
+
+## [PingWAF 0.33.39] — 2026-12-18
+
+### Fixed
+
+- **Forward all cookies when an HTTP/2 client splits the `Cookie` header.**
+  The proxy now combines multiple `Cookie` request fields into one `"; "`-joined
+  field at ingress and again before contacting the upstream, as RFC 9113
+  §8.2.3 requires. Previously each field was forwarded as a separate
+  `Cookie:` line, so origins that read only one field (such as Apache/PHP)
+  received only one part of the jar — breaking WordPress logins and other
+  cookie-based sessions. WAF rules, cache keys, logs and `http.cookie`
+  conditions now also see the complete jar. This fixes issue #163.
+
+## [PingWAF 0.33.38] — 2026-12-15 (upstream scope changes only)
+
+### Changed
+
+- **Agent site delivery is bound to the agent, not to the site creator.**
+  `site_scope = "all"` now means every site in the deployment (a site with
+  `target_tags` still follows tag matching); `selected` assignments may name
+  any site and are no longer rejected when the site belongs to another console
+  user. `sites.user_id` remains the console RBAC boundary only. Administrators
+  should review agents on `all` before upgrading if they should not serve every
+  site; switch them to `selected` or tags first.
+- **Bootstrap and enrollment keys belong to a hidden system principal.**
+  The all-in-one embedded agent no longer depends on whichever administrator
+  happened to own the bootstrap key: existing system keys are reassigned
+  without rotating their hashes, and disabling that administrator no longer
+  breaks agent registration. The system account cannot sign in and is hidden
+  from user management.
+- Fixed the divergence between gRPC visibility and config-push visibility for
+  selected agents with tag-targeted sites, and made cache purge, agent
+  listing, tag counts and `/system/nodes` counts use the same visibility
+  predicate.
+
+## [PingWAF 0.33.37] — 2026-12-14
+
+### Added
+
+- **HTTP redirect rewrite operation.** Request rules can answer with
+  301/302/307/308 and a `Location` header without contacting the origin.
+  Supports absolute or relative destinations, regex capture groups, query
+  preservation and host-scoped conditions. Redirects run after the WAF and
+  before OIDC/cache/upstream.
 
 ## [PingWAF 0.33.36] — 2026-12-11
 

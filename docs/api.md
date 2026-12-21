@@ -2171,7 +2171,9 @@ For a site's tag preview, pass `delivery_candidate_for=<site UUID>` to paginate
 nodes with an eligible key belonging to that site's owner. The filter respects
 legacy single-site bindings and includes offline nodes when previewing new tags.
 
-List registered agents.
+List registered agents. Non-admin responses omit site identifiers and
+domains outside the caller's account. Assignment and delivery stay within
+the API key owner's sites. Upgrading does not transfer existing keys.
 
 **Query Parameters:**
 | Param | Type | Description |
@@ -5403,18 +5405,40 @@ Operation types:
 | `set_path` | `value` | request | Replace the whole forwarded path |
 | `regex_replace_path` | `name` = pattern, `value` = replacement | request | Rewrite the path via a regex (`$1` / `${name}` capture groups); **every match** is replaced |
 | `set_query_param` / `remove_query_param` | `name` (and `value` for set) | request | Set or remove a query-string parameter |
+| `redirect` | `value`, optional `status_code`, `preserve_query`, `is_regex` and `name` | request | Respond with a Location header |
 | `replace_body` | `name` = search, `value` = replacement, plus `is_regex` / `greedy` below | response | Replace text inside the response body (requires buffering it) |
 
 `replace_body` extras (both optional): `is_regex` treats `name` as a regular
 expression — it must compile, or the API answers `400` — and `value` may
 reference `$1` / `${name}` capture groups; `greedy` (default `true`) replaces
 every match, `false` only the first occurrence. Save-time validation: pattern
-1–512 bytes, replacement at most 2048 bytes, and only the eight `type` values
+1–512 bytes, replacement at most 2048 bytes, and only the nine `type` values
 above are accepted — the protocol also carries `set_body` / `set_status_code`,
 but those are unpublished and refused with `400`. A `replace_body` operation on
 a **request** rule is also refused with `400` (body replacement only applies to
 the response), including when a PUT switches a rule's direction without
 replacing its operations.
+
+A `redirect` operation is request-only. Its fields are:
+
+```json
+{
+  "type": "redirect",
+  "status_code": 301,
+  "value": "https://new.example.com/$1",
+  "name": "^/old/(.*)$",
+  "is_regex": true,
+  "preserve_query": true
+}
+```
+
+`status_code` is 301, 302, 307 or 308 (default 302). `value` must be an absolute
+`http(s)` URL or an absolute path; `//host` and CR/LF are refused. When
+`is_regex` is true, `name` is a regex over the request path and `$1` /
+`${name}` captures are expanded in `value`; `${host}` and `${path}` are also
+interpolated. The redirect is evaluated in the request phase after the WAF and
+never contacts the origin. A destination equal to the current URL is skipped.
+`preserve_query` appends the original query when the destination has none.
 
 ### PUT /sites/{site_id}/rewrite-rules/{rule_id}
 
@@ -7122,7 +7146,7 @@ table does not reshuffle between polls:
 | `process_rss_bytes` | RSS of the agent process itself — the binary's own memory, distinct from the node's `memory_bytes` — in bytes; `null` = never reported (an agent build older than the field), not zero |
 | `connections` | Connections currently handled by the edge process; `null` = never reported (e.g. metric shipping disabled) |
 | `rps` | Requests per second handled by the edge; **`null` for every node today** — the heartbeat carries the counter but the control plane retains no per-agent copy, so the field has no data source. It stays in the contract because it is the figure operators ask for first |
-| `sites` | Sites this agent serves: `1` for a bound agent; for a global (unbound) agent, every site of its API key's owner — the same visibility the config push uses |
+| `sites` | Effective sites served within the key owner's scope, including binding and tag checks used by configuration pushes |
 | `last_seen` | Last heartbeat, server time; `null` = never heard from |
 
 Fields the control plane does not know yet are `null` rather than `0`: a

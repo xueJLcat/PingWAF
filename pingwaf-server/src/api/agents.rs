@@ -1665,9 +1665,12 @@ async fn enrich(
         if ids.is_empty() {
             Default::default()
         } else {
-            site::Entity::find()
-                .filter(site::Column::Id.is_in(ids))
-                .all(&state.db)
+            // Avoid disclosing stale cross-owner assignments in inventory.
+            let mut query = site::Entity::find().filter(site::Column::Id.is_in(ids));
+            if !current.is_admin() {
+                query = query.filter(site::Column::UserId.eq(current.id));
+            }
+            query.all(&state.db)
                 .await?
                 .into_iter()
                 .map(|row| (row.id, row.domain))
@@ -1678,11 +1681,14 @@ async fn enrich(
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let connected = state.agents.is_connected(&row.id).await;
-        let site_ids = if row.site_scope == "selected" {
+        let mut site_ids = if row.site_scope == "selected" {
             assignments.get(&row.id).cloned().unwrap_or_default()
         } else {
             row.site_id.into_iter().collect()
         };
+        if !current.is_admin() {
+            site_ids.retain(|id| domains.contains_key(id));
+        }
         let site_domains: Vec<String> = site_ids
             .iter()
             .filter_map(|id| domains.get(id).cloned())
@@ -1704,7 +1710,7 @@ async fn enrich(
         out.push(AgentResponse {
             id: row.id,
             site_domain: row.site_id.and_then(|id| domains.get(&id).cloned()),
-            site_id: row.site_id,
+            site_id: row.site_id.filter(|id| current.is_admin() || domains.contains_key(id)),
             site_scope: row.site_scope.clone(),
             acme_issuer: row.acme_issuer,
             tags: row.tags.clone(),
@@ -2006,6 +2012,11 @@ mod tests {
         let creation_token = scope_token(&db,owner).await.unwrap();
         let state = AppState::new(db.clone(), Default::default(), crate::grpc::AgentRegistry::new());
         let admin = AuthUser::new(owner, "local@example.test", "admin");
+        let viewer = AuthUser::new(other, "other@example.test", "viewer");
+        let hidden = enrich(&state, &viewer, vec![chosen_row.clone()]).await.unwrap();
+        assert!(hidden[0].site_ids.is_empty() && hidden[0].site_domains.is_empty());
+        let shown = enrich(&state, &admin, vec![chosen_row]).await.unwrap();
+        assert!(shown[0].site_ids.contains(&legacy));
         // An offline node cannot host this active custom listener. A latent
         // assignment on a tag mismatch may be retained, but lifting a legacy
         // binding would activate it and must fail without losing the binding.

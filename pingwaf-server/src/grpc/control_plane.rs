@@ -294,9 +294,7 @@ impl ControlPlaneService {
             .to_string()
     }
 
-    /// Sites this agent is allowed to see: its own binding, or every site owned
-    /// by the user that issued its API key.
-    ///
+    /// Use the same key, binding and tag checks as incremental config pushes.
     async fn visible_sites(
         &self,
         row: &agent::Model,

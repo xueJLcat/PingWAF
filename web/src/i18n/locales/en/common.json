@@ -1965,6 +1965,10 @@
       "matchModeRegex": "Regex",
       "regexCaptureHint": "Use $1 or ${name} to reference capture groups from the search pattern.",
       "greedy": "Greedy",
+      "redirectStatus": "Redirect status",
+      "preserveQuery": "Preserve query string",
+      "redirectRegex": "Regex source path",
+      "redirectHint": "The destination may use $1 capture groups and ${host} / ${path}. External redirects are only configurable by administrators.",
       "namePlaceholder": "Add CORS header",
       "nameRequired": "Name is required.",
       "operationsRequired": "Add at least one operation.",
@@ -1977,7 +1981,9 @@
         "replacementValue": "Replacement",
         "paramName": "Param name",
         "paramValue": "Param value",
-        "searchValue": "Search text"
+        "searchValue": "Search text",
+        "redirectPattern": "^/old/(.*)$",
+        "redirectTarget": "https://new.example.com/$1"
       },
       "ruleCreated": "Rewrite rule created",
       "ruleUpdated": "Rewrite rule updated",
@@ -2330,7 +2336,7 @@
       "tabTunnels": "Tunnels",
       "tunnelListener": "Tunnel listener",
       "tunnelListenerOff": "Off (not an ingress)",
-      "tunnelFingerprint": "cert {fingerprint}…",
+      "tunnelFingerprint": "cert {{fingerprint}}…",
       "tunnelIngress": "Tunnel ingress",
       "tunnelIngressEdit": "Edit the tunnel ingress address",
       "tunnelIngressSet": "Set an ingress address",
@@ -4022,6 +4028,7 @@
     "regex_replace_path": "Regex replace path",
     "set_query_param": "Set query param",
     "remove_query_param": "Remove query param",
+    "redirect": "Redirect (301/302/307/308)",
     "replace_body": "Replace body"
   },
   "components": {

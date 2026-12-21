@@ -1311,6 +1311,12 @@ pub struct RewriteOperation {
     /// only the first occurrence.
     #[serde(default)]
     pub greedy: Option<bool>,
+    /// `redirect` only: 301/302/307/308. Unset = 302.
+    #[serde(default)]
+    pub status_code: Option<u16>,
+    /// `redirect` only: append the original query when the target has none.
+    #[serde(default)]
+    pub preserve_query: Option<bool>,
 }
 
 // ─── Error Pages ────────────────────────────────────────────
@@ -3971,6 +3977,8 @@ impl RuleCache {
                     value: o.value.clone(),
                     is_regex: o.is_regex,
                     greedy: o.greedy,
+                    status_code: o.status_code.map(|code| code as u16),
+                    preserve_query: o.preserve_query,
                 })
                 .collect(),
             enabled: r.enabled,

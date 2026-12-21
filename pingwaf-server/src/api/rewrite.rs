@@ -65,7 +65,7 @@ fn default_operations() -> serde_json::Value {
 /// they are deliberately unpublished — a rule of that kind fabricates whole
 /// response bodies or status codes — so the API refuses them until they are
 /// designed end to end instead of letting them silently take effect.
-const OPERATION_TYPES: [&str; 8] = [
+const OPERATION_TYPES: [&str; 9] = [
     "set_header",
     "add_header",
     "remove_header",
@@ -74,6 +74,7 @@ const OPERATION_TYPES: [&str; 8] = [
     "set_query_param",
     "remove_query_param",
     "replace_body",
+    "redirect",
 ];
 
 /// Largest accepted `replace_body` search pattern, in bytes. Matches the
@@ -107,6 +108,49 @@ fn validate_operations(
             return Err(ApiError::BadRequest(format!(
                 "unknown operation type '{op_type}'"
             )));
+        }
+        if op_type == "redirect" {
+            if direction != "request" {
+                return Err(ApiError::BadRequest(
+                    "redirect operations are only valid on request rules"
+                        .to_string(),
+                ));
+            }
+            if obj.get("status_code").is_some_and(|status| {
+                !matches!(status.as_u64(), Some(301 | 302 | 307 | 308))
+            }) {
+                return Err(ApiError::BadRequest(
+                    "redirect status_code must be 301, 302, 307 or 308"
+                        .to_string(),
+                ));
+            }
+            let target = obj
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            validate_redirect_target(target)?;
+            if obj
+                .get("is_regex")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let pattern = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                if pattern.trim().is_empty() {
+                    return Err(ApiError::BadRequest(
+                        "redirect regex mode requires a source pattern"
+                            .to_string(),
+                    ));
+                }
+                regex::Regex::new(pattern).map_err(|err| {
+                    ApiError::BadRequest(format!(
+                        "redirect source pattern is not a valid regular expression: {err}"
+                    ))
+                })?;
+            }
+            continue;
         }
         // Body replacement is applied to the buffered response body only, so
         // a `replace_body` operation on a request rule would silently do
@@ -157,6 +201,44 @@ fn validate_operations(
     Ok(())
 }
 
+/// A redirect target is either an absolute http(s) URL or an absolute path.
+/// Protocol-relative URLs are rejected so a typo cannot silently inherit the
+/// request scheme, and CR/LF is rejected before it can reach a header.
+fn validate_redirect_target(target: &str) -> Result<(), ApiError> {
+    let target = target.trim();
+    if target.is_empty() || target.len() > 2048 {
+        return Err(ApiError::BadRequest(
+            "redirect destination must be 1-2048 bytes".to_string(),
+        ));
+    }
+    if target.contains('\r') || target.contains('\n') {
+        return Err(ApiError::BadRequest(
+            "redirect destination must not contain CR or LF".to_string(),
+        ));
+    }
+    if target.starts_with('/') {
+        if target.starts_with("//") {
+            return Err(ApiError::BadRequest(
+                "redirect destination must not be protocol-relative"
+                    .to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    let parsed = url::Url::parse(target).map_err(|_| {
+        ApiError::BadRequest(
+            "redirect destination must be an absolute http(s) URL or a path starting with /"
+                .to_string(),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::BadRequest(
+            "redirect destination must use http or https".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct UpdateRequest {
     #[serde(default)]
@@ -171,6 +253,32 @@ pub struct UpdateRequest {
     pub priority: Option<i32>,
     #[serde(default)]
     pub enabled: Option<bool>,
+}
+
+impl UpdateRequest {
+    /// Check the resulting rule even when a direction change reuses stored
+    /// operations. Unrelated edits need not revalidate historical operations.
+    fn validate_operation_update(
+        &self,
+        current_direction: &str,
+        current_ops: &serde_json::Value,
+    ) -> Result<Option<String>, ApiError> {
+        let direction = non_empty(&self.direction);
+        if let Some(dir) = direction.as_deref() {
+            if !is_valid_direction(dir) {
+                return Err(ApiError::BadRequest(format!(
+                    "invalid direction '{dir}'"
+                )));
+            }
+        }
+        let effective = direction.as_deref().unwrap_or(current_direction);
+        if let Some(ops) = &self.operations {
+            validate_operations(ops, effective)?;
+        } else if effective != current_direction {
+            validate_operations(current_ops, effective)?;
+        }
+        Ok(direction)
+    }
 }
 
 #[derive(Deserialize)]
@@ -402,8 +510,8 @@ async fn update(
     let tx = begin_write(&state, id, &current).await?;
 
     let row = find(&tx, id, target).await?;
-    let existing_direction = row.direction.clone();
-    let existing_operations = row.operations.clone();
+    let direction =
+        payload.validate_operation_update(&row.direction, &row.operations)?;
     let mut active: rewrite_rules::ActiveModel = row.into();
 
     if let Some(name) = non_empty(&payload.name) {
@@ -414,47 +522,13 @@ async fn update(
         }
         active.name = Set(name);
     }
-    if let Some(direction) = non_empty(&payload.direction) {
-        if !is_valid_direction(&direction) {
-            return Err(ApiError::BadRequest(format!(
-                "invalid direction '{direction}'"
-            )));
-        }
-        // A direction flip must not strand direction-incompatible operations
-        // already stored on the rule (a `replace_body` left on a request rule
-        // would silently do nothing). The console clears such operations on a
-        // direction change; the API refuses the combination instead.
-        if direction != existing_direction && payload.operations.is_none() {
-            let incompatible =
-                existing_operations.as_array().is_some_and(|items| {
-                    items.iter().any(|item| {
-                        item.get("type").and_then(|v| v.as_str())
-                            == Some("replace_body")
-                    })
-                });
-            if incompatible {
-                return Err(ApiError::BadRequest(
-                    "cannot switch this rule to a request direction while it \
-                     still carries replace_body operations; replace them or \
-                     update the operations in the same request"
-                        .to_string(),
-                ));
-            }
-        }
+    if let Some(direction) = direction {
         active.direction = Set(direction);
     }
     if let Some(expr) = payload.condition_expr {
         active.condition_expr = Set(expr.trim().to_string());
     }
     if let Some(ops) = payload.operations {
-        if !ops.is_array() {
-            return Err(ApiError::BadRequest(
-                "operations must be a JSON array".to_string(),
-            ));
-        }
-        let effective_direction = non_empty(&payload.direction)
-            .unwrap_or_else(|| existing_direction.clone());
-        validate_operations(&ops, &effective_direction)?;
         active.operations = Set(ops);
     }
     if let Some(priority) = payload.priority {
@@ -558,7 +632,11 @@ mod tests {
     #[test]
     fn known_types_pass_and_unpublished_types_are_refused() {
         for op_type in OPERATION_TYPES {
-            let ops = json!([{ "type": op_type, "name": "x", "value": "y" }]);
+            let ops = if op_type == "redirect" {
+                json!([{ "type": op_type, "value": "/new", "status_code": 301 }])
+            } else {
+                json!([{ "type": op_type, "name": "x", "value": "y" }])
+            };
             let direction = if op_type == "replace_body" {
                 "response"
             } else {
@@ -576,6 +654,76 @@ mod tests {
             assert!(
                 err.to_string().contains("unknown operation type"),
                 "{op_type}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn redirect_target_and_status_are_validated() {
+        let ok = json!([{
+            "type": "redirect",
+            "value": "https://new.example.com/$1",
+            "name": "^/old/(.*)$",
+            "status_code": 301,
+            "is_regex": true,
+            "preserve_query": true
+        }]);
+        assert!(validate_operations(&ok, "request").is_ok());
+
+        for bad_status in [json!(-1), json!(301.5), json!("301"), json!(null)] {
+            let mut bad = ok.clone();
+            bad[0]["status_code"] = bad_status;
+            assert!(validate_operations(&bad, "request").is_err());
+        }
+
+        for bad in [
+            json!([{ "type": "redirect", "value": "", "status_code": 301 }]),
+            json!([{ "type": "redirect", "value": "/new", "status_code": 303 }]),
+            json!([{ "type": "redirect", "value": "javascript:alert(1)" }]),
+            json!([{ "type": "redirect", "value": "//evil.example" }]),
+            json!([{ "type": "redirect", "value": "/new\r\nX: y" }]),
+            json!([{
+                "type": "redirect",
+                "value": "/new",
+                "name": "  ",
+                "is_regex": true
+            }]),
+            json!([{
+                "type": "redirect",
+                "value": "/new",
+                "name": "(",
+                "is_regex": true
+            }]),
+        ] {
+            assert!(
+                validate_operations(&bad, "request").is_err(),
+                "must reject {bad}"
+            );
+        }
+        let response_rule = json!([{ "type": "redirect", "value": "/new", "status_code": 301 }]);
+        assert!(validate_operations(&response_rule, "response").is_err());
+    }
+
+    #[test]
+    fn direction_changes_validate_the_resulting_operations() {
+        let redirect = json!([{ "type": "redirect", "value": "/new" }]);
+        let body = json!([{ "type": "replace_body", "name": "old" }]);
+        for (from, to, stored, replacement) in [
+            ("request", "response", &redirect, &body),
+            ("response", "request", &body, &redirect),
+        ] {
+            let mut change = UpdateRequest {
+                direction: Some(to.into()),
+                ..Default::default()
+            };
+            assert!(change.validate_operation_update(from, stored).is_err());
+            change.operations = Some(replacement.clone());
+            assert_eq!(
+                change
+                    .validate_operation_update(from, stored)
+                    .unwrap()
+                    .as_deref(),
+                Some(to)
             );
         }
     }
