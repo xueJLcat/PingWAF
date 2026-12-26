@@ -302,14 +302,13 @@ the script resolved from your options.
 > `PINGWAF_AGENT_SHA256` to the full build. Ordinary Cargo builds without
 > these inputs return 503 on enrollment. There is no GitHub fallback.
 >
-> The binaries are linked against the glibc of the runner that builds them
-> (Ubuntu 24.04, **glibc 2.39**), so they run on Debian 12+/Ubuntu 24.04+ and
-> equivalent. On older distributions (CentOS/RHEL 8, Debian 11, Ubuntu 22.04,
-> Alpine, ...) `install.sh` stops with the loader's error — build from source
-> there, or run the container image.
+> The fork's native Linux AMD64 packages are built on Ubuntu 24.04 and
+> require **glibc 2.39** or newer. Upstream CI targets glibc 2.35. Check
+> the host with `ldd --version`. On older distributions, build from source
+> or run a compatible container image.
 
 > **Manual tarball install.** The archive contains `pingwaf`, `pingwaf.service`
-> and `pingwaf.toml` **inside** `pingwaf-linux-<arch>/`; copy the unit from
+> and `pingwaf.toml` **inside** `pingwaf-<version>-<commit>-linux-amd64/`; copy the unit from
 > there, not from the top of the extraction directory. Use `PINGWAF_DB_URL`
 > (not `PINGWAF_DATABASE_URL`) for a non-default database, set
 > `PINGWAF_SECRET_KEY` and an admin password before the first start, and keep
@@ -803,8 +802,9 @@ skip the heavy rust/web jobs but never the static `docs` job; a
 `web-dist` job builds the dashboard once and a `release-binary` job on
 `main` pushes builds the shipped binary outside the test matrix. Release
 images/manifests are built by `release.yml` on a `v*` tag, with per-arch
-jobs pinned to `ubuntu-24.04` / `ubuntu-24.04-arm` runners so both
-architectures build on the same distro.
+jobs pinned to `ubuntu-22.04` / `ubuntu-22.04-arm` runners so both
+architectures build on the same distro. Those runners are also the glibc
+baseline the release binaries link against (2.35).
 
 ## Small-Memory Instances
 

@@ -54,7 +54,7 @@ curl -s https://localhost:9080/api/v1/sites -H "Authorization: Bearer $TOKEN"
 
 ## 路径例外
 
-运营者可以把若干请求路径加白，使其跳过选定的防护层（`waf`、`bot`、`access`、`basic_auth`、`mtls`、`ai_bot`、`rate_limit`、`challenge`，或 `*` 表示全部）。路径例外在所有 WAF 模式（观察与拦截）下都可保存并生效。暂停站点、fail-closed 边缘与动态 IP 封禁不可绕过。`log_hits: true` 时每次命中都会写入 `path_bypass` 安全事件。`challenge` 放行所有质询来源（WAF 规则/评分、CC 与限速的挑战动作、Bot 防护、IP/地区规则、独立质询插件），拦截仍生效。
+运营者可以把若干请求路径加白，使其跳过选定的防护层（`waf`、`bot`、`access`、`basic_auth`、`mtls`、`ai_bot`、`rate_limit`、`challenge`，或 `*` 表示全部）。路径例外在所有 WAF 模式（观察与拦截）下都可保存并生效。暂停站点、fail-closed 边缘与动态 IP 封禁不可绕过。`log_hits: true` 时每次命中都会写入 `path_bypass` 安全事件。`challenge` 放行所有质询来源（WAF 规则/评分、CC 与限速的挑战动作、Bot 防护、IP/地区规则、独立质询插件），但拦截以及质询之后的所有检查（包括 Basic Auth）仍会执行。被跳过的 WAF、限速、Bot 或 IP/地区质询会记录为 `monitor` 安全事件。
 
 | 端点 | 用途 |
 | --- | --- |

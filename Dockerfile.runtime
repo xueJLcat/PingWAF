@@ -1,8 +1,8 @@
 # PingWAF Runtime-only Dockerfile
 # 用于 release workflow：从预编译二进制构建最小运行时镜像
 # 完整源码构建请使用 Dockerfile
-# Must use trixie (glibc 2.40) because binaries job compiles on
-# ubuntu-latest (glibc 2.39); bookworm (glibc 2.36) is too old.
+# Release binaries are built on Ubuntu 22.04 (glibc 2.35), so a runtime base
+# with glibc >= 2.35 works; this image keeps trixie-slim (glibc 2.40).
 # mirror.gcr.io = Google's mirror of the same Docker Hub image;
 # GHA runners hit Docker Hub's anonymous pull limit (429) intermittently.
 #

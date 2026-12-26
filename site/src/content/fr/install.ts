@@ -339,7 +339,7 @@ const install = {
       },
       {
         q: "Le binaire échoue avec une erreur de symbole glibc versionné",
-        a: "Les artefacts de publication sont compilés sur Ubuntu 24.04 et exigent glibc 2.39 ou plus récent. Sur des distributions plus anciennes (Debian 11, Ubuntu 20.04, CentOS/RHEL, Alpine, …), le test de fumée de l'installateur s'arrête avec un message clair — compilez depuis les sources à la place.",
+        a: "Le paquet Linux AMD64 natif de ce fork exige glibc 2.39 ou une version ultérieure. Vérifiez avec ldd --version. Sur un système plus ancien, compilez les sources.",
       },
       {
         q: "Le service systemd ne démarre pas",

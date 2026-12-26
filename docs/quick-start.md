@@ -73,6 +73,10 @@ server`, `pingwaf agent`) or with the `PINGWAF_MODE` environment variable.
 | Disk | 1 GB | 10 GB+ (logs and cache grow) |
 | Ports | 80, 443, 9080, 9090 | — |
 
+Native Linux AMD64 builds from this fork need glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+). Upstream CI targets glibc 2.35.
+Check with `ldd --version`. On older distributions, build from source or use
+the container image.
+
 Port summary:
 
 | Port | Purpose | When it listens |
@@ -90,6 +94,7 @@ failure that is otherwise reported far from its cause — by `compose up`, by
 
 ```bash
 uname -m                                   # amd64 or arm64 (the release assets)
+ldd --version | head -n1                   # native fork binaries need glibc 2.39+
 free -m | sed -n 2p                        # 512 MB minimum, 2 GB comfortable
 df -h / | tail -1                          # 1 GB minimum, 10 GB+ with logs
 command -v git curl tar                    # Path 1 needs git, all paths need curl

@@ -87,6 +87,13 @@ key exchange is required, including for sites with a saved TLS 1.2 ceiling.
 
 ### Fork changes
 
+- Merge 0.33.40 while keeping managed challenge cookies bound to their
+  site and host. Passing a challenge leaves subsequent checks in effect.
+  Monitor-only events no longer copy the entire verdict.
+- Native Linux AMD64 packages built on Ubuntu 24.04 require glibc 2.39.
+  The 2.35 baseline below applies to upstream CI. Reject unreadable or
+  invalid ELF inputs during compatibility checks.
+
 - On the 0.33.39 base, the fork keeps the API key owner's delivery boundary,
   tag targeting and managed listener checks. The upstream 0.33.38 account
   migration and cross-owner delivery described below do not apply here.
@@ -107,6 +114,33 @@ key exchange is required, including for sites with a saved TLS 1.2 ceiling.
   after a restart. Backup restoration applies the same upload limits as edits.
 - Native updates accept full fork versions and short release tags. Opt-in
   agent updates track fork iterations and preserve the installed restart path.
+
+## [PingWAF 0.33.40] — 2026-12-24
+
+### Security
+
+- **A passed challenge no longer skips the checks after it.** When bot
+  protection or an IP/geo rule challenged a client that already had a valid
+  clearance cookie, the request went straight to the origin: rate limits, the
+  WAF engine and, for IP/geo rules, the site's basic auth were skipped. Path
+  exceptions that skip `challenge` had the same effect, also for rate-limit
+  rules with the `challenge` action. In observation mode a matching IP/geo rule
+  also turned basic auth off. These requests now go through the remaining
+  checks. A challenge skipped by an exception is recorded as a `monitor` event.
+
+### Fixed
+
+- **A logged event no longer counts its request a second time.** When a check
+  wrote a security event and let the request continue, `requests_total` counted
+  the event and then the request: skipped challenges, observation mode, `log`
+  actions and path exceptions with `log_hits`. A WAF challenge that was skipped
+  or already solved no longer counts as a blocked request.
+- **Release binaries run on Ubuntu 22.04 again.** The release build returned to
+  an Ubuntu 22.04 (glibc 2.35) toolchain: the Ubuntu 24.04 runner's glibc 2.39
+  made every tarball require `GLIBC_2.38`, so `install.sh` stopped at its
+  smoke test with `version 'GLIBC_2.38' not found` on Ubuntu 22.04. A
+  release-time gate now rejects any binary whose highest GLIBC symbol
+  requirement is above 2.35.
 
 ## [PingWAF 0.33.39] — 2026-12-18
 

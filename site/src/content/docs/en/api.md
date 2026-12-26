@@ -59,7 +59,7 @@ restored with their original IDs keep their event history.
 
 ## Path exceptions
 
-Operators can whitelist request paths that skip selected protection layers (`waf`, `bot`, `access`, `basic_auth`, `mtls`, `ai_bot`, `rate_limit`, `challenge`, or `*`). Path exceptions can be saved and are enforced in every WAF mode — an observation-mode site and a block-mode site honour the same rule. Paused sites, fail-closed edges and dynamic IP bans are never bypassed. With `log_hits: true` each hit is recorded as a `path_bypass` security event. `challenge` waives every challenge source (WAF rule/scoring challenges, CC and rate-limit challenge actions, bot protection, IP/geo rules and the standalone challenge plugin); blocks still enforce.
+Operators can whitelist request paths that skip selected protection layers (`waf`, `bot`, `access`, `basic_auth`, `mtls`, `ai_bot`, `rate_limit`, `challenge`, or `*`). Path exceptions can be saved and are enforced in every WAF mode — an observation-mode site and a block-mode site honour the same rule. Paused sites, fail-closed edges and dynamic IP bans are never bypassed. With `log_hits: true` each hit is recorded as a `path_bypass` security event. `challenge` waives every challenge source (WAF rule/scoring challenges, CC and rate-limit challenge actions, bot protection, IP/geo rules and the standalone challenge plugin). Blocks and every check after the challenge, basic auth included, still run. A skipped WAF, rate-limit, bot or IP/geo challenge is recorded as a `monitor` security event.
 
 | Endpoint | Purpose |
 | --- | --- |

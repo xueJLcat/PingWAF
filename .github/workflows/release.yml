@@ -159,7 +159,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
-          node-version: 26.13.1
+          node-version: 26.15.1
           cache: npm
           cache-dependency-path: web/package-lock.json
 
@@ -201,15 +201,17 @@ jobs:
         include:
           - plat: linux
             arch: amd64
-            runs-on: ubuntu-latest
+            # The release binary is linked against the build runner's glibc.
+            # Ubuntu 22.04 (glibc 2.35) is the oldest distro the docs promise,
+            # so pin the runner here and never use the floating ubuntu-latest:
+            # it moved to 24.04 (glibc 2.39) and v0.33.39 needed GLIBC_2.38.
+            runs-on: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             features: "--features tracing,imageoptim"
             cflags: "-march=x86-64 -mtune=generic"
           - plat: linux
             arch: arm64
-            # ubuntu-22.04-arm ships protoc 3.12, which rejects proto3 optional
-            # fields used by control_plane.proto; 24.04 has protoc >= 3.15.
-            runs-on: ubuntu-24.04-arm
+            runs-on: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             features: "--features tracing,imageoptim"
             cflags: ""
@@ -234,13 +236,43 @@ jobs:
           # if you change them there, mirror the change in the tarball README
           # so bare-process deployments don't silently diverge.
           sudo apt-get install -y --no-install-recommends \
-            protobuf-compiler \
             libprotobuf-dev \
             cmake \
             libclang-dev \
             pkg-config \
             libssl-dev \
-            nasm
+            nasm \
+            unzip
+
+      # Ubuntu 22.04's protobuf-compiler is 3.12, which rejects the proto3
+      # optional fields used by control_plane.proto (needs >= 3.15). Install
+      # the pinned upstream protoc for the runner architecture instead; the
+      # sha256 is the digest GitHub reports for the release asset.
+      - name: Install protoc
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.arch }}" in
+            amd64)
+              protoc_arch=x86_64
+              protoc_sha256=46f17ec11a31c78aee697c1e588924b8a3c85d72ffbd10690f6b617a331e4bd8
+              ;;
+            arm64)
+              protoc_arch=aarch_64
+              protoc_sha256=9a7af4dd2e1fbfd72d84cf8c98733198d0aae28966871e57dca5e90236cc7462
+              ;;
+            *)
+              echo "unsupported architecture: ${{ matrix.arch }}" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL -o "${RUNNER_TEMP}/protoc.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v37.1/protoc-37.1-linux-${protoc_arch}.zip"
+          echo "${protoc_sha256}  ${RUNNER_TEMP}/protoc.zip" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/protoc"
+          unzip -q "${RUNNER_TEMP}/protoc.zip" -d "${RUNNER_TEMP}/protoc"
+          "${RUNNER_TEMP}/protoc/bin/protoc" --version
+          echo "${RUNNER_TEMP}/protoc/bin" >> "$GITHUB_PATH"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
@@ -361,6 +393,28 @@ jobs:
           ls -lh "$ASSET.tar.xz" "$ASSET.tar.gz" \
                  "$ASSET.tar.xz.sha256" "$ASSET.tar.gz.sha256"
 
+      # A glibc-linked binary only runs on hosts whose glibc is at least the
+      # version it was linked against. The runner above is Ubuntu 22.04
+      # (glibc 2.35), the docs' oldest supported distro: assert every shipped
+      # binary's highest GLIBC_* symbol requirement stayed at or below that
+      # baseline. This is the regression gate for v0.33.39's GLIBC_2.38.
+      - name: Check glibc baseline
+        shell: bash
+        run: |
+          scripts/check-glibc-baseline.sh GLIBC_2.35 \
+            "target/${{ matrix.target }}/release/pingwaf" \
+            "target/${{ matrix.target }}/release/pingwaf-agent" \
+            "target/${{ matrix.target }}/release/pingwaf-tunnel"
+          # The symbol gate above is the real assertion; this catches the
+          # runner image being replaced under us (e.g. ubuntu-22.04 -> 24.04)
+          # before it can silently raise the baseline again.
+          glibc_version="$(ldd --version | head -n1)"
+          echo "build host: ${glibc_version}"
+          case "${glibc_version}" in
+            *" 2.35"*) ;;
+            *) echo "expected the Ubuntu 22.04 glibc 2.35 build host, got: ${glibc_version}" >&2; exit 1 ;;
+          esac
+
       # SBOM for the source tree that produced the archive. `dir:` (not the
       # tarball) is deliberate: syft's `dir:` source cannot scan a single file,
       # and scanning the repository's Cargo.lock gives a dependency inventory
@@ -431,14 +485,11 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runs-on: ubuntu-latest
+            runs-on: ubuntu-22.04
             platform: linux/amd64
           - arch: arm64
-            # Keep this runner aligned with the binaries matrix leg above:
-            # ubuntu-24.04-arm ships the same protoc (>= 3.15, proto3 optional
-            # works) and the same glibc, so runtime-embedded binaries and
-            # from-source builds stay reproducible across jobs.
-            runs-on: ubuntu-24.04-arm
+            # Same runner family as the binaries matrix leg above.
+            runs-on: ubuntu-22.04-arm
             platform: linux/arm64
     steps:
       - name: Derive version
