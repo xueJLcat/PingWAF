@@ -157,7 +157,7 @@ test.describe('WAF protection page — UI expectations', () => {
         'Custom rules',
         'Path exceptions',
         'Rate limiting & challenge',
-        '网页防篡改',
+        'Page protection',
       ]) {
         await expect(page.getByRole('tab', { name })).toBeVisible()
       }

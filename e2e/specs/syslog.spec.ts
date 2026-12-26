@@ -149,9 +149,9 @@ test('maintain a log destination across desktop and mobile with a real UDP recei
     const key = join(files,'client.key')
     for (const commonName of ['first','replacement']) {
       execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN='+commonName,'-keyout',key,'-out',cert],{stdio:'ignore'})
-      await page.getByLabel('CA bundle (PEM)').setInputFiles(cert)
-      await page.getByLabel('Client certificate chain (PEM)').setInputFiles(cert)
-      await page.getByLabel('Client private key (unencrypted PEM)').setInputFiles(key)
+      await page.getByLabel('CA bundle (PEM)', { exact: true }).setInputFiles(cert)
+      await page.getByLabel('Client certificate chain (PEM)', { exact: true }).setInputFiles(cert)
+      await page.getByLabel('Client private key (unencrypted PEM)', { exact: true }).setInputFiles(key)
       const updated=page.waitForResponse(r=>r.url().endsWith('/settings/syslog') && r.request().method()==='PUT')
       await page.getByRole('button',{name:'Save and apply'}).click()
       const result=await (await updated).json()

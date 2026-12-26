@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test'
 import { test, expect } from '../fixtures/app'
 
 test('backup forms can select a later site and discard a cancelled upload preview', async ({ app }) => {
@@ -89,11 +90,17 @@ test('stale restore confirmation shows a new preview before a second submission'
   expect(confirmations).toEqual(['1', '2'])
 })
 
+function snapshotRow(page: Page, domain: string, siteId: string) {
+  const name = `${domain} · ${siteId.slice(0, 8)}`
+  return page.getByRole('row').filter({ has: page.getByRole('cell', { name, exact: true }) })
+}
+
 test('older snapshot batches use the last displayed ID and retain the list on failure', async ({ app }) => {
   const { page } = app
   let failOnce = true
+  const siteId = '00000000-0000-0000-0000-000000000001'
   const snapshot = (id: number) => ({
-    id, scope: 'site', site_id: '00000000-0000-0000-0000-000000000001',
+    id, scope: 'site', site_id: siteId,
     site_domain: `history-${id}.e2e.test`, config_hash: String(id),
     source: 'api', actor: null, summary: {}, created_at: '2026-11-25T12:00:00Z',
   })
@@ -114,13 +121,13 @@ test('older snapshot batches use the last displayed ID and retain the list on fa
   const more = page.getByRole('button', { name: 'Load older snapshots' })
   await more.click()
   await expect(page.getByText('Cannot load older snapshots', {exact:true}).first()).toBeVisible()
-  await expect(page.getByText('history-60.e2e.test', { exact: true })).toBeVisible()
+  await expect(snapshotRow(page, 'history-60.e2e.test', siteId)).toBeVisible()
   await more.click()
   await expect(more).toHaveCount(0)
   const next = page.getByRole('button', { name:'Next', exact:true })
   await next.click()
   await next.click()
-  const oldest = page.getByRole('row').filter({hasText:'history-1.e2e.test'})
+  const oldest = snapshotRow(page, 'history-1.e2e.test', siteId)
   await oldest.getByRole('button', {name:'Delete snapshot'}).click()
   const dialog = page.getByRole('dialog')
   await expect(dialog).toContainText('history-1.e2e.test')
@@ -158,10 +165,10 @@ test('refresh reconciles the visible snapshot page when the list shrinks', async
 test('snapshot icons explain keyboard actions and delete only the selected history', async ({ app }) => {
   const { page } = app
   const domain = `snapshot-${Date.now()}.e2e.test`
-  await app.createSite({ name: domain, domain, upstream: '127.0.0.1:18090' })
+  const siteId = await app.createSite({ name: domain, domain, upstream: '127.0.0.1:18090' })
   try {
     await page.goto(app.adminUrl('/config-versions'))
-    const row = page.getByRole('row').filter({ has: page.getByText(domain, { exact: true }) }).first()
+    const row = snapshotRow(page, domain, siteId).first()
     await expect(async () => {
       await page.getByRole('button', { name: 'Refresh', exact: true }).click()
       await expect(row).toBeVisible({ timeout: 2000 })
